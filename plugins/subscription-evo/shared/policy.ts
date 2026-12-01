@@ -8,7 +8,7 @@ export function classifyError(message: string, code = ''): ErrorKind {
   )
     return 'auth';
   if (
-    /usage[_ -]?limit|quota[_ -]?(exceeded|exhausted)|insufficient[_ -]quota|out of credits|subscription limit|hit your limit.{0,120}reset|额度.{0,8}(用尽|耗尽|上限)/.test(
+    /usage[_ -]?limit|quota[_ -]?(exceeded|exhausted)|insufficient[_ -]quota|out of credits|subscription limit|hit your (?:(?:\d+[- ]hours?|weekly|daily|monthly|session) )?limit\b.{0,120}\breset|额度.{0,8}(用尽|耗尽|上限)/.test(
       value,
     )
   )

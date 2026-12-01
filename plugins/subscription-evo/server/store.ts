@@ -43,6 +43,7 @@ export class Store {
           if (job.status === 'dispatching') {
             job.status = 'unknown';
             job.wait = 'outcome-unknown';
+            job.revision++;
           }
         for (const launch of state.launches)
           if (launch.status === 'starting') {

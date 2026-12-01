@@ -8,6 +8,13 @@ test('classification never treats bare 429, auth, context or tool errors as a tr
   for (const error of ['HTTP 429', 'command failed', 'payment required', 'unknown error'])
     assert.equal(classifyError(error), 'unknown');
   assert.equal(classifyError('Usage limit reached'), 'quota');
+  assert.equal(
+    classifyError("You've hit your 5-hour limit · resets 6:40am (Asia/Singapore)", 'rate_limit'),
+    'quota',
+  );
+  assert.equal(classifyError("You've hit your weekly limit · resets Monday"), 'quota');
+  assert.equal(classifyError('HTTP 429: requests per minute exceeded', 'rate_limit'), 'unknown');
+  assert.equal(classifyError('You hit your context limit. Reset the session.'), 'context');
   assert.equal(classifyError('401 authentication failed'), 'auth');
   assert.equal(classifyError('HTTP 403: quota exceeded, authentication failed'), 'auth');
   assert.equal(classifyError('context window exceeded'), 'context');

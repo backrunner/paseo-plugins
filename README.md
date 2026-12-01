@@ -1,10 +1,10 @@
 # Paseo plugins
 
-面向 **Paseo 0.17.4** 的社区插件 monorepo，与 Paseo 官方项目无隶属关系。SubscriptionEvo 支持 Paseo 0.16.2 和 0.17.4。Session Reference 和 Media Preview 支持 0.16.2 起的 0.16.x 版本，以及 0.17.4 起的 0.17.x 版本。
+Paseo 社区插件 monorepo，与 Paseo 官方项目无隶属关系。三个插件接受 0.16.2 起的 0.16.x，以及 0.17.4 起的所有新版宿主。宿主通过插件清单检查版本，SubscriptionEvo 连接时还会核对主机身份、授予的权限和持久化请求回执能力。
 
 | 插件 | 版本 | 用途 | 说明 |
 | --- | --- | --- | --- |
-| SubscriptionEvo | 0.1.8 | 定时消息、额度恢复续跑与目标循环 | [使用与验证](docs/subscription-evo-implementation.md) |
+| SubscriptionEvo | 0.1.9 | 定时消息、额度恢复续跑与目标循环 | [使用与验证](docs/subscription-evo-implementation.md) |
 | Session Reference | 0.1.1 | 引用已有会话，按需读取和搜索历史 | [使用与安装](docs/session-reference.md) |
 | Media Preview | 0.1.0 | 在工作区文件标签页预览音频和视频 | [使用与安装](plugins/media-preview/README.md) |
 
@@ -14,7 +14,7 @@ SubscriptionEvo 提供定时消息、额度恢复后延迟发送、临时错误�
 
 在已有工作区新建对话时，可从输入框工具栏选择「定时开始」。选定目标工作区和本地时间后，确认页面上的首条消息与模型配置。到期由 daemon 创建对话，原草稿保留。用 Command Center 的「定时新对话」查看、暂停、编辑或撤回任务。
 
-SubscriptionEvo 的自动检查、安装和重载验证见实施记录。Paseo 0.17.4 桌面端已验证定时消息，0.16.2 和 0.17.4 均已用本地 ACP 测试 provider 验证默认模型的定时新对话。真实 provider 的额度耗尽和恢复仍待验证。
+SubscriptionEvo 已在 Paseo 0.16.2、0.17.4、0.18.0、0.18.1 和 0.18.2 的独立 daemon 上验证。使用本地 ACP 测试 provider 重现五小时额度错误，在到期前重载，原消息仍只发送一次。定时新对话、撤回和缺少额度报告时暂停也已验证。真实账户的额度耗尽与恢复仍待验证。
 
 ## 本地开发
 
@@ -100,6 +100,7 @@ Evo 独立于 Paseo 原生队列，两套队列各自排序。
 可用 Paseo 官方源码中的编译器检查三个插件。脚本按源码的实际版本检查 manifest，也可用 `--plugin` 指定单个插件目录。
 
 ```sh
+pnpm plugin:check-compiler --source /absolute/path/to/paseo-v0.18.2
 pnpm plugin:check-compiler --source /absolute/path/to/paseo-v0.17.4
 pnpm plugin:check-compiler --source /absolute/path/to/paseo-v0.16.2
 ```

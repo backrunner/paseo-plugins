@@ -7,8 +7,16 @@ import { randomUUID } from 'node:crypto';
 import type { PluginHookPayload } from '@getpaseo/plugin/server';
 import { Engine } from './engine';
 import { Store } from './store';
-import { PreconditionChanged, canSend, type DeliveryMode, type Agent, type Bridge } from './bridge';
+import {
+  PreconditionChanged,
+  SendNotStarted,
+  canSend,
+  type DeliveryMode,
+  type Agent,
+  type Bridge,
+} from './bridge';
 import { freshPolicy, State, type Policy, type Trigger } from '../shared/model';
+import { policy as policyRpc } from '../shared/contracts';
 import type { QuotaReport } from '../shared/policy';
 
 /** No sockets, real provider, Paseo home, or child process is used by this fixture. */
@@ -129,11 +137,23 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     text = 'hello',
     requestId: string = randomUUID(),
   ) => engine.add({ agentId: id, trigger, text, requestId });
+  const schedule = (text: string, at = clock + 1000) =>
+    engine.add({
+      agentId: id,
+      requestId: randomUUID(),
+      text,
+      trigger: { kind: 'at', at },
+      allowDelivery: true,
+    });
   const policy = (values: Partial<Policy> = {}) =>
     engine.save({
       agentId: id,
       revision: store.state.revision,
-      values: { ...(store.state.policies[id] ?? freshPolicy()), nativeGoalOff: true, ...values },
+      values: policyRpc.input.shape.values.parse({
+        ...(store.state.policies[id] ?? freshPolicy()),
+        nativeGoalOff: true,
+        ...values,
+      }),
     });
   const ready = async () => {
     await engine.tick();
@@ -168,6 +188,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     },
     id,
     add,
+    schedule,
     policy,
     ready,
     end,
@@ -335,6 +356,69 @@ test('manual input, closing and cancellation preserve an explicitly authorized d
   }
 });
 
+test('an earlier Claude quota failure preserves a fixed deadline across reload and sends just once', async (t) => {
+  const f = await fixture(t);
+  const at = f.now() + 3_600_000;
+  await f.engine.add({
+    agentId: f.id,
+    requestId: 'deadline',
+    text: 'scheduled',
+    trigger: { kind: 'at', at },
+    allowDelivery: true,
+  });
+  await f.end('failed', "You've hit your 5-hour limit · resets 6:40am (Asia/Singapore)");
+  assert.equal(f.store.state.policies[f.id].notice, 'error-quota');
+  assert.equal(f.store.state.policies[f.id].quotaResume, false);
+  assert.equal(f.store.state.jobs[0].manual, true);
+  assert.equal(f.store.state.jobs[0].dueAt, at);
+  const reopened = await f.restart();
+  let snapshots = 0;
+  f.daemon.onSnapshot = async () => {
+    snapshots++;
+  };
+  for (let i = 0; i < 20; i++) {
+    f.advance(2500);
+    await f.engine.tick();
+  }
+  assert.equal(snapshots, 0, 'No host polling while waiting for a fixed time');
+  f.advance(at - f.now());
+  await f.engine.tick();
+  await f.engine.tick();
+  assert.deepEqual(
+    f.daemon.sent.map((s) => s.text),
+    ['scheduled'],
+  );
+  assert.equal(reopened.state.jobs[0].status, 'sent');
+  assert.equal(f.daemon.usageCalls, 0);
+});
+
+test('a later unsafe failure pauses the authorized item and keeps its cause through subsequent input', async (t) => {
+  for (const [message, reason] of [
+    ['401 unauthorized', 'error-auth'],
+    ['context window exceeded', 'error-context'],
+    ['HTTP 429', 'error-unknown'],
+  ]) {
+    const f = await fixture(t);
+    await f.engine.add({
+      agentId: f.id,
+      requestId: 'at',
+      text: 'deadline',
+      trigger: { kind: 'at', at: f.now() + 60_000 },
+      allowDelivery: true,
+    });
+    await f.end('failed', "You've hit your 5-hour limit · resets 6:40am");
+    f.daemon.agent.lastUserMessageAt = new Date(f.now() + 1).toISOString();
+    await f.end('failed', message);
+    await f.engine.pauseAgent(f.id, 'session-closed');
+    f.advance(60_000);
+    await f.ready();
+    assert.equal(f.store.state.jobs[0].wait, reason);
+    assert.equal(f.store.state.jobs[0].paused, true);
+    assert.equal(f.store.state.jobs[0].manual, false);
+    assert.equal(f.daemon.sent.length, 0);
+  }
+});
+
 test('timed delivery retains explicit holds, permission and provider checks', async (t) => {
   for (const hold of [
     'queue-only',
@@ -402,6 +486,62 @@ test('a due deadline survives reload and sends while the conversation is running
   await f.engine.tick();
   assert.equal(f.daemon.sent.length, 1);
   assert.equal(next.state.jobs[0].status, 'sent');
+});
+
+test('a failure before the send RPC backs off and retries the original message ID', async (t) => {
+  const f = await fixture(t);
+  await f.engine.add({
+    agentId: f.id,
+    requestId: 'deadline',
+    text: 'scheduled',
+    trigger: { kind: 'at', at: f.now() + 1000 },
+    allowDelivery: true,
+  });
+  const send = f.daemon.send.bind(f.daemon);
+  const attempts: string[] = [];
+  f.daemon.send = async (...args) => {
+    attempts.push(args[2]);
+    if (attempts.length === 1) throw new SendNotStarted();
+    return send(...args);
+  };
+  f.advance(1000);
+  await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].wait, 'connection-retry');
+  assert.equal(f.store.state.jobs[0].manual, true);
+  f.advance(29_999);
+  await f.engine.tick();
+  assert.equal(attempts.length, 1);
+  f.advance(1);
+  await f.engine.tick();
+  await f.engine.tick();
+  assert.deepEqual(attempts, Array(2).fill(f.store.state.jobs[0].messageId));
+  assert.equal(f.daemon.sent.length, 1);
+});
+
+test('an unresolved send checks history at most once per minute, even with a second due message', async (t) => {
+  const f = await fixture(t);
+  for (const text of ['first', 'second'])
+    await f.engine.add({
+      agentId: f.id,
+      requestId: text,
+      text,
+      trigger: { kind: 'at', at: f.now() + 1000 },
+      allowDelivery: true,
+    });
+  let reads = 0;
+  f.daemon.hasMessage = async () => ++reads === 2;
+  f.daemon.sendError = true;
+  f.advance(1000);
+  await f.engine.tick();
+  await f.engine.tick();
+  f.advance(59_999);
+  await f.engine.tick();
+  assert.equal(reads, 1);
+  f.advance(1);
+  await f.engine.tick();
+  assert.equal(reads, 2);
+  assert.equal(f.store.state.jobs[0].status, 'sent');
+  assert.equal(f.daemon.sent.length, 1);
 });
 
 test('an uncertain timed send blocks later deadlines without automatically resending', async (t) => {
@@ -651,6 +791,38 @@ test('a quota failure preserves a user quota schedule with automatic quota resum
   assert.equal(f.store.state.policies[f.id].retryCount, 0);
 });
 
+test('mixed time and quota schedules keep their own triggers while other continuation pauses', async (t) => {
+  const f = await fixture(t);
+  await f.add({ kind: 'idle' }, 'idle');
+  await f.policy({ automatic: true, quotaResume: false });
+  const at = f.now() + 60_000;
+  for (const trigger of [
+    { kind: 'at', at },
+    { kind: 'quota', delay: { min: 0, max: 0 } },
+  ] as const)
+    await f.engine.add({
+      agentId: f.id,
+      requestId: trigger.kind,
+      text: trigger.kind,
+      trigger,
+      allowDelivery: true,
+    });
+  await f.end('failed', 'Usage limit reached');
+  const [idle, deadline, quota] = f.store.state.jobs;
+  assert.equal(f.store.state.policies[f.id].paused, true);
+  assert.equal(idle.manual, false);
+  assert.equal(deadline.manual, true);
+  assert.equal(deadline.dueAt, at);
+  assert.equal(quota.manual, true);
+  assert.equal(quota.quotaHold, true);
+  f.advance(60_000);
+  await f.ready();
+  assert.deepEqual(
+    f.daemon.sent.map((s) => s.text),
+    ['at'],
+  );
+});
+
 test('a first positive quota observation starts the user delay and survives reload without resampling', async (t) => {
   const f = await fixture(t);
   await f.engine.add({
@@ -671,6 +843,37 @@ test('a first positive quota observation starts the user delay and survives relo
   assert.equal(next.state.jobs[0].dueAt, due);
   assert.equal(next.state.jobs[0].sampledDelayMs, 180_000);
   assert.equal(f.daemon.sent.length, 1);
+});
+
+test('quota checks give every waiting session a turn within the same global rate limit', async (t) => {
+  const f = await fixture(t);
+  const ids = Array.from({ length: 14 }, (_, i) => `quota-${i}`);
+  const snapshot = f.daemon.snapshot.bind(f.daemon);
+  f.daemon.snapshot = async (id = f.id) => ({ ...(await snapshot()), id });
+  const reads: { id: string; at: number }[] = [];
+  f.daemon.usage = async (id = f.id) => {
+    reads.push({ id, at: f.now() });
+    f.daemon.quota(id === ids.at(-1) ? 50 : 0);
+    return structuredClone(f.daemon.reports);
+  };
+  for (const agentId of ids)
+    await f.engine.add({
+      agentId,
+      requestId: randomUUID(),
+      text: agentId,
+      allowDelivery: true,
+      trigger: { kind: 'quota', delay: { min: 0, max: 0 } },
+    });
+  for (let i = 0; i < 2 * ids.length + 1 && !f.daemon.sent.length; i++) {
+    await f.engine.tick();
+    f.advance(5000);
+  }
+  assert.equal(new Set(reads.map((r) => r.id)).size, ids.length);
+  assert.ok(reads.slice(1).every((r, i) => r.at - reads[i].at >= 5000));
+  assert.deepEqual(
+    f.daemon.sent.map((m) => m.text),
+    [ids.at(-1)],
+  );
 });
 
 test('rebinding a provider cannot reuse positive quota cached for the previous provider', async (t) => {
@@ -1070,6 +1273,164 @@ test('manual input, permission requests, provider changes and cancellation stop 
     await f.engine.tick();
     assert.equal(f.daemon.sent.length, 0, mutation);
   }
+});
+
+test('activity in another session cannot interrupt an authorized deadline', async (t) => {
+  const f = await fixture(t);
+  await f.schedule('on time');
+  f.advance(1000);
+  let other: Promise<unknown> | undefined;
+  f.daemon.beforeSend = () => {
+    other = f.engine.pauseAgent('different-session', 'permission');
+  };
+  await f.engine.tick();
+  await other;
+  assert.deepEqual(
+    f.daemon.sent.map((m) => m.text),
+    ['on time'],
+  );
+});
+
+test('a withdrawal queued behind a pending scheduler pass still cancels the send', async (t) => {
+  const f = await fixture(t);
+  await f.schedule('withdrawn');
+  f.advance(1000);
+  const job = f.store.state.jobs[0];
+  const tick = f.engine.tick();
+  await Promise.all([
+    tick,
+    f.engine.edit({ agentId: f.id, id: job.id, revision: job.revision, action: 'withdraw' }),
+  ]);
+  assert.equal(f.daemon.sent.length, 0);
+  assert.equal(f.store.state.jobs[0].status, 'canceled');
+});
+
+test('expiry processes every queued item locally even while a delivery receipt is unresolved', async (t) => {
+  const f = await fixture(t);
+  await f.schedule('ambiguous');
+  await f.schedule('paused');
+  await f.schedule('queued');
+  await f.store.change((s) => {
+    s.jobs[0].status = 'unknown';
+    s.jobs[1].paused = true;
+  });
+  f.daemon.snapshotError = true;
+  f.advance(8 * 86_400_000);
+  await f.engine.tick();
+  const reopened = await f.restart();
+  assert.deepEqual(
+    reopened.state.jobs.map((j) => j.status),
+    ['unknown', 'expired', 'expired'],
+  );
+  assert.equal(f.daemon.sent.length, 0);
+});
+
+test('withdrawing during writer setup keeps the queued revision usable until the RPC starts', async (t) => {
+  const f = await fixture(t);
+  await f.schedule('withdraw during preflight');
+  const job = f.store.state.jobs[0];
+  f.advance(1000);
+  let withdrawal: Promise<unknown> | undefined;
+  f.daemon.beforeSend = () => {
+    withdrawal = f.engine.edit({
+      agentId: f.id,
+      id: job.id,
+      revision: job.revision,
+      action: 'withdraw',
+    });
+  };
+  await f.engine.tick();
+  await withdrawal;
+  await f.ready();
+  assert.equal(f.store.state.jobs[0].status, 'canceled');
+  assert.equal(f.daemon.sent.length, 0);
+});
+
+test('a clock deadline expiring while opening the writer cannot be sent', async (t) => {
+  const f = await fixture(t);
+  await f.schedule('stale');
+  f.advance(1000);
+  f.daemon.beforeSend = () => {
+    f.advance(f.store.state.jobs[0].expiresAt - f.now());
+  };
+  await f.engine.tick();
+  await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].status, 'expired');
+  assert.equal(f.daemon.sent.length, 0);
+});
+
+test('a healthy session cannot mask another session losing its host connection', async (t) => {
+  const f = await fixture(t);
+  const snapshot = f.daemon.snapshot.bind(f.daemon);
+  let offline = false;
+  f.daemon.snapshot = async (id = f.id) => {
+    if (offline && id === 'offline') throw new Error('Disconnected');
+    return { ...(await snapshot()), id };
+  };
+  await f.engine.add({
+    agentId: 'offline',
+    requestId: randomUUID(),
+    text: 'waiting',
+    trigger: { kind: 'at', at: f.now() + 1000 },
+    allowDelivery: true,
+  });
+  await f.schedule('healthy');
+  offline = true;
+  f.advance(1000);
+  await f.engine.tick();
+  assert.deepEqual(
+    f.daemon.sent.map((m) => m.text),
+    ['healthy'],
+  );
+  assert.match(f.engine.error ?? '', /Connection/);
+  offline = false;
+  await f.engine.tick();
+  assert.equal(f.engine.error, null);
+});
+
+for (const action of ['save', 'goal', 'add'] as const)
+  test(`a model change before ${action} holds earlier authorizations`, async (t) => {
+    const f = await fixture(t);
+    await f.schedule('bound to original model');
+    f.daemon.agent.model = 'replacement-model';
+    if (action === 'save') await f.policy({ automatic: true });
+    if (action === 'goal')
+      await f.engine.goal({
+        agentId: f.id,
+        revision: f.store.state.revision,
+        action: 'create',
+        objective: 'New goal',
+        maxTurns: 1,
+        hours: 1,
+        nativeGoalOff: true,
+      });
+    if (action === 'add') await f.schedule('scheduled for replacement model');
+    f.advance(1000);
+    await f.ready();
+    const original = f.store.state.jobs[0];
+    assert.equal(original.status, 'queued');
+    assert.equal(original.paused, true);
+    assert.equal(original.wait, 'session-changed');
+    assert.deepEqual(
+      f.daemon.sent.map((m) => m.text),
+      action === 'add' ? ['scheduled for replacement model'] : [],
+    );
+  });
+
+test('a model change during receipt confirmation does not rebind later messages', async (t) => {
+  const f = await fixture(t);
+  await f.schedule('first');
+  await f.schedule('second');
+  f.advance(1000);
+  f.daemon.onSnapshot = async () => {
+    if (f.daemon.sent.length) f.daemon.agent.model = 'replacement-model';
+  };
+  await f.ready();
+  assert.deepEqual(
+    f.daemon.sent.map((m) => m.text),
+    ['first'],
+  );
+  assert.equal(f.store.state.jobs[1].paused, true);
 });
 
 test('pre-send race and a queued edit invalidate delivery without an ambiguous resend', async (t) => {

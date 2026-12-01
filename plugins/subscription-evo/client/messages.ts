@@ -46,6 +46,7 @@ export const reasons: Record<string, [string, string]> = {
   permission: ['等待权限处理，自动发送已暂停', 'Permission pending; automation paused'],
   time: ['等待发送时间', 'Waiting for time'],
   'idle-check': ['确认会话空闲', 'Checking idle state'],
+  'connection-retry': ['等待重新连接后发送', 'Waiting to reconnect before sending'],
   'quota-unknown': [
     '额度信息缺失或无效，已暂停，请检查后恢复',
     'Quota missing or invalid; paused for review',

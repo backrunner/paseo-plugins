@@ -133,8 +133,8 @@ export default function contribute(server: PluginServerContext) {
     }
   };
   const remove = [
-    server.addHook('agent.turn.before', async () => {
-      engine?.fence();
+    server.addHook('agent.turn.before', async ({ agent }) => {
+      engine?.fence(agent.id);
     }),
     server.addHook('agent.turn.after', (event) => guard(() => engine?.ended(event))),
     server.addHook('agent.permission.before', ({ agent }) =>
