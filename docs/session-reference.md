@@ -2,7 +2,7 @@
 
 在新会话输入框的附件菜单中选择 **引用会话**，按标题、工作目录或会话 ID 搜索来源，选择后填写“接续这个会话，完成剩余测试”等当前要求，正常发送。客户端会显示原生附件标签。仅选择附件不会发送消息或创建 agent。
 
-客户端和 daemon 支持 Paseo 0.16.2 起的 0.16.x 版本，以及 0.17.4 起的 0.17.x 版本。它使用原生附件来源、插件 RPC、会话打开 hook 和 agent 工具。中英文菜单由宿主翻译系统显示，附件菜单由宿主统一加 `Attach` 前缀。
+客户端和 daemon 需要 0.16.2 起的 0.16.x，或 0.17.4 及后续版本。它使用原生附件来源、插件 RPC、会话打开 hook 和 agent 工具。中英文菜单由宿主翻译系统显示，附件菜单由宿主统一加 `Attach` 前缀。
 
 选择器保留原生控件和主题：长标题压缩为单行，短编号用于区分同名会话；辅助信息使用项目目录名、本地语言的简短时间及归档状态，不展示完整路径和原始时间戳。显示标题的缩短不改变引用说明里的来源信息。空间不足时辅助信息由宿主省略。`Attach`、`Searching...` 和 `No results` 是宿主文案。
 
@@ -44,7 +44,7 @@ paseo plugin reload session-reference
 
 ```sh
 node scripts/check-upstream-compiler.mjs \
-  --source /absolute/path/to/paseo-v0.17.4 \
+  --source /absolute/path/to/paseo-v0.18.2 \
   --plugin /absolute/path/to/paseo-plugins/plugins/session-reference
 ```
 

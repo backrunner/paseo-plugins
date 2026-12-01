@@ -19,8 +19,8 @@
     "test": "tsx --test server/*.test.ts shared/*.test.ts"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.17.4",
-    "@getpaseo/protocol": "0.17.4",
+    "@getpaseo/plugin": "0.18.2",
+    "@getpaseo/protocol": "0.18.2",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^22.20.5",
     "@types/proper-lockfile": "4.1.4",
@@ -32,7 +32,7 @@
     "zod": "^4.4.3"
   },
   "dependencies": {
-    "@getpaseo/client": "0.17.4",
+    "@getpaseo/client": "0.18.2",
     "proper-lockfile": "4.1.2"
   },
   "license": "Apache-2.0",

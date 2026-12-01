@@ -6,6 +6,20 @@ import { evaluate, bundle, pluginRequire } from './bundles.mjs';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
+test('the host accepts newer releases for all three plugins and retains the supported floors', () => {
+  const { assertPluginCompatibility } = pluginRequire('@getpaseo/protocol/plugin-requirements');
+  for (const name of ['media-preview', 'session-reference', 'subscription-evo']) {
+    const { id, requirements } = pluginRequire(`../${name}/paseo-plugin.json`);
+    for (const runtime of ['daemon', 'app']) {
+      const check = (version) => assertPluginCompatibility({ id, requirements, runtime, version });
+      for (const version of ['0.16.2', '0.17.4', '0.18.0', '0.18.2', '0.18.99', '0.19.0', '1.0.0'])
+        assert.doesNotThrow(() => check(version));
+      for (const version of ['0.16.1', '0.17.0', '0.17.3'])
+        assert.throws(() => check(version), /requires Paseo/);
+    }
+  }
+});
+
 test('server bundle initializes, exposes typed RPCs, stays inert until bound, and cleans up', async () => {
   const contribute = await evaluate('server');
   const handlers = new Map(),

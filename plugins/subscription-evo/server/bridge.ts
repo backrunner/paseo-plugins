@@ -54,9 +54,8 @@ export const canSend = (expected: Agent, current: Agent, mode: DeliveryMode) =>
     ? providerKey(expected) === providerKey(current)
     : idle(current) && fingerprint(expected) === fingerprint(current));
 export class PreconditionChanged extends Error {}
-
-const sdkVersion = '0.17.4';
-const supportedDaemonVersions = ['0.16.2', sdkVersion];
+/** Opening or checking the writer failed before the send RPC was called. */
+export class SendNotStarted extends Error {}
 
 export async function inspectLocal(homeInput: string) {
   const home = await realpath(
@@ -89,7 +88,7 @@ async function connect(
   const client = factory(endpoint, {
     clientId: `subscription-evo-${randomUUID()}`,
     clientType: 'cli',
-    appVersion: sdkVersion,
+    appVersion: '0.18.2', // Version of the bundled client, independent of the host release.
     sessionPermissions: [...permissions],
     localCredential: () => {
       const lock = JSON.parse(readFileSync(join(home, 'paseo.pid'), 'utf8')) as { listen?: string };
@@ -104,13 +103,12 @@ async function connect(
   try {
     await client.connect();
     const info = client.getLastServerInfoMessage();
-    if (
-      !info ||
-      !info.version ||
-      !supportedDaemonVersions.includes(info.version) ||
-      (expectedId && info.serverId !== expectedId)
-    )
-      throw new Error('Daemon identity or version mismatch');
+    if (!info?.serverId || !info.version || (expectedId && info.serverId !== expectedId))
+      throw new Error('Daemon identity mismatch');
+    // Paseo enforces the manifest's version range when loading this plugin. Verify
+    // the bound daemon and the delivery contract on every connection to it.
+    if (info.features?.agentRequestReceipts !== true)
+      throw new Error('Daemon does not advertise durable agent request receipts');
     if (
       !info.permissions ||
       info.permissions.length !== permissions.length ||
@@ -184,8 +182,13 @@ export class LocalBridge implements Bridge, LaunchBridge {
   }
   async createScheduledAgent(launch: Launch, allowed: () => boolean) {
     if (launch.serverId !== this.serverId) throw new LaunchNotStarted('workspace');
-    const client = await this.launchWriter();
+    const client = await this.openWriter().catch(() => {
+      throw new LaunchNotStarted('connection');
+    });
     try {
+      // The SDK's legacy creation path can drop the idempotency key for an initial prompt.
+      if (client.getLastServerInfoMessage()?.features?.creationLifecycle !== true)
+        throw new LaunchNotStarted('connection');
       let workspace;
       try {
         workspace = await client.findWorkspace(launch.workspaceId);
@@ -225,26 +228,16 @@ export class LocalBridge implements Bridge, LaunchBridge {
       await client.close().catch(() => {});
     }
   }
-  private async launchWriter() {
-    if (this.stopped) throw new LaunchNotStarted('connection');
-    try {
-      const local = await inspectLocal(this.home);
-      const { client } = await connect(
-        local.home,
-        local.endpoint,
-        this.serverId,
-        true,
-        this.factory,
-      );
-      if (this.stopped) {
-        await client.close();
-        throw new Error('Connection stopped');
-      }
-      this.writers.add(client);
-      return client;
-    } catch {
-      throw new LaunchNotStarted('connection');
+  private async openWriter() {
+    if (this.stopped) throw new Error('Connection stopped');
+    const local = await inspectLocal(this.home);
+    const { client } = await connect(local.home, local.endpoint, this.serverId, true, this.factory);
+    if (this.stopped) {
+      await client.close();
+      throw new Error('Connection stopped');
     }
+    this.writers.add(client);
+    return client;
   }
   async confirmScheduledAgent(launch: Launch) {
     if (launch.serverId !== this.serverId) return false;
@@ -320,11 +313,13 @@ export class LocalBridge implements Bridge, LaunchBridge {
     allowed: () => boolean,
     mode: DeliveryMode = 'idle',
   ) {
-    const local = await inspectLocal(this.home);
-    const { client } = await connect(local.home, local.endpoint, this.serverId, true, this.factory);
-    this.writers.add(client);
+    const client = await this.openWriter().catch((cause) => {
+      throw new SendNotStarted('Writer unavailable', { cause });
+    });
     try {
-      const current = await client.fetchAgent({ agentId: id, timeout: 5000 });
+      const current = await client.fetchAgent({ agentId: id, timeout: 5000 }).catch((cause) => {
+        throw new SendNotStarted('Unable to verify the recipient', { cause });
+      });
       if (
         this.stopped ||
         !allowed() ||

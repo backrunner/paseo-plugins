@@ -6,12 +6,14 @@ import { join } from 'node:path';
 import type { createHostClient } from '@getpaseo/client/node';
 import type { DaemonClient } from '@getpaseo/client/internal/daemon-client';
 import type { UsageReportEntry } from '@getpaseo/protocol/messages';
+import { assertPluginCompatibility } from '@getpaseo/protocol/plugin-requirements';
 import type { Launch } from '../shared/model';
 import {
   inspectBinding,
   inspectLocal,
   LocalBridge,
   PreconditionChanged,
+  SendNotStarted,
   type Agent,
 } from './bridge';
 
@@ -29,6 +31,7 @@ function clientFactory() {
     closes = 0;
   const clients: { endpoint: unknown; options: Parameters<typeof createHostClient>[1] }[] = [];
   const sent: unknown[][] = [];
+  const features = { agentRequestReceipts: true, creationLifecycle: true };
   const created: Parameters<DaemonClient['createAgent']>[0][] = [];
   const usageRequests: { agentId: string; forceRefresh: boolean }[] = [];
   const usageReports = new Map<string, UsageReportEntry[]>([
@@ -72,6 +75,7 @@ function clientFactory() {
       getLastServerInfoMessage: () => ({
         serverId: identity,
         version,
+        features,
         permissions: overprivileged
           ? [...options.sessionPermissions!, 'daemon.manage']
           : options.sessionPermissions,
@@ -102,6 +106,7 @@ function clientFactory() {
   return {
     factory,
     clients,
+    features,
     sent,
     created,
     usageRequests,
@@ -120,13 +125,29 @@ function clientFactory() {
   };
 }
 
-test('adapter verifies a connection to each daemon version declared by the plugin', async (t) => {
+test('adapter accepts compatible releases, including newer minor and major versions', async (t) => {
   const home = await temporaryHome(t);
-  const manifest = JSON.parse(
-    await readFile(new URL('../paseo-plugin.json', import.meta.url), 'utf8'),
+  const manifests = await Promise.all(
+    ['subscription-evo', 'session-reference', 'media-preview'].map(async (name) =>
+      JSON.parse(
+        await readFile(new URL(`../../${name}/paseo-plugin.json`, import.meta.url), 'utf8'),
+      ),
+    ),
   );
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  for (const version of manifest.requirements.paseo.split(' || ')) {
+  for (const version of [
+    '0.16.2',
+    '0.17.4',
+    '0.18.0',
+    '0.18.1',
+    '0.18.2',
+    '0.18.99',
+    '0.19.0',
+    '1.0.0',
+  ]) {
+    for (const manifest of manifests)
+      for (const runtime of ['app', 'daemon'] as const)
+        assertPluginCompatibility({ ...manifest, version, runtime });
     const mock = clientFactory();
     mock.setVersion(version);
     assert.deepEqual(await inspectBinding(home, mock.factory), {
@@ -136,15 +157,20 @@ test('adapter verifies a connection to each daemon version declared by the plugi
     assert.equal(mock.clients[0].options.appVersion, pkg.dependencies['@getpaseo/client']);
     assert.equal(mock.closes(), 1);
   }
+  for (const version of ['', 'invalid', '0.16.1', '0.17.3']) {
+    for (const manifest of manifests)
+      assert.throws(() => assertPluginCompatibility({ ...manifest, version, runtime: 'daemon' }));
+  }
 });
 
 test('adapter restricts identity, version and exact permission ceilings with simulated clients', async (t) => {
   const home = await temporaryHome(t);
-  for (const change of ['identity', 'version', 'permissions']) {
+  for (const change of ['identity', 'version', 'permissions', 'receipts']) {
     const mock = clientFactory();
     if (change === 'identity') mock.setIdentity('different');
-    if (change === 'version') mock.setVersion('0.17.3');
+    if (change === 'version') mock.setVersion('');
     if (change === 'permissions') mock.elevate();
+    if (change === 'receipts') mock.features.agentRequestReceipts = false;
     const bridge = new LocalBridge(home, 'simulation', mock.factory);
     await assert.rejects(bridge.snapshot('a'));
     assert.equal(mock.sent.length, 0);
@@ -202,6 +228,12 @@ test('scheduled creation preserves default and explicit models, workspace and st
     });
   }
   assert.equal(mock.closes(), 2);
+  mock.features.creationLifecycle = false;
+  await assert.rejects(
+    bridge.createScheduledAgent(launch, () => true),
+    /connection/,
+  );
+  assert.equal(mock.created.length, 2, 'Do not fall back to an unkeyed creation');
 });
 
 test('adapter normalizes quota, verifies history and uses an isolated writer with a stable message ID', async (t) => {
@@ -358,6 +390,20 @@ test('adapter rejects a busy session, a changed fingerprint and a revoked send',
   );
   assert.equal(mock.sent.length, 0);
   await bridge.close();
+});
+test('a writer losing receipt support fails before the message RPC', async (t) => {
+  const home = await temporaryHome(t);
+  const mock = clientFactory();
+  const bridge = new LocalBridge(home, 'simulation', mock.factory);
+  t.after(() => bridge.close());
+  const snapshot = await bridge.snapshot('a');
+  mock.features.agentRequestReceipts = false;
+  await assert.rejects(
+    bridge.send('a', 'x', 'm', snapshot, () => true, 'at'),
+    SendNotStarted,
+  );
+  assert.equal(mock.sent.length, 0);
+  assert.equal(mock.closes(), 1);
 });
 test('delivery refuses a snapshot from another conversation even when all other fields match', async (t) => {
   const home = await temporaryHome(t);

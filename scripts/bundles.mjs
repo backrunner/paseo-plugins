@@ -85,7 +85,10 @@ export async function bundle(target) {
             visit(ast);
           }
         }
-        return result.outputFiles[0].text.replaceAll('get: () => from[key]', 'value: from[key]');
+        return result.outputFiles[0].text.replaceAll(
+          'get: () => from[key]',
+          'get: ((k) => () => from[k])(key)',
+        );
       })(),
     );
   return cache.get(target);
