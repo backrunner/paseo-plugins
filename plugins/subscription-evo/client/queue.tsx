@@ -3,10 +3,10 @@ import { Pressable, Text, View } from 'react-native';
 import { Icon } from '@getpaseo/plugin/client/ui';
 import { useTranslation, type PluginAgentPanelProps } from '@getpaseo/plugin/client';
 import type { Job } from '../shared/model';
-import { messages, reasons, useCopy } from './messages';
+import { localDate, messages, reasons, statusColors, useCopy } from './messages';
 
 type Theme = PluginAgentPanelProps['theme'];
-type ActionName = 'withdraw' | 'cancel' | 'pause' | 'resume' | 'release' | 'up';
+type ActionName = 'withdraw' | 'cancel' | 'up';
 
 /** Small native-style actions. The host owns the surrounding popover and its scrolling. */
 export function QueueAction({
@@ -47,7 +47,7 @@ export function QueueAction({
         minHeight: compact ? 40 : 28,
         minWidth: compact ? 40 : 28,
         paddingHorizontal: 7,
-        borderRadius: 5,
+        borderRadius: 6,
         opacity: disabled ? 0.45 : 1,
         backgroundColor: pressed || hovered || expanded ? theme.colors.surface2 : 'transparent',
       })}
@@ -102,7 +102,7 @@ export function QueueHeader({
             color: theme.colors.foreground,
             fontSize: 13,
             lineHeight: 18,
-            fontWeight: '500',
+            fontWeight: '600',
           }}
         >
           {section === 'queue'
@@ -155,6 +155,7 @@ export function QueueHeader({
     </View>
   );
 }
+
 function Count({ theme, value }: { theme: Theme; value: number }) {
   return (
     <Text
@@ -174,27 +175,38 @@ function Count({ theme, value }: { theme: Theme; value: number }) {
   );
 }
 
-function localDate(at: number, locale: string, now: number) {
-  const date = new Date(at),
-    today = new Date(now),
-    tomorrow = new Date(now);
-  tomorrow.setDate(today.getDate() + 1);
-  const zh = locale.startsWith('zh');
-  const day =
-    date.toDateString() === today.toDateString()
-      ? zh
-        ? '今天'
-        : 'Today'
-      : date.toDateString() === tomorrow.toDateString()
-        ? zh
-          ? '明天'
-          : 'Tomorrow'
-        : date.toLocaleDateString(locale, {
-            month: 'short',
-            day: 'numeric',
-            ...(date.getFullYear() !== today.getFullYear() ? { year: 'numeric' as const } : {}),
-          });
-  return `${day} ${date.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })}`;
+function stateColor(theme: Theme, state: string) {
+  const colors = statusColors(theme);
+  if (state === 'sending') return colors.success;
+  if (
+    state === 'outcome-unknown' ||
+    state === 'quota-auth' ||
+    state === 'quota-account-changed' ||
+    state === 'delivery-review' ||
+    state === 'receipt-found-review' ||
+    state.startsWith('error-')
+  ) {
+    return colors.danger;
+  }
+  if (
+    state === 'paused' ||
+    state === 'permission' ||
+    state === 'provider-unavailable' ||
+    state === 'approval' ||
+    state === 'connection-retry' ||
+    state === 'quota-unknown' ||
+    state === 'quota-check-failed' ||
+    state === 'quota-windows-missing' ||
+    state === 'quota-exhausted' ||
+    state === 'quota-awaiting-exhaustion' ||
+    state === 'user-paused' ||
+    state === 'session-changed' ||
+    state === 'manual-input' ||
+    state === 'turn-canceled'
+  ) {
+    return colors.warning;
+  }
+  return colors.muted;
 }
 
 type QueueProps = {
@@ -203,16 +215,14 @@ type QueueProps = {
   busy: boolean;
   jobs: Job[];
   now: number;
-  automatic: boolean;
-  paused: boolean;
   editingId?: string;
   editDisabled: boolean;
   goalObjective?: string;
   onEdit(job: Job): void;
   onAction(job: Job, action: ActionName): void;
   onCopy(text: string): void;
-  onPauseAll(): void;
 };
+
 export function QueueList(props: QueueProps) {
   const { theme, compact, busy, jobs, onCopy } = props;
   const c = useCopy();
@@ -228,11 +238,26 @@ export function QueueList(props: QueueProps) {
       {pending.length ? (
         pending.map((job, index) => <QueueItem {...props} key={job.id} job={job} index={index} />)
       ) : (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, paddingVertical: 14 }}>
-          {c('没有排队消息', 'No queued messages')}
-        </Text>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            paddingVertical: 14,
+            paddingHorizontal: 10,
+            borderRadius: 8,
+            backgroundColor: theme.colors.surface1,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+          }}
+        >
+          <Icon name="Clock" size={14} color={theme.colors.foregroundMuted} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+            {c('没有排队消息', 'No queued messages')}
+          </Text>
+        </View>
       )}
-      {past.length || (!props.paused && (pending.length > 1 || props.automatic)) ? (
+      {past.length ? (
         <View
           style={{
             ...row,
@@ -243,45 +268,44 @@ export function QueueList(props: QueueProps) {
             paddingTop: 6,
           }}
         >
-          {past.length ? (
-            <QueueAction
-              theme={theme}
-              compact={compact}
-              title={history ? c('收起历史', 'Hide history') : c('发送历史', 'Delivery history')}
-              icon={history ? 'ChevronUp' : 'History'}
-              label={c('历史', 'History')}
-              expanded={history}
-              disabled={busy}
-              onPress={() => setHistory(!history)}
-            />
-          ) : (
-            <View />
-          )}
-          {!props.paused && (pending.length > 1 || props.automatic) ? (
-            <QueueAction
-              theme={theme}
-              compact={compact}
-              title={c('暂停全部发送', 'Pause all delivery')}
-              icon="Pause"
-              label={c('全部暂停', 'Pause all')}
-              disabled={busy}
-              onPress={props.onPauseAll}
-            />
-          ) : null}
+          <QueueAction
+            theme={theme}
+            compact={compact}
+            title={history ? c('收起历史', 'Hide history') : c('发送历史', 'Delivery history')}
+            icon={history ? 'ChevronUp' : 'History'}
+            label={c(`历史 (${past.length})`, `History (${past.length})`)}
+            expanded={history}
+            disabled={busy}
+            onPress={() => setHistory(!history)}
+          />
         </View>
       ) : null}
       {history
         ? past.map((job) => (
-            <View key={job.id} style={{ gap: 4, paddingVertical: 6 }}>
+            <View
+              key={job.id}
+              style={{
+                gap: 4,
+                padding: 8,
+                borderRadius: 6,
+                backgroundColor: theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+              }}
+            >
               <View style={{ ...row, justifyContent: 'space-between' }}>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-                  {c(
-                    ...(reasons[job.wait === 'withdrawn' ? 'withdrawn' : job.status] ?? [
-                      job.status,
-                      job.status,
-                    ]),
-                  )}
-                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                  <Text
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}
+                  >
+                    {c(
+                      ...(reasons[job.wait === 'withdrawn' ? 'withdrawn' : job.status] ?? [
+                        job.status,
+                        job.status,
+                      ]),
+                    )}
+                  </Text>
+                </View>
                 <QueueAction
                   theme={theme}
                   compact={compact}
@@ -304,14 +328,15 @@ export function QueueList(props: QueueProps) {
     </View>
   );
 }
+
 function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: number }) {
   const { theme, compact, busy, now } = props;
-  const c = useCopy(),
-    { locale } = useTranslation(messages);
-  const [more, setMore] = useState(false),
-    [full, setFull] = useState(false);
-  const queued = job.status === 'queued';
-  const state = queued && job.paused && job.wait === 'queued' ? 'paused' : job.wait;
+  const c = useCopy();
+  const { locale } = useTranslation(messages);
+  const [more, setMore] = useState(false);
+  const [full, setFull] = useState(false);
+  const isQueued = job.status === 'queued';
+  const state = job.paused && job.source === 'user' ? 'edit-to-schedule' : job.wait;
   const status = !['time', 'queued'].includes(state)
     ? c(...(reasons[state] ?? [state, state]))
     : '';
@@ -334,6 +359,7 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
     props.onAction(job, name);
   };
   const base = { theme, compact, disabled: busy };
+  const tone = stateColor(theme, state);
   return (
     <View
       style={{
@@ -349,7 +375,7 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
         <Icon
           name={
             job.trigger.kind === 'quota'
-              ? 'Hourglass'
+              ? 'Gauge'
               : job.trigger.kind === 'idle'
                 ? 'MessageSquare'
                 : 'Clock'
@@ -376,12 +402,20 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
           : job.text}
       </Text>
       {status ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-          {status}
-        </Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <View
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: tone,
+            }}
+          />
+          <Text style={{ color: tone, fontSize: 12, lineHeight: 18, flex: 1 }}>{status}</Text>
+        </View>
       ) : null}
       <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 2 }}>
-        {queued && job.source === 'user' ? (
+        {isQueued && job.source === 'user' ? (
           <QueueAction
             {...base}
             icon="Pencil"
@@ -395,7 +429,7 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
             onPress={() => props.onEdit(job)}
           />
         ) : null}
-        {queued ? (
+        {isQueued ? (
           <QueueAction
             {...base}
             title={c('撤回', 'Withdraw')}
@@ -445,27 +479,7 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
               props.onCopy(job.frozenText ?? job.text);
             }}
           />
-          {queued ? (
-            <QueueAction
-              {...base}
-              title={
-                job.paused || (!props.automatic && !job.manual)
-                  ? c('允许按条件发送', 'Allow scheduled delivery')
-                  : c('暂停', 'Pause')
-              }
-              icon={job.paused || (!props.automatic && !job.manual) ? 'Play' : 'Pause'}
-              label={
-                job.paused || (!props.automatic && !job.manual)
-                  ? c('按条件发送', 'Allow delivery')
-                  : c('暂停', 'Pause')
-              }
-              disabled={busy || props.editingId === job.id}
-              onPress={() =>
-                action(job.paused || (!props.automatic && !job.manual) ? 'release' : 'pause')
-              }
-            />
-          ) : null}
-          {queued && index > 0 ? (
+          {isQueued && index > 0 ? (
             <QueueAction
               {...base}
               title={c('上移', 'Move up')}

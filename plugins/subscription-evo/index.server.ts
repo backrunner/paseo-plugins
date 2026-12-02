@@ -5,9 +5,17 @@ import { freshState, LaunchSummary } from './shared/model';
 import { inspectBinding, LocalBridge } from './server/bridge';
 import { Store } from './server/store';
 import { Engine } from './server/engine';
+import type { Notifier } from './server/usage';
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(rpc.connection);
+  const notifier: Notifier | undefined = server.notifications?.send
+    ? {
+        notify(input) {
+          void server.notifications.send(input).catch(() => {});
+        },
+      }
+    : undefined;
   let engine: Engine | null = null;
   let error: string | null = null;
   let home = '';
@@ -43,7 +51,13 @@ export default function contribute(server: PluginServerContext) {
             await store.close();
             return;
           }
-          engine = new Engine(store, new LocalBridge(home, binding.serverId));
+          engine = new Engine(
+            store,
+            new LocalBridge(home, binding.serverId),
+            Date.now,
+            Math.random,
+            notifier,
+          );
           engine.start();
         } catch {
           await store?.close();
@@ -107,6 +121,23 @@ export default function contribute(server: PluginServerContext) {
       error: engine?.store.fault ?? error,
     };
   });
+  server.handle(rpc.launchCounts, async () => {
+    await configuration;
+    const counts: Record<string, { count: number; needsReview: boolean }> = Object.create(null);
+    for (const launch of engine?.store.state.launches ?? []) {
+      if (launch.status === 'started' || launch.status === 'canceled') continue;
+      const count = (counts[launch.workspaceId] ??= { count: 0, needsReview: false });
+      count.count++;
+      count.needsReview ||=
+        Boolean(launch.problem) || launch.status === 'unknown' || launch.status === 'paused';
+    }
+    return counts;
+  });
+  server.handle(rpc.launchRead, async ({ id }) => {
+    const launch = (await requireEngine()).store.state.launches.find((item) => item.id === id);
+    if (!launch) throw new Error('Scheduled conversation unavailable');
+    return launch;
+  });
   server.handle(rpc.launchConnect, async ({ home }, { paseo }) => {
     const binding = await inspectBinding(home);
     if (binding.serverId !== (await paseo.hosts.list()).self.serverId)
@@ -121,10 +152,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(rpc.revise, async (input) => (await requireEngine()).revise(input));
   server.handle(rpc.policy, async (input) => (await requireEngine()).save(input));
   server.handle(rpc.goal, async (input) => (await requireEngine()).goal(input));
-  server.handle(rpc.pause, async ({ agentId }) => {
-    await (await requireEngine()).pauseAgent(agentId, 'user-paused');
-    return { ok: true };
-  });
   const guard = async (operation: () => Promise<unknown> | undefined) => {
     try {
       await operation();

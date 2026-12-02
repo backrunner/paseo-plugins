@@ -7,8 +7,9 @@ import type { createHostClient } from '@getpaseo/client/node';
 import type { DaemonClient } from '@getpaseo/client/internal/daemon-client';
 import type { UsageReportEntry } from '@getpaseo/protocol/messages';
 import { assertPluginCompatibility } from '@getpaseo/protocol/plugin-requirements';
-import type { Launch } from '../shared/model';
+import { Launch as LaunchSchema, type Launch } from '../shared/model';
 import {
+  idle,
   inspectBinding,
   inspectLocal,
   LocalBridge,
@@ -34,6 +35,7 @@ function clientFactory() {
   const features = { agentRequestReceipts: true, creationLifecycle: true };
   const created: Parameters<DaemonClient['createAgent']>[0][] = [];
   const usageRequests: { agentId: string; forceRefresh: boolean }[] = [];
+  let sendReceipt: { deliveryStatus?: 'queued' } | undefined;
   const usageReports = new Map<string, UsageReportEntry[]>([
     [
       'a',
@@ -100,6 +102,7 @@ function clientFactory() {
       }),
       sendAgentMessage: async (...args: unknown[]) => {
         sent.push(args);
+        return sendReceipt;
       },
     } as unknown as ReturnType<typeof createHostClient>;
   };
@@ -111,6 +114,9 @@ function clientFactory() {
     created,
     usageRequests,
     usageReports,
+    setSendReceipt: (value: { deliveryStatus?: 'queued' } | undefined) => {
+      sendReceipt = value;
+    },
     agent,
     closes: () => closes,
     setIdentity: (value: string) => {
@@ -184,7 +190,7 @@ test('scheduled creation preserves default and explicit models, workspace and st
   const mock = clientFactory();
   const bridge = new LocalBridge(home, 'simulation', mock.factory);
   t.after(() => bridge.close());
-  const launch: Launch = {
+  const launch: Launch = LaunchSchema.parse({
     id: '62de1179-bdde-486f-b05b-919578ce58a5',
     agentId: '240bd302-dc49-4475-869c-13380fa75790',
     requestId: 'create-test',
@@ -205,7 +211,7 @@ test('scheduled creation preserves default and explicit models, workspace and st
     revision: 0,
     problem: null,
     receipt: '',
-  };
+  });
   for (const model of [null, 'vendor/model']) {
     await bridge.createScheduledAgent(
       { ...launch, config: { ...launch.config, model } },
@@ -229,6 +235,7 @@ test('scheduled creation preserves default and explicit models, workspace and st
   }
   assert.equal(mock.closes(), 2);
   mock.features.creationLifecycle = false;
+  await assert.rejects(bridge.launchWorkspace('workspace'), /does not support scheduled/);
   await assert.rejects(
     bridge.createScheduledAgent(launch, () => true),
     /connection/,
@@ -246,7 +253,7 @@ test('adapter normalizes quota, verifies history and uses an isolated writer wit
   const bridge = new LocalBridge(home, 'simulation', mock.factory);
   assert.equal((await bridge.usage('a'))[0].windows[0].remaining, 25);
   assert.equal(await bridge.turnText('a', 't'), 'done');
-  assert.equal(await bridge.latestIs('a', 'm'), true);
+  assert.deepEqual(await bridge.latestUserMessageIds('a'), ['m']);
   const snapshot = await bridge.snapshot('a');
   await bridge.send('a', 'hello', 'stable-id', snapshot, () => true);
   assert.deepEqual(mock.sent, [
@@ -472,4 +479,20 @@ test('local binding refuses remote addresses, readable credentials and symlinks 
   await writeFile(join(home, 'other'), 'a'.repeat(43), { mode: 0o600 });
   await symlink(join(home, 'other'), join(home, 'local-credential'));
   await assert.rejects(inspectLocal(home), /credential/);
+});
+
+test('idle treats idle-closed sessions as ready and send preserves queued deliveryStatus receipt', async (t) => {
+  const home = await temporaryHome(t);
+  const mock = clientFactory();
+  assert.equal(idle({ ...mock.agent, status: 'closed' }), true);
+  assert.equal(idle({ ...mock.agent, status: 'running' }), false);
+  assert.equal(idle({ ...mock.agent, status: 'initializing' }), false);
+
+  const bridge = new LocalBridge(home, 'simulation', mock.factory);
+  t.after(() => bridge.close());
+
+  const snapshot = await bridge.snapshot('a');
+  mock.setSendReceipt({ deliveryStatus: 'queued' });
+  const sendRes = await bridge.send('a', 'queued steer', 'm-q', snapshot, () => true, 'at');
+  assert.deepEqual(sendRes, { queued: true });
 });

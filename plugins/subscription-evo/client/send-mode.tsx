@@ -1,9 +1,11 @@
+import { useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
-import type { PluginAgentPanelProps } from '@getpaseo/plugin/client';
+import { Icon } from '@getpaseo/plugin/client/ui';
+import type { PluginHostProps } from '@getpaseo/plugin/client';
 import type { Trigger } from '../shared/model';
 import { useCopy } from './messages';
 
-/** Compact composer control; full SettingsSelect rows belong on the settings page. */
+/** Compact segmented mode selector with themed icons. */
 export function SendMode({
   theme,
   compact,
@@ -11,13 +13,20 @@ export function SendMode({
   disabled,
   onChange,
 }: {
-  theme: PluginAgentPanelProps['theme'];
+  theme: PluginHostProps['theme'];
   compact: boolean;
   value: Trigger['kind'];
   disabled: boolean;
   onChange(value: Trigger['kind']): void;
 }) {
   const c = useCopy();
+  const [hovered, setHovered] = useState<Trigger['kind'] | null>(null);
+  const visibleModes: readonly Trigger['kind'][] = ['at', 'quota', 'idle'];
+  const catalog: Record<Trigger['kind'], { title: string; icon: string }> = {
+    at: { title: c('定时', 'At a time'), icon: 'Clock' },
+    quota: { title: c('额度恢复', 'After quota'), icon: 'Gauge' },
+    idle: { title: c('空闲时', 'When idle'), icon: 'MessageSquare' },
+  };
   return (
     <View
       accessibilityLabel={c('发送条件', 'Send when')}
@@ -31,46 +40,60 @@ export function SendMode({
         borderColor: theme.colors.border,
       }}
     >
-      {(
-        [
-          ['at', c('定时', 'At a time')],
-          ['quota', c('额度恢复', 'After quota')],
-          ['idle', c('空闲时', 'When idle')],
-        ] as const
-      ).map(([mode, title]) => (
-        <Pressable
-          key={mode}
-          accessibilityRole="button"
-          accessibilityLabel={title}
-          accessibilityState={{ selected: value === mode, disabled }}
-          disabled={disabled}
-          onPress={() => onChange(mode)}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            minHeight: compact ? 38 : 30,
-            alignItems: 'center',
-            justifyContent: 'center',
-            paddingHorizontal: 4,
-            paddingVertical: 6,
-            borderRadius: 5,
-            opacity: disabled ? 0.5 : 1,
-            backgroundColor: value === mode ? theme.colors.surface2 : 'transparent',
-          }}
-        >
-          <Text
-            style={{
-              fontSize: 13,
-              lineHeight: 18,
-              textAlign: 'center',
-              color: value === mode ? theme.colors.foreground : theme.colors.foregroundMuted,
-              fontWeight: value === mode ? '500' : '400',
-            }}
+      {visibleModes.map((mode) => {
+        const { title, icon } = catalog[mode];
+        const active = value === mode;
+        return (
+          <Pressable
+            key={mode}
+            accessibilityRole="button"
+            accessibilityLabel={title}
+            accessibilityState={{ selected: active, disabled }}
+            disabled={disabled}
+            onPress={() => onChange(mode)}
+            onHoverIn={() => setHovered(mode)}
+            onHoverOut={() => setHovered((current) => (current === mode ? null : current))}
+            style={({ pressed }) => ({
+              flex: 1,
+              minWidth: 0,
+              minHeight: compact ? 38 : 30,
+              flexDirection: 'row',
+              gap: 5,
+              alignItems: 'center',
+              justifyContent: 'center',
+              paddingHorizontal: 6,
+              paddingVertical: 5,
+              borderRadius: 6,
+              opacity: disabled ? 0.5 : 1,
+              backgroundColor: active
+                ? theme.colors.surface2
+                : pressed || hovered === mode
+                  ? theme.colors.surface0
+                  : 'transparent',
+              borderWidth: active ? 1 : 0,
+              borderColor: active ? theme.colors.border : 'transparent',
+            })}
           >
-            {title}
-          </Text>
-        </Pressable>
-      ))}
+            <Icon
+              name={icon}
+              size={13}
+              color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+            />
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: 13,
+                lineHeight: 18,
+                textAlign: 'center',
+                color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                fontWeight: active ? '600' : '400',
+              }}
+            >
+              {title}
+            </Text>
+          </Pressable>
+        );
+      })}
     </View>
   );
 }

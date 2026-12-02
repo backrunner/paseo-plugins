@@ -52,6 +52,19 @@ export const launchList = defineRpc({
     error: z.string().nullable(),
   }),
 });
+export const launchCounts = defineRpc({
+  name: 'launch.counts',
+  input: z.object({}),
+  output: z.record(
+    z.string(),
+    z.object({ count: z.number().int().positive(), needsReview: z.boolean() }),
+  ),
+});
+export const launchRead = defineRpc({
+  name: 'launch.read',
+  input: z.object({ id }),
+  output: Launch,
+});
 export const launchConnect = defineRpc({
   name: 'launch.connect',
   input: z.object({ home: z.string().max(4096) }),
@@ -67,7 +80,7 @@ export const launchEdit = defineRpc({
   input: z.object({
     id,
     revision: z.number().int().nonnegative(),
-    action: z.enum(['pause', 'begin-edit', 'resume', 'cancel', 'update', 'check']),
+    action: z.enum(['cancel', 'update', 'check']),
     details: LaunchDetails.optional(),
   }),
   output: z.object({ launch: Launch }),
@@ -95,20 +108,11 @@ export const edit = defineRpc({
     agentId: id,
     id,
     revision: z.number().int(),
-    action: z.enum([
-      'cancel',
-      'withdraw',
-      'begin-edit',
-      'pause',
-      'resume',
-      'release',
-      'up',
-      'edit',
-    ]),
+    action: z.enum(['cancel', 'withdraw', 'up', 'edit']),
     text: z.string().trim().min(1).max(16000).optional(),
     trigger: Trigger.optional(),
-    requestId: id.optional(),
     allowDelivery: z.boolean().optional(),
+    requestId: id.optional(),
   }),
   output: z.object({ ok: z.boolean(), job: Job.optional() }),
 });
@@ -120,7 +124,6 @@ export const revise = defineRpc({
     requestId: id,
     text: z.string().trim().min(1).max(16000),
     trigger: Trigger,
-    allowDelivery: z.boolean(),
   }),
   output: z.union([edit.output, z.object({ rejected: z.string() })]),
 });
@@ -140,11 +143,6 @@ export const policy = defineRpc({
       maxRetries: true,
     }),
   }),
-  output: z.object({ ok: z.boolean() }),
-});
-export const pause = defineRpc({
-  name: 'queue.pause',
-  input: z.object({ agentId: id }),
   output: z.object({ ok: z.boolean() }),
 });
 export const goal = defineRpc({

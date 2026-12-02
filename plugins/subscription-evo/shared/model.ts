@@ -48,7 +48,8 @@ export const Job = z.object({
   expiresAt: z.number(),
   dueAt: z.number().nullable(),
   status: z.enum(['queued', 'dispatching', 'sent', 'unknown', 'canceled', 'expired']),
-  paused: z.boolean(),
+  // Earlier clients can leave a message held or delegate delivery to the session policy.
+  paused: z.boolean().default(false),
   manual: z.boolean().default(false),
   deliveryRequested: z.boolean().default(false),
   lastEdit: z.object({ id: z.string(), signature: z.string() }).nullable().default(null),
@@ -80,13 +81,21 @@ export const LaunchInput = LaunchDetails.extend({
   directory: z.string().min(1).max(4096),
   config: LaunchConfig,
 });
+export const LaunchStatus = z.enum([
+  'scheduled',
+  'paused',
+  'starting',
+  'started',
+  'unknown',
+  'canceled',
+]);
 export const Launch = LaunchInput.extend({
   id: z.uuid(),
   agentId: z.uuid(),
   serverId: z.string(),
   workspaceName: z.string(),
   revision: z.number().int().nonnegative(),
-  status: z.enum(['scheduled', 'paused', 'starting', 'started', 'unknown', 'canceled']),
+  status: LaunchStatus,
   problem: z.enum(['workspace', 'connection', 'unconfirmed']).nullable(),
   receipt: z.string(),
 });
@@ -95,6 +104,7 @@ export const LaunchSummary = Launch.pick({
   requestId: true,
   serverId: true,
   agentId: true,
+  workspaceId: true,
   workspaceName: true,
   at: true,
   revision: true,
@@ -127,7 +137,6 @@ export const freshState = (): State => ({
 export const freshPolicy = (): Policy => Policy.parse({});
 export const queued = (job: Job) => job.status === 'queued';
 export const timedMessage = (job: Job) => job.source === 'user' && job.trigger.kind === 'at';
-export const scheduledMessage = (job: Job) => job.source === 'user' && job.trigger.kind !== 'idle';
 
 export const GoalReport = z.object({
   nonce: z.string(),

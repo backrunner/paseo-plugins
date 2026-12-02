@@ -4,6 +4,7 @@ import type { launchEdit } from '../shared/contracts';
 import type { Launch, LaunchInput } from '../shared/model';
 import type { Store } from './store';
 import { SubmissionRejected } from './rejection';
+import type { Notifier } from './usage';
 
 type Create = z.output<typeof LaunchInput>;
 type Edit = z.output<typeof launchEdit.input>;
@@ -26,11 +27,13 @@ export interface LaunchBridge {
 export class LaunchQueue {
   private stopped = false;
   private running: Promise<void> | null = null;
+  private nextCheckAt = new Map<string, number>();
 
   constructor(
     private readonly store: Store,
     private readonly bridge: LaunchBridge,
     private readonly now: () => number,
+    private readonly notifier?: Notifier,
   ) {}
 
   stop() {
@@ -62,7 +65,8 @@ export class LaunchQueue {
       const existing = prior(this.store.state.launches);
       if (existing) return existing;
       this.validateTime(input.at);
-      const workspace = await this.bridge.launchWorkspace(input.workspaceId).catch(() => {
+      const workspace = await this.bridge.launchWorkspace(input.workspaceId).catch((error) => {
+        if (error instanceof SubmissionRejected) throw error;
         throw new SubmissionRejected('Could not verify the target workspace. Try again shortly.');
       });
       if (workspace?.directory !== input.directory)
@@ -118,31 +122,22 @@ export class LaunchQueue {
       if (launch.status !== 'scheduled' && launch.status !== 'paused')
         throw new Error('This scheduled conversation can no longer be changed');
       switch (input.action) {
-        case 'begin-edit':
-          if (launch.status === 'paused') return { launch };
-          launch.status = 'paused';
-          break;
-        case 'pause':
-          launch.status = 'paused';
-          break;
         case 'cancel':
           launch.status = 'canceled';
           break;
-        case 'resume':
-          this.validateTime(launch.at);
-          launch.status = 'scheduled';
-          break;
         case 'update':
-          if (launch.status !== 'paused' || !input.details)
-            throw new Error('Pause this conversation before editing it');
+          if (!input.details) throw new Error('Enter updated message and time');
           this.validateTime(input.details.at);
-          Object.assign(launch, input.details);
+          launch.text = input.details.text;
+          launch.at = input.details.at;
+          launch.status = 'scheduled';
           break;
         default:
           throw new Error('There is no start to verify');
       }
       launch.problem = null;
       launch.revision++;
+      this.nextCheckAt.delete(launch.id);
       return { launch };
     });
   }
@@ -151,34 +146,60 @@ export class LaunchQueue {
     if (this.running || this.stopped || this.store.fault) return;
     const now = this.now();
     if (
-      !this.store.state.launches.some((launch) => launch.status === 'scheduled' && launch.at <= now)
+      !this.store.state.launches.some(
+        (job) =>
+          job.status === 'scheduled' && job.at <= now && (this.nextCheckAt.get(job.id) ?? 0) <= now,
+      )
     )
       return;
-    this.running = this.startNext(now).finally(() => {
+    this.running = this.startNext().finally(() => {
       this.running = null;
     });
     return this.running;
   }
 
-  private async startNext(now: number) {
+  private async startNext() {
+    const now = this.now();
+    const ready = this.store.state.launches
+      .filter(
+        (job) =>
+          job.status === 'scheduled' && job.at <= now && (this.nextCheckAt.get(job.id) ?? 0) <= now,
+      )
+      .sort((left, right) => left.at - right.at)[0];
+    if (!ready) return;
+
+    const prevProblem = ready.problem;
     const launch = await this.store.change(({ launches }) => {
       if (this.stopped) return;
-      const next = launches
-        .filter((job) => job.status === 'scheduled' && job.at <= now)
-        .sort((left, right) => left.at - right.at)[0];
-      if (!next) return;
+      const next = launches.find((job) => job.id === ready.id);
+      if (
+        !next ||
+        next.status !== 'scheduled' ||
+        next.at > this.now() ||
+        (this.nextCheckAt.get(next.id) ?? 0) > this.now()
+      )
+        return;
       next.status = 'starting';
       next.revision++;
       return next;
     });
     if (!launch) return;
+
     let status: Launch['status'] = 'started';
     let problem: Launch['problem'] = null;
     try {
       await this.bridge.createScheduledAgent(launch, () => !this.stopped && !this.store.fault);
+      this.nextCheckAt.delete(launch.id);
     } catch (error) {
-      status = error instanceof LaunchNotStarted ? 'paused' : 'unknown';
-      problem = error instanceof LaunchNotStarted ? error.problem : 'unconfirmed';
+      if (error instanceof LaunchNotStarted) {
+        status = 'scheduled';
+        problem = error.problem;
+        this.nextCheckAt.set(launch.id, this.now() + 30_000);
+      } else {
+        status = 'unknown';
+        problem = 'unconfirmed';
+        this.nextCheckAt.delete(launch.id);
+      }
     }
     await this.store.change(({ launches }) => {
       const saved = launches.find((job) => job.id === launch.id)!;
@@ -186,5 +207,28 @@ export class LaunchQueue {
       saved.problem = problem;
       saved.revision++;
     });
+
+    if (status === 'started') {
+      this.notifier?.notify({
+        title: `Scheduled conversation started · ${launch.workspaceName}`,
+        body: 'Open the conversation to see the first message.',
+        key: `evo-launch-started:${launch.id}`,
+        open: { type: 'agent', agentId: launch.agentId },
+        data: { launchId: launch.id, agentId: launch.agentId },
+      });
+    } else if (status === 'unknown' || prevProblem !== problem) {
+      this.notifier?.notify({
+        title: `Scheduled start needs attention · ${launch.workspaceName}`,
+        body:
+          problem === 'workspace'
+            ? 'The target workspace changed or is unavailable.'
+            : problem === 'connection'
+              ? 'Could not connect to the host to start.'
+              : 'Could not confirm whether the conversation started.',
+        key: `evo-launch-problem:${launch.id}`,
+        open: { type: 'screen', screenId: 'launches' },
+        data: { launchId: launch.id, problem: problem ?? 'unconfirmed' },
+      });
+    }
   }
 }

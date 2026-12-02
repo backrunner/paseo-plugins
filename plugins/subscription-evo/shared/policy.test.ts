@@ -104,6 +104,7 @@ test('commands retain message separators, require timezones and validate delays'
     kind: 'quota',
     delay: { min: 2, max: 5 },
   });
+  assert.throws(() => parseSend('after-quota 2-5m claude:acct -- continue'));
   assert.throws(() => parseSend('after-quota 5-2m -- continue'));
   assert.throws(() => parseSend('at 2026-11-16T09:30 -- continue'));
   assert.throws(() => parseSend('at 2026-02-30T09:30Z -- continue'));

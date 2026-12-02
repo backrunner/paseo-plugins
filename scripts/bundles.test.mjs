@@ -74,6 +74,8 @@ async function clientFixture({
   surface = 'schedule',
   locale = 'en',
   composer,
+  launches: initialLaunches,
+  agents: initialAgents,
 } = {}) {
   const translationSdk = pluginRequire('@getpaseo/plugin/client');
   const { PluginTranslationRuntime, PluginTranslationProvider } = pluginRequire(
@@ -99,6 +101,9 @@ async function clientFixture({
     screens = new Map(),
     composerItems = new Map(),
     settingsScreens = new Map(),
+    sidebarFooterItems = new Map(),
+    workspaceRowBadges = new Map(),
+    notificationOpenHandlers = [],
     openedSettings = [];
   let openedScreen;
   let rejected = null;
@@ -109,7 +114,13 @@ async function clientFixture({
     request;
   const mutations = [],
     copied = [],
-    launchRequests = [];
+    launchRequests = [],
+    policyRequests = [],
+    toasts = [];
+  const launches = structuredClone(initialLaunches ?? []);
+  const agents = structuredClone(
+    initialAgents ?? [{ id: 'a', workspaceId: 'workspace', background: false }],
+  );
   const theme = {
     colors: {
       foreground: dark ? '#ededed' : '#111111',
@@ -118,6 +129,8 @@ async function clientFixture({
       surface1: dark ? '#181818' : '#f9f9f9',
       surface2: dark ? '#242424' : '#eeeeee',
       border: dark ? '#333333' : '#dddddd',
+      statusSuccess: '#16a34a',
+      statusWarning: '#d97706',
       statusDanger: '#b93434',
       accent: '#6252cf',
       accentForeground: '#ffffff',
@@ -125,11 +138,51 @@ async function clientFixture({
   };
   const state = { version: 1, revision: 0, jobs: [], policies: {}, events: [] };
   const rpc = async (contract, input) => {
-    if (contract.name === 'launch.list') return { launches: [], connected, error: null };
+    if (contract.name === 'launch.list')
+      return {
+        launches: launches.map(({ text, ...summary }) => structuredClone(summary)),
+        connected,
+        error: null,
+      };
+    if (contract.name === 'launch.read')
+      return structuredClone(launches.find((launch) => launch.id === input.id));
+    if (contract.name === 'launch.counts') {
+      const counts = {};
+      for (const launch of launches) {
+        if (['started', 'canceled'].includes(launch.status)) continue;
+        const group = (counts[launch.workspaceId] ??= { count: 0, needsReview: false });
+        group.count++;
+        group.needsReview ||=
+          Boolean(launch.problem) || ['unknown', 'paused'].includes(launch.status);
+      }
+      return counts;
+    }
     if (contract.name === 'launch.submit') {
       launchRequests.push(input);
       if (fail) throw new Error('Simulated disconnect');
       return { id: 'launch-1' };
+    }
+    if (contract.name === 'launch.edit') {
+      mutations.push(input);
+      const item = launches.find((l) => l.id === input.id);
+      if (!item || item.revision !== input.revision || item.status !== 'scheduled')
+        throw new Error('The scheduled conversation changed');
+      if (input.action === 'cancel') {
+        item.status = 'canceled';
+      } else if (input.action === 'update') {
+        item.text = input.details.text;
+        item.preview = input.details.text;
+        item.at = input.details.at;
+      } else throw new Error(`Unexpected launch action: ${input.action}`);
+      item.revision++;
+      return { launch: structuredClone(item) };
+    }
+    if (contract.name === 'policy.save') {
+      policyRequests.push(input);
+      if (fail === true) throw new Error('Simulated disconnect');
+      state.policies[input.agentId] = structuredClone(input.values);
+      state.revision++;
+      return { ok: true };
     }
     if (contract.name === 'queue.counts') {
       if (countFailure) throw new Error('Host unavailable');
@@ -163,8 +216,6 @@ async function clientFixture({
           status: 'queued',
           revision: 0,
           wait: 'queued',
-          manual: input.allowDelivery === true,
-          paused: input.allowDelivery === false,
           dueAt: null,
         };
         state.jobs.push(job);
@@ -178,24 +229,13 @@ async function clientFixture({
       const job = state.jobs.find((j) => j.id === input.id && j.agentId === input.agentId);
       if (!job || job.revision !== input.revision || job.status !== 'queued')
         throw new Error('Queue changed');
-      if (input.action === 'begin-edit') {
-        job.paused = true;
-        job.manual = false;
-      } else if (input.action === 'withdraw') {
+      if (input.action === 'withdraw') {
         job.status = 'canceled';
         job.wait = 'withdrawn';
-      } else if (input.action === 'pause') {
-        job.paused = true;
-        job.manual = false;
-      } else if (input.action === 'release') {
-        job.paused = false;
-        job.manual = true;
       } else if (input.action === 'edit') {
         Object.assign(job, {
           text: input.text,
           trigger: input.trigger,
-          manual: input.allowDelivery,
-          paused: !input.allowDelivery,
           lastEdit: { id: input.requestId, signature: 'fixture' },
         });
       } else throw new Error(`Unexpected action: ${input.action}`);
@@ -236,7 +276,9 @@ async function clientFixture({
     defineTranslations: translationSdk.defineTranslations,
     useTranslation: translationSdk.useTranslation,
     useAgent: (_id, select) => select({ provider: 'codex' }),
+    useAgents: ({ where } = {}) => agents.filter((a) => !where || where(a)),
     useComposer: () => composer,
+    useComposers: () => (composer ? [composer] : []),
     usePaseo: () => paseo,
     useRpc: (contract) => React.useCallback((input) => rpc(contract, input), [contract]),
     useSettings: () => ({
@@ -258,17 +300,49 @@ async function clientFixture({
       'ScrollView',
       'TextInput',
       'SettingsSection',
+      'SettingsCard',
+      'SettingsRow',
       'SettingsSwitch',
       'SettingsInput',
       'SettingsSelect',
+      'SidebarRow',
+      'WorkspaceRowBadge',
       'Icon',
       'Action',
     ].map((name) => [name, primitive(name)]),
   );
+  ui.Modal = Object.assign(
+    function MockModal(props) {
+      return props.visible === false ? null : React.createElement('Modal', props, props.children);
+    },
+    { Content: primitive('ModalContent') },
+  );
+  ui.useToast = () => ({
+    show(msg) {
+      toasts.push({ kind: 'show', msg });
+    },
+    error(msg) {
+      toasts.push({ kind: 'error', msg });
+    },
+  });
   ui.copyText = async (value) => {
     copied.push(value);
   };
-  ui.FlatList = ({ ListHeaderComponent }) => ListHeaderComponent;
+  ui.FlatList = ({ ListHeaderComponent, data = [], renderItem, keyExtractor }) =>
+    React.createElement(
+      'FlatList',
+      null,
+      ListHeaderComponent,
+      renderItem
+        ? data.map((item, index) =>
+            React.createElement(
+              React.Fragment,
+              { key: keyExtractor ? keyExtractor(item, index) : String(index) },
+              renderItem({ item, index }),
+            ),
+          )
+        : null,
+    );
   const contribute = await evaluate('client', (name) =>
     name === '@getpaseo/plugin/client'
       ? sdk
@@ -293,6 +367,18 @@ async function clientFixture({
     addComposerItem: (value) => {
       composerItems.set(value.id, value.Component);
       return () => composerItems.delete(value.id);
+    },
+    addSidebarFooterItem: (value) => {
+      sidebarFooterItems.set(value.id, value.Component);
+      return () => sidebarFooterItems.delete(value.id);
+    },
+    addWorkspaceRowBadgeItem: (value) => {
+      workspaceRowBadges.set(value.id, value.Component);
+      return () => workspaceRowBadges.delete(value.id);
+    },
+    onNotificationOpen: (handler) => {
+      notificationOpenHandlers.push(handler);
+      return () => {};
     },
     addCommandCenterItem: (value) => {
       commands.push(value);
@@ -326,13 +412,17 @@ async function clientFixture({
         ? composerItems.get('schedule-launch')
         : target === 'launch-screen'
           ? screens.get('launches')
-          : target === 'settings'
-            ? settingsScreens.get('automation')
-            : target === 'goal'
-              ? panels.get('goal')
-              : target === 'panel'
-                ? panel
-                : pills.find((p) => p.id === target).button.behavior.Content;
+          : target === 'sidebar-footer'
+            ? sidebarFooterItems.get('launches')
+            : target === 'workspace-badge'
+              ? workspaceRowBadges.get('workspace-badge')
+              : target === 'settings'
+                ? settingsScreens.get('automation')
+                : target === 'goal'
+                  ? panels.get('goal')
+                  : target === 'panel'
+                    ? panel
+                    : pills.find((p) => p.id === target).button.behavior.Content;
     return React.createElement(
       query.QueryClientProvider,
       { client: queryClient },
@@ -344,9 +434,13 @@ async function clientFixture({
           layout: { compact, platform: 'web' },
           host: { id: target === 'launch-screen' ? agentId : 'h' },
           context: 'agent',
-          workspaceId: 'w',
+          workspaceId: 'workspace',
           agentId,
           params: target === 'launch-screen' ? (openedScreen?.params ?? {}) : { agentId },
+          currentScreen: openedScreen ?? null,
+          openScreen: (value) => {
+            openedScreen = value;
+          },
           close() {},
         }),
       ),
@@ -408,6 +502,13 @@ async function clientFixture({
     pills,
     commands,
     launchRequests,
+    policyRequests,
+    launches,
+    agents,
+    toasts,
+    notificationOpenHandlers,
+    sidebarFooterItems,
+    workspaceRowBadges,
     openedScreen: () => openedScreen,
     setFail: (v) => {
       fail = v;
@@ -429,6 +530,8 @@ async function clientFixture({
       assert.ok(button, label);
       await act(async () => {
         await button.props.onPress();
+      });
+      await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 20));
       });
     },
@@ -553,7 +656,8 @@ test('simulated queue RPC failure preserves input and retries with the same requ
         .find((n) => n.props.accessibilityLabel === 'Message')
         .props.onChangeText('keep this message'),
     );
-    await f.press('Queue without sending');
+    assert.ok(!buttons(f).includes('Queue without sending'));
+    await f.press('Schedule message');
     const id = f.request().requestId;
     assert.equal(
       f.renderer.root
@@ -562,9 +666,8 @@ test('simulated queue RPC failure preserves input and retries with the same requ
       'keep this message',
     );
     f.setFail(false);
-    await f.press('Queue without sending');
+    await f.press('Schedule message');
     assert.equal(f.request().requestId, id);
-    assert.equal(f.request().allowDelivery, false);
     await f.press('Send later');
     assert.equal(
       f.renderer.root
@@ -653,7 +756,6 @@ test('composer popover schedules quota recovery without a slash command or works
     });
     await f.press('Schedule message');
     assert.deepEqual(f.request().trigger, { kind: 'quota', delay: { min: 2, max: 5 } });
-    assert.equal(f.request().allowDelivery, true);
     assert.equal(f.request().agentId, 'a');
     assert.equal(f.request().text, 'resume this conversation');
     assert.equal(f.openCount(), 0);
@@ -859,7 +961,7 @@ const enterMessage = (f, text) => act(async () => messageInput(f).props.onChange
 const buttons = (f) =>
   f.renderer.root.findAllByType('Pressable').map((n) => n.props.accessibilityLabel);
 
-test('queue editing pauses before opening, keeps a separate draft and restores it across popup and conversation changes', async () => {
+test('queue editing opens directly without pausing, keeps a separate draft and restores it across popup and conversation changes', async () => {
   const f = await clientFixture();
   try {
     await enterMessage(f, 'scheduled original');
@@ -871,10 +973,9 @@ test('queue editing pauses before opening, keeps a separate draft and restores i
     await enterMessage(f, 'unrelated new draft');
     await f.press('Queue 1');
     await f.press('Edit');
-    assert.equal(f.mutations[0].action, 'begin-edit');
-    assert.equal(job.paused, true);
-    assert.equal(job.manual, false);
+    assert.equal(f.mutations.length, 0, 'Opening edit does not issue a pause RPC');
     assert.equal(messageInput(f).props.value, 'scheduled original');
+    assert.ok(!buttons(f).includes('Save paused'));
     await enterMessage(f, 'revised content');
     await f.retarget('another-agent');
     assert.equal(messageInput(f).props.value, '');
@@ -888,13 +989,11 @@ test('queue editing pauses before opening, keeps a separate draft and restores i
     );
     await f.press('Continue editing');
     assert.equal(messageInput(f).props.value, 'revised content');
-    await f.press('Save and schedule');
+    await f.press('Save changes');
     assert.equal(f.state.jobs.length, 1);
     assert.equal(job.id, originalId);
     assert.equal(job.text, 'revised content');
     assert.deepEqual(job.trigger, { kind: 'quota', delay: { min: 2, max: 5 } });
-    assert.equal(job.manual, true);
-    assert.equal(job.paused, false);
     await f.press('Send later');
     assert.equal(messageInput(f).props.value, 'unrelated new draft');
   } finally {
@@ -902,7 +1001,7 @@ test('queue editing pauses before opening, keeps a separate draft and restores i
   }
 });
 
-test('discarding an edit leaves the original paused; withdrawing removes it and keeps its history', async () => {
+test('discarding an edit leaves the original intact; withdrawing removes it and keeps its history', async () => {
   const f = await clientFixture();
   try {
     await enterMessage(f, 'original');
@@ -911,7 +1010,7 @@ test('discarding an edit leaves the original paused; withdrawing removes it and 
     await enterMessage(f, 'unsaved');
     await f.press('Discard edit');
     assert.equal(f.state.jobs[0].text, 'original');
-    assert.equal(f.state.jobs[0].paused, true);
+    assert.equal(f.state.jobs[0].status, 'queued');
     await f.press('Withdraw');
     assert.equal(f.state.jobs[0].status, 'canceled');
     assert.equal(f.pills.find((p) => p.id === 'queue').button.visible, false);
@@ -924,25 +1023,19 @@ test('discarding an edit leaves the original paused; withdrawing removes it and 
   }
 });
 
-test('a failed edit hold never opens an unsafe editor and a lost save acknowledgement reconciles', async () => {
+test('a lost save acknowledgement reconciles without duplicating edits', async () => {
   const f = await clientFixture();
   try {
     await enterMessage(f, 'original');
     await f.press('Schedule message');
-    f.setFail(true);
-    await f.press('Edit');
-    assert.equal(messageInput(f), undefined);
-    assert.equal(f.state.jobs[0].paused, false);
-    f.setFail(false);
     await f.press('Edit');
     await enterMessage(f, 'saved once');
     f.setFail('after-write');
-    await f.press('Save paused');
+    await f.press('Save changes');
     await f.refresh();
     assert.equal(messageInput(f), undefined);
     assert.equal(f.state.jobs.length, 1);
     assert.equal(f.state.jobs[0].text, 'saved once');
-    assert.equal(f.state.jobs[0].paused, true);
     assert.equal(f.mutations.filter((m) => m.action === 'edit').length, 1);
   } finally {
     await f.dispose();
@@ -957,16 +1050,16 @@ test('unconfirmed edit locks its payload and reuses its receipt after reopening'
     await f.press('Edit');
     await enterMessage(f, 'retry safely');
     f.setFail(true);
-    await f.press('Save paused');
+    await f.press('Save changes');
     const attempted = f.mutations.at(-1);
     await f.reopen();
     assert.equal(messageInput(f).props.value, 'retry safely');
     assert.equal(messageInput(f).props.editable, false);
     f.setFail(false);
-    await f.press('Save paused');
+    await f.press('Save changes');
     assert.equal(f.mutations.at(-1).requestId, attempted.requestId);
     assert.equal(f.state.jobs.length, 1);
-    assert.equal(f.state.jobs[0].paused, true);
+    assert.equal(f.state.jobs[0].text, 'retry safely');
   } finally {
     await f.dispose();
   }
@@ -989,7 +1082,7 @@ test('dispatching and uncertain outcomes do not offer edit or withdrawal', async
   }
 });
 
-test('secondary queue actions stay reachable and preserve scheduling intent', async () => {
+test('secondary queue actions stay reachable without exposing pause controls', async () => {
   const f = await clientFixture();
   try {
     await enterMessage(
@@ -1002,16 +1095,10 @@ test('secondary queue actions stay reachable and preserve scheduling intent', as
     assert.ok(!buttons(f).includes('Copy full message'));
     assert.ok(!buttons(f).includes('Delivery history'), 'No empty history action');
     await f.press('More actions');
+    assert.ok(!buttons(f).includes('Pause'));
+    assert.ok(!buttons(f).includes('Allow scheduled delivery'));
     await f.press('Copy full message');
     assert.deepEqual(f.copied, [f.state.jobs[0].text]);
-    await f.press('More actions');
-    await f.press('Pause');
-    assert.equal(f.state.jobs[0].paused, true);
-    await f.press('More actions');
-    await f.press('Allow scheduled delivery');
-    assert.equal(f.state.jobs[0].paused, false);
-    assert.equal(f.state.jobs[0].manual, true);
-    assert.equal(f.state.jobs[0].trigger.kind, 'at');
     await f.press('More actions');
     await f.press('Show full message');
     assert.ok(
@@ -1026,7 +1113,7 @@ test('secondary queue actions stay reachable and preserve scheduling intent', as
   }
 });
 
-test('scheduled delivery is explained and pause-all remains reachable when continuation is paused', async () => {
+test('scheduled delivery shows quota waiting states without pause controls', async () => {
   const f = await clientFixture();
   try {
     assert.ok(
@@ -1045,7 +1132,7 @@ test('scheduled delivery is explained and pause-all remains reachable when conti
     await f.press('Schedule message');
     f.state.policies.a = { automatic: false, paused: true, notice: 'manual-input' };
     await f.refresh();
-    assert.ok(buttons(f).includes('Pause all delivery'));
+    assert.ok(!buttons(f).includes('Pause all delivery'));
     assert.ok(
       f.renderer.root
         .findAllByType('Text')
@@ -1057,31 +1144,26 @@ test('scheduled delivery is explained and pause-all remains reachable when conti
       job.wait = 'quota-exhausted';
     }
     await f.refresh();
-    assert.ok(buttons(f).includes('Pause all delivery'), 'Quota schedules can still be paused');
+    assert.ok(!buttons(f).includes('Pause all delivery'));
     assert.ok(
       f.renderer.root
         .findAllByType('Text')
         .some((n) => n.props.children === 'Waiting for quota recovery'),
     );
-    f.state.jobs[0].paused = true;
-    f.state.jobs[0].manual = false;
     f.state.jobs[0].wait = 'quota-auth';
     await f.refresh();
     assert.ok(
       f.renderer.root
         .findAllByType('Text')
-        .some(
-          (n) =>
-            n.props.children === 'Quota authentication failed or expired; sign in before resuming',
-        ),
-      'A quota hold shows its actionable cause instead of only Paused',
+        .some((n) => n.props.children === 'Quota authentication error; waiting for recovery'),
+      'A quota error shows its waiting status instead of paused',
     );
   } finally {
     await f.dispose();
   }
 });
 
-test('a concurrent queue change disables stale saves and reopening an edit pauses the latest revision', async () => {
+test('a concurrent queue change disables stale saves and updating edit version refreshes the revision', async () => {
   const f = await clientFixture();
   try {
     await enterMessage(f, 'original');
@@ -1089,18 +1171,235 @@ test('a concurrent queue change disables stale saves and reopening an edit pause
     await f.press('Edit');
     await enterMessage(f, 'local changes');
     f.state.jobs[0].revision++;
-    f.state.jobs[0].paused = false;
     await f.refresh();
     const save = f.renderer.root
       .findAllByType('Pressable')
-      .find((n) => n.props.accessibilityLabel === 'Save and schedule');
+      .find((n) => n.props.accessibilityLabel === 'Save changes');
     assert.equal(save.props.disabled, true);
     await f.press('Update edit version');
-    assert.equal(f.state.jobs[0].paused, true);
     assert.equal(messageInput(f).props.value, 'local changes');
-    await f.press('Save paused');
+    await f.press('Save changes');
     assert.equal(f.state.jobs[0].text, 'local changes');
-    assert.equal(f.state.jobs[0].paused, true);
+    assert.equal(f.state.jobs[0].status, 'queued');
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('After quota follows the conversation subscription without a subscription picker in English and Chinese', async () => {
+  for (const locale of ['en', 'zh-CN'])
+    for (const compact of [false, true]) {
+      const f = await clientFixture({
+        locale,
+        compact,
+        dark: compact,
+      });
+      try {
+        await f.press(locale === 'zh-CN' ? '额度恢复' : 'After quota');
+        for (const text of f.renderer.root.findAllByType('Text'))
+          assert.ok(text.props.style?.color, 'Every After quota text uses theme color');
+        assert.equal(f.renderer.root.findAllByType('ScrollView').length, 0);
+        assert.equal(f.renderer.root.findAllByType('SettingsSwitch').length, 0);
+        assert.equal(
+          buttons(f).some((label) => label === 'Quota subscription' || label === '订阅额度'),
+          false,
+          'Subscription picker must not appear on After quota',
+        );
+        await f.press(locale === 'zh-CN' ? '5–10 分钟' : '5–10 min');
+        const msgInput = f.renderer.root
+          .findAllByType('TextInput')
+          .find(
+            (n) => n.props.accessibilityLabel === (locale === 'zh-CN' ? '消息内容' : 'Message'),
+          );
+        await act(async () => msgInput.props.onChangeText('resume on conversation sub'));
+        await f.press(locale === 'zh-CN' ? '安排发送' : 'Schedule message');
+        assert.deepEqual(f.request().trigger, {
+          kind: 'quota',
+          delay: { min: 5, max: 10 },
+        });
+      } finally {
+        await f.dispose();
+      }
+    }
+});
+
+test('composer draft pull populates compose message from active agent composer', async () => {
+  const f = await clientFixture({
+    composer: { prompt: 'Continue with PR review' },
+  });
+  try {
+    await f.press('Use composer text');
+    assert.equal(messageInput(f).props.value, 'Continue with PR review');
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('continuation settings validate numeric bounds inline and save without subscription selection', async () => {
+  const f = await clientFixture();
+  try {
+    await f.invokeSlash('evo-retry');
+    await f.reopen('settings');
+    assert.equal(buttons(f).includes('Quota subscription'), false);
+    const quotaSwitch = f.renderer.root
+      .findAllByType('SettingsSwitch')
+      .find((n) => n.props.label === 'Continue after quota recovery');
+    assert.ok(quotaSwitch);
+    await act(async () => quotaSwitch.props.onValueChange(true));
+    await f.press('Save settings');
+    assert.equal(f.policyRequests.length, 1);
+    assert.equal(f.policyRequests[0].values.quotaResume, true);
+    assert.equal('quotaReportId' in f.policyRequests[0].values, false);
+
+    const retriesField = f.renderer.root
+      .findAllByType('SettingsInput')
+      .find((n) => n.props.label === 'Maximum consecutive recovery attempts');
+    assert.ok(retriesField);
+    await act(async () => retriesField.props.onChangeText('0'));
+    assert.equal(retriesField.props.error, 'Enter a whole number from 1 to 10');
+    const saveBtn = f.renderer.root
+      .findAllByType('Pressable')
+      .find((n) => n.props.accessibilityLabel === 'Save settings');
+    assert.equal(saveBtn.props.disabled, true);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('scheduled conversation draft normalizes empty options and schedules a future time', async () => {
+  const composer = {
+    context: 'draft',
+    prompt: 'Start at chosen time',
+    agent: {
+      provider: 'claude',
+      model: '',
+      mode: '',
+      thinking: '',
+      options: {},
+    },
+  };
+  const f = await clientFixture({
+    surface: 'launch-composer',
+    composer,
+  });
+  try {
+    await act(async () => f.renderer.root.findByType('Action').props.onPress());
+    await f.reopen('launch-screen', 'h');
+    await act(async () =>
+      f.renderer.root.findByType('SettingsSelect').props.onValueChange('workspace'),
+    );
+    assert.equal(buttons(f).includes('After quota'), false);
+    await f.press('In 10 min');
+    // The host can remount the screen when switching between compact and wide layouts.
+    const savedTime = f.renderer.root
+      .findAllByType('TextInput')
+      .find((n) => n.props.accessibilityLabel === 'Start time').props.value;
+    await f.reopen('launch-screen', 'h');
+    assert.equal(f.renderer.root.findByType('SettingsSelect').props.value, 'workspace');
+    assert.equal(
+      f.renderer.root
+        .findAllByType('TextInput')
+        .find((n) => n.props.accessibilityLabel === 'Start time').props.value,
+      savedTime,
+    );
+    await f.press('Confirm schedule');
+    assert.equal(f.launchRequests.length, 1);
+    const submitted = f.launchRequests[0];
+    assert.deepEqual(submitted.config, {
+      provider: 'claude',
+      model: null,
+      mode: null,
+      thinking: null,
+      options: {},
+    });
+    assert.ok(submitted.at > Date.now());
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('0.18 sidebar footer, workspace row badge, and notification open handler track dynamic state', async () => {
+  const f = await clientFixture();
+  try {
+    await f.reopen('sidebar-footer');
+    assert.equal(f.renderer.root.findAllByType('SidebarRow').length, 0);
+    f.launches.push({
+      id: 'l-1',
+      workspaceId: 'workspace',
+      status: 'scheduled',
+      problem: null,
+    });
+    await f.reopen('sidebar-footer');
+    const row = f.renderer.root.findByType('SidebarRow');
+    assert.equal(row.props.label, 'Scheduled · 1');
+
+    await f.reopen('workspace-badge');
+    const mutedBadge = f.renderer.root.findByType('WorkspaceRowBadge');
+    assert.equal(mutedBadge.props.label, '1');
+    assert.equal(mutedBadge.props.tone, 'muted');
+
+    f.launches[0].problem = 'workspace';
+    f.state.jobs.push({ id: 'j-1', agentId: 'a', status: 'queued' });
+    await f.reopen('workspace-badge');
+    const warnBadge = f.renderer.root.findByType('WorkspaceRowBadge');
+    assert.equal(warnBadge.props.label, '2');
+    assert.equal(warnBadge.props.tone, 'warning');
+
+    assert.equal(f.notificationOpenHandlers.length, 1);
+    const openedAgents = [];
+    f.notificationOpenHandlers[0]({
+      event: { data: { agentId: 'a' } },
+      openScreen: () => {},
+      navigation: {
+        openAgent(arg) {
+          openedAgents.push(arg);
+        },
+      },
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(openedAgents)), [{ agentId: 'a', focusHost: true }]);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('scheduled launch cards allow direct editing and withdrawal without pause controls', async () => {
+  const f = await clientFixture({
+    surface: 'launch-screen',
+    launches: [
+      {
+        id: 'l-edit-1',
+        requestId: 'req-1',
+        serverId: 'h',
+        agentId: 'a-1',
+        workspaceId: 'workspace',
+        workspaceName: 'Development',
+        text: 'Full initial prompt text',
+        preview: 'Full initial prompt text',
+        at: Date.now() + 60 * 60_000,
+        revision: 0,
+        status: 'scheduled',
+        problem: null,
+      },
+    ],
+  });
+  try {
+    assert.ok(buttons(f).includes('Edit'));
+    assert.ok(buttons(f).includes('Withdraw'));
+    assert.ok(!buttons(f).includes('Pause'));
+    assert.ok(!buttons(f).includes('Resume schedule'));
+    await f.press('Edit');
+    assert.equal(f.mutations.length, 0, 'Opening launch editor does not pause the launch');
+    const promptInput = f.renderer.root
+      .findAllByType('TextInput')
+      .find((n) => n.props.accessibilityLabel === 'First message');
+    assert.equal(promptInput.props.value, 'Full initial prompt text');
+    await act(async () => promptInput.props.onChangeText('Updated launch prompt'));
+    await f.press('Save changes');
+    assert.equal(f.mutations[0].action, 'update');
+    assert.equal(f.launches[0].text, 'Updated launch prompt');
+    assert.equal(f.launches[0].status, 'scheduled');
+    await f.press('Withdraw');
+    assert.equal(f.launches[0].status, 'canceled');
   } finally {
     await f.dispose();
   }

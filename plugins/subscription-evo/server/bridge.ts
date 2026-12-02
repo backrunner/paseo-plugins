@@ -5,10 +5,11 @@ import { lstat, realpath, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { AgentSnapshotPayload } from '@getpaseo/protocol/messages';
+import type { AgentSnapshotPayload, UsageReportEntry } from '@getpaseo/protocol/messages';
 import { classifyError, type QuotaReport } from '../shared/policy';
 import type { Launch } from '../shared/model';
 import { LaunchNotStarted, type LaunchBridge } from './launches';
+import { SubmissionRejected } from './rejection';
 
 export type Agent = AgentSnapshotPayload;
 export type DeliveryMode = 'idle' | 'at';
@@ -17,7 +18,7 @@ export interface Bridge {
   usage(id: string): Promise<QuotaReport[]>;
   turnText(id: string, turnId: string): Promise<string | null>;
   hasMessage(id: string, messageId: string): Promise<boolean>;
-  latestIs(id: string, messageId: string): Promise<boolean>;
+  latestUserMessageIds(id: string): Promise<string[]>;
   send(
     id: string,
     text: string,
@@ -25,7 +26,7 @@ export interface Bridge {
     expected: Agent,
     allowed: () => boolean,
     mode?: DeliveryMode,
-  ): Promise<void>;
+  ): Promise<{ queued?: boolean } | void>;
   close(): Promise<void>;
 }
 export const providerKey = (a: Agent) => JSON.stringify([a.provider, a.model, a.persistence]);
@@ -35,7 +36,7 @@ export const idle = (a: Agent) =>
   !a.providerUnavailable &&
   !a.activeTurn &&
   !a.pendingPermissions.length &&
-  ['idle', 'error'].includes(a.status);
+  ['idle', 'error', 'closed'].includes(a.status);
 export const fingerprint = (a: Agent) =>
   JSON.stringify([
     a.lastUserMessageAt,
@@ -168,7 +169,10 @@ export class LocalBridge implements Bridge, LaunchBridge {
     return result.agent;
   }
   async launchWorkspace(id: string) {
-    const workspace = await (await this.readClient()).findWorkspace(id);
+    const client = await this.readClient();
+    if (client.getLastServerInfoMessage()?.features?.creationLifecycle !== true)
+      throw new SubmissionRejected('This host does not support scheduled conversation starts.');
+    const workspace = await client.findWorkspace(id);
     const directory = workspace?.workspaceDirectory;
     if (
       !workspace ||
@@ -256,18 +260,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
       id: entry.id,
       fetchedAt: Date.parse(entry.fetchedAt),
       available: entry.report.status === 'available',
-      problem:
-        entry.report.status === 'unavailable'
-          ? entry.report.problem.kind === 'expired' ||
-            (entry.report.problem.kind === 'rejected' &&
-              [401, 403].includes(entry.report.problem.status))
-            ? ('auth' as const)
-            : ('unavailable' as const)
-          : entry.report.status === 'error'
-            ? classifyError(entry.report.error) === 'auth'
-              ? ('auth' as const)
-              : ('unavailable' as const)
-            : undefined,
+      problem: reportProblem(entry),
       windows:
         entry.report.status === 'available'
           ? entry.report.windows.map((w) => ({
@@ -296,14 +289,13 @@ export class LocalBridge implements Bridge, LaunchBridge {
         (e.item.messageId === messageId || e.item.clientMessageId === messageId),
     );
   }
-  async latestIs(id: string, messageId: string) {
+  async latestUserMessageIds(id: string) {
     const item = (await this.history(id))
       .filter((e) => e.item.type === 'user_message')
       .at(-1)?.item;
-    return (
-      item?.type === 'user_message' &&
-      (item.messageId === messageId || item.clientMessageId === messageId)
-    );
+    return item?.type === 'user_message'
+      ? [item.messageId, item.clientMessageId].filter((id): id is string => Boolean(id))
+      : [];
   }
   async send(
     id: string,
@@ -331,7 +323,11 @@ export class LocalBridge implements Bridge, LaunchBridge {
         throw new PreconditionChanged('Delivery precondition changed');
       // Timed messages steer an active turn immediately. Idle-only delivery still has a race
       // with other clients because Paseo offers no atomic idle-only send.
-      await client.sendAgentMessage(id, text, { messageId, activeTurnBehavior: 'steer' });
+      const receipt = await client.sendAgentMessage(id, text, {
+        messageId,
+        activeTurnBehavior: 'steer',
+      });
+      return { queued: receipt?.deliveryStatus === 'queued' };
     } finally {
       this.writers.delete(client);
       await client.close().catch(() => {});
@@ -345,6 +341,20 @@ export class LocalBridge implements Bridge, LaunchBridge {
       ...[...this.writers].map((c) => c.close()),
     ]);
   }
+}
+
+function reportProblem(entry: UsageReportEntry): 'auth' | 'unavailable' | undefined {
+  if (entry.report.status === 'unavailable') {
+    const { problem } = entry.report;
+    return problem.kind === 'expired' ||
+      (problem.kind === 'rejected' && [401, 403].includes(problem.status))
+      ? 'auth'
+      : 'unavailable';
+  }
+  if (entry.report.status === 'error') {
+    return classifyError(entry.report.error) === 'auth' ? 'auth' : 'unavailable';
+  }
+  return undefined;
 }
 
 function remainingCapacity(window: { remainingPct?: number | null; usedPct?: number | null }) {

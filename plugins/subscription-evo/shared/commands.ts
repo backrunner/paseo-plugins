@@ -18,7 +18,7 @@ export function parseSend(args: string): { text: string; trigger: TriggerType } 
       throw new Error('Use an ISO date with timezone, for example 2026-11-16T09:30+08:00');
     return { text, trigger: Trigger.parse({ kind: 'at', at: Date.parse(time) }) };
   }
-  const match = /^after-quota (\d+)(?:-(\d+))?m$/.exec(condition);
+  const match = /^after-quota\s+(\d+)(?:-(\d+))?m$/.exec(condition);
   if (match)
     return {
       text,

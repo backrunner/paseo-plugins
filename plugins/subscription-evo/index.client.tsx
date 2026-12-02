@@ -1,8 +1,16 @@
-import type { PluginClientContext } from '@getpaseo/plugin/client';
+import { useQuery } from '@tanstack/react-query';
+import {
+  useAgents,
+  useRpc,
+  useTranslation,
+  type PluginClientContext,
+  type PluginWorkspaceRowBadgeItemProps,
+} from '@getpaseo/plugin/client';
+import { WorkspaceRowBadge } from '@getpaseo/plugin/client/ui';
 import { QueuePanel, GoalPanel } from './client/panel';
 import { AutomationSettings } from './client/settings';
 import { registerEntries } from './client/entries';
-import { registerLaunches } from './client/launches';
+import { registerLaunches, useLaunchCounts } from './client/launches';
 import { messages } from './client/messages';
 import {
   clearClientState,
@@ -16,6 +24,36 @@ import {
 } from './client/drafts';
 import { parseSend } from './shared/commands';
 import * as api from './shared/contracts';
+
+function EvoWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemProps) {
+  const { t } = useTranslation(messages);
+  const readCounts = useRpc(api.counts);
+  const agents = useAgents({
+    hosts: [host.id],
+    where: (a) => a.workspaceId === workspaceId && !a.background,
+  });
+  const countsQuery = useQuery({
+    queryKey: ['evo-queue-counts', host.id],
+    queryFn: () => readCounts({}),
+    refetchInterval: 5000,
+    retry: false,
+  });
+  const launchesQuery = useLaunchCounts(host.id);
+  const countsMap = countsQuery.data ?? {};
+  let queuedMessages = 0;
+  for (const ref of agents) queuedMessages += countsMap[ref.id] ?? 0;
+  const launches = launchesQuery.data?.[workspaceId];
+  const total = queuedMessages + (launches?.count ?? 0);
+  if (!total) return null;
+  return (
+    <WorkspaceRowBadge
+      icon="Clock"
+      label={String(total)}
+      tone={launches?.needsReview ? 'warning' : 'muted'}
+      accessibilityLabel={t('pending', { count: total })}
+    />
+  );
+}
 
 export default function contribute(client: PluginClientContext) {
   client.addSettingsScreen({
@@ -66,7 +104,12 @@ export default function contribute(client: PluginClientContext) {
       const input = parseSend(args);
       if (commandRequests.get(key)?.payload !== args)
         commandRequests.set(key, { payload: args, id: requestId() });
-      await rpc(api.add, { agentId: agent.id, requestId: commandRequests.get(key)!.id, ...input });
+      await rpc(api.add, {
+        agentId: agent.id,
+        requestId: commandRequests.get(key)!.id,
+        allowDelivery: true,
+        ...input,
+      });
       drafts.delete(key);
       commandRequests.delete(key);
       queueChanged();
@@ -95,11 +138,39 @@ export default function contribute(client: PluginClientContext) {
       openPanel('goal');
     },
   });
+  const removeBadge =
+    typeof client.addWorkspaceRowBadgeItem === 'function' &&
+    typeof WorkspaceRowBadge === 'function' &&
+    typeof useAgents === 'function'
+      ? client.addWorkspaceRowBadgeItem({
+          id: 'workspace-badge',
+          title: messages.message('workspaceBadge'),
+          icon: 'Clock',
+          Component: EvoWorkspaceBadge,
+        })
+      : () => {};
+  const removeNotifications =
+    typeof client.onNotificationOpen === 'function'
+      ? client.onNotificationOpen(({ event, openScreen, navigation }) => {
+          if (typeof event.data?.agentId === 'string') {
+            navigation.openAgent({
+              agentId: event.data.agentId,
+              focusHost: true,
+            });
+          } else if (typeof event.data?.screenId === 'string') {
+            openScreen({ screenId: event.data.screenId });
+          } else {
+            openScreen({ screenId: 'launches' });
+          }
+        })
+      : () => {};
   const removeEntries = registerEntries(client);
   const removeLaunches = registerLaunches(client);
   return () => {
     removeLaunches();
     removeEntries();
+    removeNotifications();
+    removeBadge();
     clearClientState();
   };
 }

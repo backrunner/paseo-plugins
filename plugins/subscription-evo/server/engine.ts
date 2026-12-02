@@ -6,7 +6,6 @@ import {
   freshPolicy,
   queued,
   timedMessage,
-  scheduledMessage,
   goalPrompt,
   parseReport,
   type Job,
@@ -14,13 +13,7 @@ import {
   type Policy,
   type Trigger,
 } from '../shared/model';
-import {
-  classifyError,
-  retryDelay,
-  retryAfter,
-  quotaState,
-  type QuotaReport,
-} from '../shared/policy';
+import { classifyError, retryDelay, retryAfter } from '../shared/policy';
 import {
   fingerprint,
   idle,
@@ -33,6 +26,7 @@ import {
 import { Store } from './store';
 import { SubmissionRejected } from './rejection';
 import { LaunchQueue, type LaunchBridge } from './launches';
+import { UsageMonitor, USAGE_INTERVAL, type Notifier } from './usage';
 
 type Add = z.output<typeof rpc.add.input>;
 type Edit = z.output<typeof rpc.edit.input>;
@@ -40,13 +34,12 @@ type Save = z.output<typeof rpc.policy.input>;
 type GoalChange = z.output<typeof rpc.goal.input>;
 type End = PluginHookPayload<'agent.turn.after'>;
 const DAY = 86_400_000;
-const USAGE_INTERVAL = 5000;
 
 function needsSchedulerCheck(job: Job, now: number) {
   if (!queued(job)) return job.status === 'unknown';
   if (job.paused) return false;
   // A fixed deadline needs no host reads until it is due. Lifecycle hooks still run.
-  return !timedMessage(job) || !job.manual || job.quotaHold || (job.dueAt ?? 0) <= now;
+  return !timedMessage(job) || job.quotaHold || (job.dueAt ?? 0) <= now;
 }
 
 /** One serialized scheduler per installation. No host queue or provider configuration is mutated. */
@@ -59,9 +52,8 @@ export class Engine {
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
   private stable = new Map<string, { value: string; at: number }>();
-  private usage = new Map<string, { key: string; at: number; reports: QuotaReport[] }>();
-  private lastUsageAttempt = -Infinity;
   private nextCheckAt = new Map<string, number>();
+  private readonly usageMonitor: UsageMonitor;
   readonly launches: LaunchQueue;
   error: string | null = null;
   constructor(
@@ -69,8 +61,10 @@ export class Engine {
     readonly bridge: Bridge & LaunchBridge,
     readonly now = Date.now,
     readonly random = Math.random,
+    private readonly notifier?: Notifier,
   ) {
-    this.launches = new LaunchQueue(store, bridge, now);
+    this.usageMonitor = new UsageMonitor(bridge, now);
+    this.launches = new LaunchQueue(store, bridge, now, notifier);
   }
   private serial<T>(operation: () => Promise<T>): Promise<T> {
     const task = this.tail.then(() => {
@@ -135,7 +129,16 @@ export class Engine {
       existing.providerKey = key;
       existing.observedUserAt = agent.lastUserMessageAt;
       existing.retryCount = 0;
-      this.usage.delete(agent.id);
+      this.usageMonitor.clearAgent(agent.id);
+      for (const j of state.jobs) {
+        if (j.agentId === agent.id && queued(j) && (j.trigger.kind === 'quota' || j.quotaHold)) {
+          j.quotaIds = [];
+          j.quotaWindowIds = [];
+          j.quotaObservedAt = this.now();
+          j.dueAt = null;
+          j.revision++;
+        }
+      }
     }
     return state.policies[agent.id];
   }
@@ -145,8 +148,9 @@ export class Engine {
         'Queue history is full. Export and reset the plugin store before adding more.',
       );
     const now = this.now();
+    const { allowDelivery, ...message } = input;
     const job: Job = {
-      ...input,
+      ...message,
       id: randomUUID(),
       source,
       goalId,
@@ -155,12 +159,12 @@ export class Engine {
       dueAt:
         input.trigger.kind === 'at' ? input.trigger.at : input.trigger.kind === 'idle' ? now : null,
       status: 'queued',
-      paused: source === 'user' && input.allowDelivery === false,
-      manual: source === 'user' && input.allowDelivery === true,
-      deliveryRequested: source === 'user' && input.allowDelivery === true,
+      paused: allowDelivery === false,
+      manual: source === 'user' && allowDelivery === true,
+      deliveryRequested: allowDelivery === true,
       lastEdit: null,
       revision: 0,
-      wait: input.allowDelivery === false ? 'paused' : 'queued',
+      wait: allowDelivery === false ? 'paused' : 'queued',
       messageId: randomUUID(),
       frozenText: null,
       quotaIds: [],
@@ -247,23 +251,7 @@ export class Engine {
           throw new SubmissionRejected('Message is already being delivered or has finished');
         if (input.action === 'cancel' || input.action === 'withdraw') {
           j.status = 'canceled';
-          j.manual = false;
           j.wait = 'withdrawn';
-        }
-        if (input.action === 'begin-edit' && j.source !== 'user')
-          throw new SubmissionRejected('Only your queued messages can be edited');
-        if (input.action === 'pause' || input.action === 'begin-edit') {
-          j.paused = true;
-          j.manual = false;
-          j.wait = 'paused';
-        }
-        if (input.action === 'resume' || input.action === 'release') {
-          if (input.action === 'release') j.manual = true;
-          j.paused = false;
-          this.usage.delete(j.agentId);
-          if (j.wait.startsWith('quota-') && s.policies[j.agentId].notice === j.wait)
-            s.policies[j.agentId].notice = '';
-          j.wait = 'queued';
         }
         if (input.action === 'up') {
           const index = s.jobs.indexOf(j);
@@ -304,9 +292,9 @@ export class Engine {
             j.sampledDelayMs = null;
             if (j.quotaHold) j.dueAt = null;
           }
+          if (j.trigger.kind === 'quota' || j.quotaHold) this.usageMonitor.clearAgent(j.agentId);
           j.manual = input.allowDelivery === true;
-          j.paused = input.allowDelivery !== true;
-          if (j.manual) this.usage.delete(j.agentId);
+          j.paused = !j.manual;
           j.wait = j.paused ? 'paused' : 'queued';
           if (input.requestId) j.lastEdit = { id: input.requestId, signature };
         }
@@ -335,24 +323,11 @@ export class Engine {
         if (s.revision !== input.revision)
           throw new Error('Settings changed. Refresh before saving.');
         const p = this.policy(s, agent);
-        const wasPaused = p.paused;
         if (p.observedUserAt !== agent.lastUserMessageAt) p.retryCount = 0;
         Object.assign(p, input.values, {
           observedUserAt: agent.lastUserMessageAt,
           notice: '',
         });
-        const pausing = p.paused && !wasPaused;
-        if (pausing || !p.automatic)
-          for (const j of s.jobs)
-            if (
-              j.agentId === agent.id &&
-              queued(j) &&
-              j.manual &&
-              (pausing || !scheduledMessage(j))
-            ) {
-              j.manual = false;
-              j.revision++;
-            }
         if (!p.retry) this.cancelAuto(s, agent.id, 'retry');
         if (!p.quotaResume) this.cancelAuto(s, agent.id, 'quota');
       });
@@ -421,31 +396,6 @@ export class Engine {
     p.notice = reason;
     if (p.goal?.status === 'active') p.goal.status = 'paused';
     this.cancelAuto(s, agentId);
-    const keepScheduled = [
-      'manual-input',
-      'permission',
-      'session-closed',
-      'turn-canceled',
-      'error-quota',
-    ].includes(reason);
-    for (const j of s.jobs) {
-      if (j.agentId !== agentId || !queued(j)) continue;
-      if (reason === 'session-changed' && j.source === 'user' && !j.paused) {
-        j.manual = false;
-        j.paused = true;
-        j.wait = reason;
-        j.revision++;
-        continue;
-      }
-      if (!j.manual) continue;
-      if (keepScheduled && scheduledMessage(j)) continue;
-      j.manual = false;
-      if (scheduledMessage(j) && reason.startsWith('error-')) {
-        j.paused = true;
-        j.wait = reason;
-      }
-      j.revision++;
-    }
     this.stable.delete(agentId);
   }
   pauseAgent(agentId: string, reason: string) {
@@ -455,10 +405,9 @@ export class Engine {
   private holdAfterQuotaFailure(s: State, id: string, pending: Job[]) {
     const policy = s.policies[id];
     const recover = !policy.paused && policy.quotaResume && policy.retryCount < policy.maxRetries;
-    const active = pending.filter((j) => !j.paused);
     const held = recover
-      ? active
-      : active.filter((j) => j.source === 'user' && j.trigger.kind === 'quota');
+      ? pending
+      : pending.filter((j) => j.source === 'user' && j.trigger.kind === 'quota');
     if (recover && held.length) policy.retryCount++;
     for (const j of held) {
       j.quotaHold = true;
@@ -470,14 +419,14 @@ export class Engine {
       j.revision++;
     }
     // Stop unapproved continuation without revoking a user's deadline or quota schedule.
-    if (!held.length || held.length < active.length) this.pause(s, id, 'error-quota');
+    if (!held.length || held.length < pending.length) this.pause(s, id, 'error-quota');
   }
   private enqueueGoal(s: State, agentId: string, p: Policy) {
     const g = p.goal;
     if (!g || g.status !== 'active') return;
     if (g.turns >= g.maxTurns || this.now() >= g.expiresAt) {
       g.status = 'budget';
-      return;
+      return 'budget';
     }
     if (s.jobs.some((j) => j.agentId === agentId && queued(j))) {
       g.status = 'paused';
@@ -509,6 +458,20 @@ export class Engine {
       return false;
     }
     if (p.observedUserAt !== agent.lastUserMessageAt) {
+      const hostQueued = this.store.state.jobs.filter(
+        (j) => j.agentId === agent.id && j.status === 'sent' && j.wait === 'queued-on-host',
+      );
+      const latestIds = hostQueued.length ? await this.bridge.latestUserMessageIds(agent.id) : [];
+      const delivered = hostQueued.find((j) => latestIds.includes(j.messageId));
+      if (delivered) {
+        await this.store.change((s) => {
+          const item = s.jobs.find((j) => j.id === delivered.id)!;
+          item.wait = 'sent';
+          item.revision++;
+          s.policies[agent.id].observedUserAt = agent.lastUserMessageAt;
+        });
+        return true;
+      }
       await this.store.change((s) => {
         this.pause(s, agent.id, 'manual-input');
         s.policies[agent.id].observedUserAt = agent.lastUserMessageAt;
@@ -526,14 +489,18 @@ export class Engine {
       if (this.store.state.events.includes(key)) return;
       const agent = await this.bridge.snapshot(id);
       const observed = await this.observe(agent);
-      // A separately authorized schedule can outlive a paused continuation.
-      // A subsequent authentication or context failure must still reach it.
-      const scheduledFailure =
+      // A user quota schedule can outlive paused continuation; a quota error should still record exhaustion.
+      const userQuotaFailure =
         event.outcome.kind === 'failed' &&
         this.store.state.jobs.some(
-          (j) => j.agentId === id && queued(j) && j.manual && scheduledMessage(j),
+          (j) =>
+            j.agentId === id &&
+            queued(j) &&
+            !j.paused &&
+            j.source === 'user' &&
+            j.trigger.kind === 'quota',
         );
-      if (!observed && !scheduledFailure) return;
+      if (!observed && !userQuotaFailure) return;
       const p = this.store.state.policies[id];
       // Observe cancellation even when automatic delivery is off.
       if (event.outcome.kind === 'canceled') {
@@ -543,26 +510,30 @@ export class Engine {
         });
         return;
       }
-      if (p.paused && !scheduledFailure) return;
+      if (p.paused && !userQuotaFailure) return;
       const last = this.store.state.jobs
         .filter((j) => j.agentId === id && j.status === 'sent')
         .at(-1);
       const ownsGoal =
         p.goal?.status === 'active' &&
         last?.goalId === p.goal.id &&
-        (await this.bridge.latestIs(id, last.messageId));
+        (await this.bridge.latestUserMessageIds(id)).includes(last.messageId);
       let report: ReturnType<typeof parseReport> = null;
       if (event.outcome.kind === 'completed' && ownsGoal) {
         const text = await this.bridge.turnText(id, event.turnId);
         report = text ? parseReport(text, p.goal!.nonce) : null;
       }
+      let goalNotification: {
+        id: string;
+        status: 'completed' | 'blocked' | 'budget';
+      } | null = null;
       await this.store.change((s) => {
         this.remember(s, key);
         const policy = s.policies[id];
         if (event.outcome.kind === 'failed') {
           const { message, code } = event.outcome.error;
           const kind = classifyError(message, code);
-          const pending = s.jobs.filter((j) => j.agentId === id && queued(j));
+          const pending = s.jobs.filter((j) => j.agentId === id && queued(j) && !j.paused);
           if (pending.length) {
             if (kind === 'quota') this.holdAfterQuotaFailure(s, id, pending);
             else if (kind !== 'transient') this.pause(s, id, `error-${kind}`);
@@ -577,7 +548,10 @@ export class Engine {
                 agentId: id,
                 requestId: key,
                 text: policy.continueText,
-                trigger: { kind: 'quota', delay: policy.delay },
+                trigger: {
+                  kind: 'quota',
+                  delay: policy.delay,
+                },
               },
               'quota',
               ownsGoal ? policy.goal!.id : null,
@@ -625,13 +599,36 @@ export class Engine {
           g.noProgress = report.progress === g.progress ? g.noProgress + 1 : 0;
           g.progress = report.progress;
           g.evidence = report.evidence;
-          if (report.status === 'completed' && report.evidence.length) g.status = 'completed';
-          else if (report.status !== 'continue' || g.noProgress >= 2) {
+          if (report.status === 'completed' && report.evidence.length) {
+            g.status = 'completed';
+            goalNotification = { id: g.id, status: 'completed' };
+          } else if (report.status !== 'continue' || g.noProgress >= 2) {
             g.status = 'blocked';
             policy.notice = 'goal-needs-review';
-          } else this.enqueueGoal(s, id, policy);
+            goalNotification = { id: g.id, status: 'blocked' };
+          } else if (this.enqueueGoal(s, id, policy) === 'budget') {
+            goalNotification = { id: g.id, status: 'budget' };
+          }
         }
       });
+      if (goalNotification) this.notifyGoal(id, goalNotification);
+    });
+  }
+  private notifyGoal(
+    agentId: string,
+    goal: { id: string; status: 'completed' | 'blocked' | 'budget' },
+  ) {
+    this.notifier?.notify({
+      title:
+        goal.status === 'completed'
+          ? 'Goal reported completed'
+          : goal.status === 'budget'
+            ? 'Goal reached its limit'
+            : 'Goal needs attention',
+      body: 'Open the conversation to review the result.',
+      key: `evo-goal:${goal.id}:${goal.status}`,
+      open: { type: 'agent', agentId },
+      data: { agentId, goalId: goal.id, status: goal.status },
     });
   }
   private remember(s: State, key: string) {
@@ -647,67 +644,58 @@ export class Engine {
       }
     });
   }
-  private async pauseQuota(jobId: string, reason: string) {
+  private async holdQuota(jobId: string, reason: string) {
+    const current = this.store.state.jobs.find((j) => j.id === jobId);
+    if (!current || (current.wait === reason && current.dueAt === null)) return;
+    let agentId = '';
     await this.store.change((s) => {
-      const j = s.jobs.find((j) => j.id === jobId)!;
-      j.paused = true;
-      j.manual = false;
+      const j = s.jobs.find((j) => j.id === jobId);
+      if (!j || (j.wait === reason && j.dueAt === null)) return;
+      agentId = j.agentId;
       j.dueAt = null;
       j.wait = reason;
       j.revision++;
-      s.policies[j.agentId].notice = reason;
     });
-    this.stable.delete(this.store.state.jobs.find((j) => j.id === jobId)!.agentId);
+    if (agentId) this.stable.delete(agentId);
   }
   private async quota(job: Job, agent: Agent, force = false) {
-    const key = providerKey(agent);
-    let cached = this.usage.get(job.agentId);
-    if (force || !cached || cached.key !== key || this.now() - cached.at >= 60_000) {
-      if (this.now() - this.lastUsageAttempt < USAGE_INTERVAL) {
-        await this.wait(job.id, 'quota-poll-wait');
-        return false;
-      }
-      this.lastUsageAttempt = this.now();
-      // Record the attempt before awaiting so failures never cause a rapid polling loop.
-      cached = { key, at: this.now(), reports: [] };
-      this.usage.set(job.agentId, cached);
-      try {
-        cached.reports = await this.bridge.usage(job.agentId);
-      } catch (error) {
-        await this.pauseQuota(
-          job.id,
-          error instanceof Error && classifyError(error.message) === 'auth'
-            ? 'quota-auth'
-            : 'quota-check-failed',
-        );
-        return false;
-      }
-    }
-    const result = quotaState(
-      cached.reports.some((r) => r.fetchedAt < Math.max(job.createdAt, job.quotaObservedAt ?? 0))
-        ? []
-        : cached.reports,
-      this.now(),
-      job.quotaWindowIds,
-    );
-    if (result.kind === 'unknown') {
-      await this.pauseQuota(job.id, result.reason);
+    const outcome = await this.usageMonitor.check({
+      agentId: job.agentId,
+      providerKey: providerKey(agent),
+      minFetchedAt: Math.max(job.createdAt, job.quotaObservedAt ?? 0),
+      requiredWindows: job.quotaWindowIds,
+      force,
+    });
+    if (outcome.kind === 'rate-limited') {
+      await this.wait(job.id, 'quota-poll-wait');
       return false;
     }
+    if (outcome.kind === 'error') {
+      await this.holdQuota(job.id, outcome.reason);
+      return false;
+    }
+    const { result, fetchedAtMax } = outcome;
+    if (result.kind === 'unknown') {
+      await this.holdQuota(job.id, result.reason);
+      return false;
+    }
+    let accountChanged = false;
     await this.store.change((s) => {
       const j = s.jobs.find((j) => j.id === job.id)!;
       if (j.quotaIds.length && JSON.stringify(j.quotaIds) !== JSON.stringify(result.ids)) {
-        this.pause(s, j.agentId, 'quota-account-changed');
+        accountChanged = true;
+        if (j.dueAt !== null || j.wait !== 'quota-account-changed') {
+          j.dueAt = null;
+          j.wait = 'quota-account-changed';
+          j.revision++;
+        }
         return;
       }
       j.quotaIds = result.ids;
       j.quotaWindowIds = result.windowIds;
       if (result.kind === 'exhausted') {
         j.sawExhausted = true;
-        j.quotaObservedAt = Math.max(
-          j.quotaObservedAt ?? 0,
-          ...cached!.reports.map((r) => r.fetchedAt),
-        );
+        j.quotaObservedAt = Math.max(j.quotaObservedAt ?? 0, fetchedAtMax);
         j.dueAt = null;
         j.wait = 'quota-exhausted';
         return;
@@ -728,6 +716,10 @@ export class Engine {
       }
       if (j.wait !== 'quota-poll-wait' || (j.dueAt ?? 0) > this.now()) j.wait = 'time';
     });
+    if (accountChanged) {
+      this.stable.delete(job.agentId);
+      return false;
+    }
     return result.kind === 'available';
   }
   async tick() {
@@ -760,7 +752,7 @@ export class Engine {
             .filter(([, p]) => p.goal?.status === 'active')
             .map(([id]) => id),
         ]),
-      ].sort((a, b) => (this.usage.get(a)?.at ?? -1) - (this.usage.get(b)?.at ?? -1));
+      ].sort((a, b) => (this.usageMonitor.get(a)?.at ?? -1) - (this.usageMonitor.get(b)?.at ?? -1));
       let failed = false;
       for (const id of ids) {
         if (this.stopped) return;
@@ -805,30 +797,30 @@ export class Engine {
         s.policies[id].goal!.status = 'budget';
         this.cancelAuto(s, id);
       });
+      this.notifyGoal(id, { id: goal.id, status: 'budget' });
     }
     const p = this.store.state.policies[id];
     if (!p || agent.archivedAt || agent.internal) return;
-    const first = this.store.state.jobs.find((j) => j.agentId === id && queued(j));
-    // Explicit deadlines must not wait behind idle, paused, quota or later-timed messages.
+    const first = this.store.state.jobs.find((j) => j.agentId === id && queued(j) && !j.paused);
+    // Explicit deadlines must not wait behind idle, quota or later-timed messages.
     // Preserve queue order among ready deadlines; other work retains FIFO semantics.
     let job =
       this.store.state.jobs.find(
         (j) =>
           j.agentId === id &&
           queued(j) &&
-          timedMessage(j) &&
           !j.paused &&
+          (j.manual || (p.automatic && !p.paused)) &&
+          timedMessage(j) &&
           !j.quotaHold &&
           (this.nextCheckAt.get(j.id) ?? 0) <= this.now() &&
-          (j.manual || (p.automatic && !p.paused)) &&
           j.dueAt !== null &&
           j.dueAt <= this.now(),
-      ) ?? (observed || (first && scheduledMessage(first) && first.manual) ? first : undefined);
+      ) ?? (observed || first?.manual ? first : undefined);
     if (!job || (this.nextCheckAt.get(job.id) ?? 0) > this.now()) return;
     this.nextCheckAt.delete(job.id);
     const timed = timedMessage(job);
-    const authorized = scheduledMessage(job) && job.manual;
-    if (job.paused) return;
+    const authorized = job.source === 'user' && job.manual;
     if (p.paused && !authorized) {
       await this.wait(job.id, p.notice || 'paused');
       return;
@@ -842,25 +834,31 @@ export class Engine {
         g.turns >= g.maxTurns ||
         g.expiresAt <= this.now()
       ) {
+        let hitBudget = false;
         await this.store.change((s) => {
           this.cancelAuto(s, id);
-          if (s.policies[id].goal?.status === 'active') s.policies[id].goal!.status = 'budget';
+          if (s.policies[id].goal?.status === 'active') {
+            s.policies[id].goal!.status = 'budget';
+            hitBudget = true;
+          }
         });
+        if (hitBudget && g) this.notifyGoal(id, { id: g.id, status: 'budget' });
         return;
       }
     }
-    const previousUsage = this.usage.get(id);
-    if ((job.trigger.kind === 'quota' || job.quotaHold) && !(await this.quota(job, agent))) return;
+    const checksQuota = job.trigger.kind === 'quota' || job.quotaHold;
+    const previousUsage = this.usageMonitor.get(id);
+    if (checksQuota && !(await this.quota(job, agent))) return;
     job = this.store.state.jobs.find((j) => j.id === job!.id)!;
     if (
-      (this.store.state.policies[id].paused && !(scheduledMessage(job) && job.manual)) ||
+      (this.store.state.policies[id].paused && !authorized) ||
       job.dueAt === null ||
       job.dueAt > this.now()
     ) {
       await this.wait(job.id, 'time');
       return;
     }
-    if (!p.automatic && !job.manual) {
+    if (!p.automatic && !authorized) {
       await this.wait(job.id, 'approval');
       return;
     }
@@ -889,15 +887,14 @@ export class Engine {
     // Re-check every quota window immediately before dispatch. A countdown or an older
     // positive report cannot establish that all limits are still available now.
     if (job.trigger.kind === 'quota' || job.quotaHold) {
-      const latest = this.usage.get(id);
+      const latest = this.usageMonitor.get(id);
       // A live check in this same pass already supplies the final report.
       if (!latest || latest === previousUsage || this.now() - latest.at >= USAGE_INTERVAL) {
         if (!(await this.quota(job, agent, true))) return;
       }
       job = this.store.state.jobs.find((j) => j.id === job!.id)!;
       if (
-        job.paused ||
-        (this.store.state.policies[id].paused && !(scheduledMessage(job) && job.manual)) ||
+        (this.store.state.policies[id].paused && !authorized) ||
         job.dueAt === null ||
         job.dueAt > this.now()
       )
@@ -921,7 +918,7 @@ export class Engine {
     });
     job = this.store.state.jobs.find((j) => j.id === jobId)!;
     try {
-      await this.bridge.send(
+      const sendResult = await this.bridge.send(
         id,
         job.frozenText!,
         job.messageId,
@@ -932,15 +929,33 @@ export class Engine {
       await this.store.change((s) => {
         const j = s.jobs.find((j) => j.id === jobId)!;
         j.status = 'sent';
-        j.wait = 'sent';
+        j.wait = sendResult?.queued ? 'queued-on-host' : 'sent';
         j.revision++;
       });
       const after = await this.bridge.snapshot(id);
-      if (after.archivedAt || after.internal || providerKey(after) !== providerKey(agent)) {
+      const persistenceInitialized =
+        agent.persistence === null &&
+        after.persistence !== null &&
+        after.provider === agent.provider &&
+        after.model === agent.model;
+      if (
+        after.archivedAt ||
+        after.internal ||
+        (!persistenceInitialized && providerKey(after) !== providerKey(agent))
+      ) {
         await this.observe(after);
         return;
       }
-      if (!(await this.bridge.latestIs(id, job.messageId))) {
+      if (persistenceInitialized)
+        await this.store.change((s) => {
+          s.policies[id].providerKey = providerKey(after);
+        });
+      if (sendResult?.queued) {
+        // Admission to the host queue does not own another client's intervening input.
+        await this.observe(after);
+        return;
+      }
+      if (!(await this.bridge.latestUserMessageIds(id)).includes(job.messageId)) {
         await this.store.change((s) => this.pause(s, id, 'session-changed'));
         return;
       }
@@ -948,6 +963,7 @@ export class Engine {
         s.policies[id].observedUserAt = after.lastUserMessageAt;
       });
     } catch (error) {
+      let unknownOutcome = false;
       await this.store.change((s) => {
         const j = s.jobs.find((j) => j.id === jobId)!;
         if (j.status === 'sent') {
@@ -965,9 +981,19 @@ export class Engine {
           j.status = 'unknown';
           j.wait = 'outcome-unknown';
           this.pause(s, id, 'outcome-unknown');
+          unknownOutcome = true;
         }
         if (j.status !== 'queued' || current()) j.revision++;
       });
+      if (unknownOutcome) {
+        this.notifier?.notify({
+          title: 'Delivery outcome unknown',
+          body: 'Could not confirm whether a queued message reached the conversation.',
+          key: `evo-unknown:${jobId}`,
+          open: { type: 'agent', agentId: id },
+          data: { agentId: id, jobId, reason: 'outcome-unknown' },
+        });
+      }
     } finally {
       this.stable.delete(id);
     }

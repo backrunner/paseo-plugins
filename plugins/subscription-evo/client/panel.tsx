@@ -7,28 +7,37 @@ import {
   type ReactNode,
 } from 'react';
 import { Pressable, Text, View } from 'react-native';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   useAgent,
+  useComposers,
   usePaseo,
   useRpc,
   useSettings,
+  useTranslation,
   type PluginAgentPanelProps,
   type PluginButtonContentProps,
   type PluginSurfaceProps,
 } from '@getpaseo/plugin/client';
 import {
+  Icon,
   ScrollView,
   TextInput,
+  SettingsCard,
   SettingsSection,
   SettingsSwitch,
   SettingsInput,
-  SettingsSelect,
   copyText,
+  useToast,
 } from '@getpaseo/plugin/client/ui';
 import * as api from '../shared/contracts';
-import { freshPolicy, Policy, type Job, type Trigger } from '../shared/model';
-import { parseSend } from '../shared/commands';
+import {
+  freshPolicy,
+  Policy,
+  Trigger as TriggerSchema,
+  type Job,
+  type Trigger,
+} from '../shared/model';
 import {
   drafts,
   requestId,
@@ -43,9 +52,19 @@ import {
   type Section,
 } from './drafts';
 import { localTime, parseLocalTime } from '../shared/time';
-import { reasons, useCopy } from './messages';
+import { messages, reasons, relativeMinutes, statusColors, useCopy } from './messages';
 import { SendMode } from './send-mode';
 import { QueueHeader, QueueList, QueueAction } from './queue';
+
+const EMPTY_COMPOSERS: readonly { prompt: string }[] = [];
+const NOOP_TOAST = { show() {}, error() {} };
+const useSafeToast = typeof useToast === 'function' ? useToast : () => NOOP_TOAST;
+const useSafeComposers = typeof useComposers === 'function' ? useComposers : () => EMPTY_COMPOSERS;
+
+function HostCard({ children }: { children: ReactNode }) {
+  if (typeof SettingsCard === 'function') return <SettingsCard>{children}</SettingsCard>;
+  return <View style={{ gap: 10 }}>{children}</View>;
+}
 
 class Boundary extends Component<{ children: ReactNode; color: string }, { failed: boolean }> {
   state = { failed: false };
@@ -62,6 +81,7 @@ class Boundary extends Component<{ children: ReactNode; color: string }, { faile
     );
   }
 }
+
 export function Button({
   theme,
   compact,
@@ -87,8 +107,20 @@ export function Button({
   dense?: boolean;
   displayTitle?: string;
 }) {
+  const [hovered, setHovered] = useState(false);
   const fg = theme.colors.foreground;
   const label = { color: fg, fontSize: 14, lineHeight: 20 };
+  const inactiveBg = primary
+    ? theme.colors.accent
+    : quiet
+      ? hovered
+        ? theme.colors.surface2
+        : 'transparent'
+      : selected
+        ? theme.colors.surface2
+        : hovered
+          ? theme.colors.surface2
+          : theme.colors.surface1;
   return (
     <Pressable
       accessibilityRole="button"
@@ -96,33 +128,39 @@ export function Button({
       accessibilityState={{ disabled: disabled || busy, selected }}
       disabled={disabled || busy}
       onPress={action}
-      style={{
-        paddingHorizontal: 10,
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      style={({ pressed }) => ({
+        paddingHorizontal: dense ? 9 : 12,
         paddingVertical: compact ? 10 : dense ? 4 : 7,
         borderRadius: 6,
-        backgroundColor: primary
-          ? theme.colors.accent
-          : quiet
-            ? 'transparent'
-            : selected
-              ? theme.colors.surface2
-              : theme.colors.surface1,
+        backgroundColor: pressed
+          ? primary
+            ? theme.colors.accent
+            : theme.colors.surface2
+          : inactiveBg,
         minHeight: compact ? 40 : dense ? 28 : 36,
         justifyContent: 'center',
         ...(primary ? { minWidth: 112 } : {}),
         ...(dense
           ? {
               borderWidth: 1,
-              borderColor: selected ? theme.colors.foregroundMuted : theme.colors.border,
+              borderColor: selected ? theme.colors.accent : theme.colors.border,
             }
-          : {}),
-        opacity: disabled || busy ? 0.5 : 1,
-      }}
+          : !primary && !quiet
+            ? {
+                borderWidth: 1,
+                borderColor: selected ? theme.colors.accent : theme.colors.border,
+              }
+            : {}),
+        opacity: disabled || busy ? 0.5 : pressed ? 0.88 : 1,
+      })}
     >
       <Text
         style={{
           ...label,
           color: primary ? theme.colors.accentForeground : fg,
+          fontWeight: primary || selected ? '500' : '400',
           textAlign: 'center',
           ...(dense ? { fontSize: 12, lineHeight: 16 } : {}),
         }}
@@ -180,6 +218,15 @@ export function SchedulePopover(props: PluginButtonContentProps) {
 export function QueuePopover(props: PluginButtonContentProps) {
   return <Popover {...props} initialSection="queue" />;
 }
+
+function parseAtPreview(value: string) {
+  try {
+    return { at: parseLocalTime(value), error: null as string | null };
+  } catch (e) {
+    return { at: null, error: e instanceof Error ? e.message : 'Invalid time' };
+  }
+}
+
 function Panel({
   theme,
   layout,
@@ -190,7 +237,12 @@ function Panel({
   fixedSection,
 }: PanelProps) {
   const c = useCopy();
+  const { locale } = useTranslation(messages);
+  const toast = useSafeToast();
+  const queryClient = useQueryClient();
+  const colors = statusColors(theme);
   const provider = useAgent(agentId, (a) => a.provider);
+  const [composer] = useSafeComposers({ agentId });
   const paseo = usePaseo();
   const draftKey = `${paseo.agents.ref(agentId).address.serverId}:${agentId}`;
   const settings = useSettings(api.connection);
@@ -201,7 +253,6 @@ function Panel({
     save = useRpc(api.policy),
     changeGoal = useRpc(api.goal),
     inspect = useRpc(api.inspectConnection);
-  const pause = useRpc(api.pause);
   const query = useQuery({
     queryKey: ['evo-queue', host.id, agentId],
     queryFn: () => read({ agentId }),
@@ -210,6 +261,7 @@ function Panel({
   });
   const [savedEdit] = useState(() => (fixedSection ? undefined : editingDrafts.get(draftKey)));
   const [section, setSection] = useState<Section>(initialSection);
+  const composerPrompt = section === 'compose' ? composer?.prompt?.trim() : '';
   const [savedDraft] = useState(() => savedEdit?.draft ?? editorDrafts.get(draftKey));
   const [home, setHome] = useState('');
   const [error, setError] = useState('');
@@ -218,7 +270,7 @@ function Panel({
   const [text, setText] = useState(savedDraft?.text ?? '');
   const [mode, setMode] = useState<Trigger['kind']>(savedDraft?.mode ?? 'at');
   const [at, setAt] = useState(savedDraft?.at ?? localTime(Date.now() + 30 * 60_000));
-  const [preset, setPreset] = useState<number | null>(savedDraft ? null : 30);
+  const [preset, setPreset] = useState<string | null>(savedDraft ? null : '30');
   const [min, setMin] = useState(savedDraft?.min ?? '2'),
     [max, setMax] = useState(savedDraft?.max ?? '5');
   const [editing, setEditing] = useState<Job | null>(savedEdit?.job ?? null);
@@ -253,7 +305,14 @@ function Panel({
     }
   }, [draftKey, text, mode, at, min, max, editing, section]);
   const state = query.data?.state;
-  const policy = state?.policies[agentId] ?? freshPolicy();
+  const rawPolicy = state?.policies[agentId];
+  const policy = rawPolicy
+    ? {
+        ...freshPolicy(),
+        ...rawPolicy,
+        delay: { ...freshPolicy().delay, ...rawPolicy.delay },
+      }
+    : freshPolicy();
   const currentRules = rules ?? policy;
   const jobs = state?.jobs ?? [];
   function loadDraft(draft?: EditorDraft) {
@@ -266,7 +325,14 @@ function Panel({
     pendingRequest.current = draft?.request ?? null;
   }
   function retainEditor() {
-    const draft = { text, mode, at, min, max, request: pendingRequest.current };
+    const draft: EditorDraft = {
+      text,
+      mode,
+      at,
+      min,
+      max,
+      request: pendingRequest.current,
+    };
     if (editing) keepEditingDraft(draftKey, editing, draft);
     else keepEditorDraft(draftKey, draft);
   }
@@ -328,6 +394,7 @@ function Panel({
     try {
       await fn();
       await query.refetch();
+      void queryClient.invalidateQueries({ queryKey: ['evo-queue-counts', host.id] });
       queueChanged();
     } catch (e) {
       setError(
@@ -342,6 +409,7 @@ function Panel({
       );
       // A failed acknowledgement may still have changed the durable queue.
       await query.refetch();
+      void queryClient.invalidateQueries({ queryKey: ['evo-queue-counts', host.id] });
       queueChanged();
     } finally {
       running.current = false;
@@ -357,16 +425,35 @@ function Panel({
         return editing.trigger;
       return { kind: 'at', at: parseLocalTime(at) };
     }
-    return parseSend(`after-quota ${min}-${max}m -- x`).trigger;
+    const minNum = Number(min.trim() || NaN);
+    const maxNum = Number(max.trim() || NaN);
+    if (
+      !Number.isInteger(minNum) ||
+      !Number.isInteger(maxNum) ||
+      minNum < 0 ||
+      maxNum > 1440 ||
+      maxNum < minNum
+    ) {
+      throw new Error(
+        c(
+          '请输入 0–1440 的整数分钟范围，且最多不小于最少',
+          'Enter whole minutes between 0 and 1440, with max at least min',
+        ),
+      );
+    }
+    return TriggerSchema.parse({
+      kind: 'quota',
+      delay: { min: minNum, max: maxNum },
+    });
   }
   function rule<K extends keyof Policy>(key: K, value: Policy[K]) {
     if (!rules) setRulesRevision(state?.revision ?? 0);
     setRules({ ...currentRules, [key]: value });
   }
-  function submit(allowDelivery: boolean) {
+  function submit() {
     return run(async () => {
       const value = { text: text.trim(), trigger: trigger() };
-      api.submit.input.parse({ agentId, requestId: 'validate', allowDelivery, ...value });
+      api.submit.input.parse({ agentId, requestId: 'validate', ...value });
       if (
         !pendingRequest.current &&
         (!editing || JSON.stringify(value.trigger) !== JSON.stringify(editing.trigger)) &&
@@ -375,7 +462,7 @@ function Panel({
       )
         throw new Error(c('请选择一年内的未来时间', 'Choose a future time within one year'));
       {
-        const payload = JSON.stringify({ ...value, allowDelivery });
+        const payload = JSON.stringify(value);
         if (pendingRequest.current && pendingRequest.current.payload !== payload)
           throw new Error(
             c(
@@ -388,7 +475,7 @@ function Panel({
         const common = {
           agentId,
           requestId: pendingRequest.current.id,
-          allowDelivery,
+          allowDelivery: true,
           ...value,
         };
         const result = editing
@@ -405,41 +492,87 @@ function Panel({
           throw new Error(result.rejected);
         }
       }
+      const wasEditing = Boolean(editing);
       finishEditor();
+      toast.show(wasEditing ? c('已保存修改', 'Changes saved') : c('已安排发送', 'Scheduled'), {
+        variant: 'success',
+      });
     });
   }
   function beginEdit(j: Job, preserveInput = false) {
-    return run(async () => {
-      if (pendingRequest.current)
-        throw new Error(c('请先确认上次操作的结果', 'Resolve the previous operation first'));
-      const result = await edit({ agentId, id: j.id, revision: j.revision, action: 'begin-edit' });
-      if (!result.job)
-        throw new Error(
-          c('无法确认消息已暂停，请刷新', 'Could not confirm the pause; refresh the queue'),
-        );
-      const draft: EditorDraft = preserveInput
-        ? { text, mode, at, min, max, request: null }
-        : {
-            text: result.job.text,
-            mode: result.job.trigger.kind,
-            at:
-              result.job.trigger.kind === 'at'
-                ? localTime(result.job.trigger.at)
-                : localTime(Date.now() + 30 * 60_000),
-            min: result.job.trigger.kind === 'quota' ? String(result.job.trigger.delay.min) : '2',
-            max: result.job.trigger.kind === 'quota' ? String(result.job.trigger.delay.max) : '5',
-            request: null,
-          };
-      keepEditingDraft(draftKey, result.job, draft);
-      setEditing(result.job);
-      loadDraft(draft);
-      setSection('compose');
-    });
+    if (pendingRequest.current) {
+      setError(c('请先确认上次操作的结果', 'Resolve the previous operation first'));
+      return;
+    }
+    setError('');
+    const draft: EditorDraft = preserveInput
+      ? { text, mode, at, min, max, request: null }
+      : {
+          text: j.text,
+          mode: j.trigger.kind,
+          at:
+            j.trigger.kind === 'at' ? localTime(j.trigger.at) : localTime(Date.now() + 30 * 60_000),
+          min: j.trigger.kind === 'quota' ? String(j.trigger.delay.min) : '2',
+          max: j.trigger.kind === 'quota' ? String(j.trigger.delay.max) : '5',
+          request: null,
+        };
+    keepEditingDraft(draftKey, j, draft);
+    setEditing(j);
+    loadDraft(draft);
+    setSection('compose');
   }
-  const action = (j: Job, name: 'cancel' | 'withdraw' | 'pause' | 'resume' | 'release' | 'up') =>
-    run(() => edit({ agentId, id: j.id, revision: j.revision, action: name }));
-  const goalAction = (action: 'pause' | 'resume' | 'clear') =>
-    run(() => changeGoal({ agentId, revision: state!.revision, action }));
+  const action = (j: Job, name: 'cancel' | 'withdraw' | 'up') =>
+    run(async () => {
+      await edit({ agentId, id: j.id, revision: j.revision, action: name });
+      if (name === 'withdraw')
+        toast.show(c('已撤回消息', 'Message withdrawn'), { variant: 'info' });
+    });
+  const goalAction = (actionName: 'pause' | 'resume' | 'clear') =>
+    run(async () => {
+      await changeGoal({ agentId, revision: state!.revision, action: actionName });
+      toast.show(
+        actionName === 'pause'
+          ? c('已暂停目标', 'Goal paused')
+          : actionName === 'resume'
+            ? c('已恢复目标', 'Goal resumed')
+            : c('已清除目标', 'Goal cleared'),
+        { variant: 'info' },
+      );
+    });
+
+  const atParts = at.split(' ');
+  const atDate = atParts[0] ?? '';
+  const atTime = atParts[1] ?? '';
+  const atPreview = mode === 'at' ? parseAtPreview(at) : { at: null, error: null };
+  const relativePreview =
+    atPreview.at !== null
+      ? relativeMinutes(atPreview.at, Date.now(), locale.startsWith('zh'))
+      : null;
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+  const delayRules = currentRules.delay ?? freshPolicy().delay;
+  const continueTextValue = currentRules.continueText ?? '';
+  const retriesError =
+    !Number.isInteger(currentRules.maxRetries) ||
+    currentRules.maxRetries < 1 ||
+    currentRules.maxRetries > 10
+      ? c('请输入 1–10 的整数', 'Enter a whole number from 1 to 10')
+      : null;
+  const minDelayError =
+    !Number.isInteger(delayRules.min) || delayRules.min < 0 || delayRules.min > 1440
+      ? c('请输入 0–1440 的整数', 'Enter a whole number from 0 to 1440')
+      : null;
+  const maxDelayError =
+    !Number.isInteger(delayRules.max) ||
+    delayRules.max < 0 ||
+    delayRules.max > 1440 ||
+    delayRules.max < delayRules.min
+      ? c('请输入不小于最小等待的 0–1440 整数', 'Enter a whole number >= min and <= 1440')
+      : null;
+  const rulesInvalid = Boolean(
+    retriesError || minDelayError || maxDelayError || !continueTextValue.trim(),
+  );
+
   const content = (
     <>
       {!fixedSection && (section === 'queue' || section === 'compose') ? (
@@ -455,8 +588,17 @@ function Panel({
       ) : null}
       {query.isPending ? <Text style={hint}>{c('正在读取队列…', 'Loading queue…')}</Text> : null}
       {query.error || query.data?.error || error ? (
-        <View style={{ gap: 8 }}>
-          <Text selectable style={{ ...hint, color: theme.colors.statusDanger }}>
+        <View
+          style={{
+            gap: 8,
+            padding: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: colors.danger,
+            backgroundColor: theme.colors.surface1,
+          }}
+        >
+          <Text selectable style={{ ...hint, color: colors.danger }}>
             {error ||
               query.data?.error ||
               c('无法读取队列，请重试', 'Queue unavailable; try again')}
@@ -472,42 +614,76 @@ function Panel({
       ) : null}
       {!query.data?.connected ? (
         <SettingsSection title={c('连接当前主机', 'Connect this host')}>
-          <Text style={hint}>
-            {c(
-              '填写当前主机的 Paseo home。连接后仍需按会话开启自动发送。',
-              'Enter this host’s Paseo home. Automatic delivery stays off until enabled per session.',
-            )}
-          </Text>
-          <TextInput
-            accessibilityLabel="Paseo home"
-            value={home}
-            onChangeText={setHome}
-            placeholder="~/.paseo"
-            placeholderTextColor={muted}
-            style={input}
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
-          <Button
-            {...buttonProps}
-            title={c('连接', 'Connect')}
-            disabled={settings.status !== 'ready'}
-            action={() => {
-              void run(async () => {
-                if (settings.status !== 'ready') return;
-                const binding = await inspect({ home, agentId });
-                if (!(await settings.save(binding, settings.revision)))
-                  throw new Error(c('连接设置保存失败', 'Connection settings were not saved'));
-              });
-            }}
-          />
+          <HostCard>
+            <View style={{ padding: 12, gap: 10 }}>
+              <Text style={hint}>
+                {c(
+                  '填写当前主机的 Paseo home（通常为 ~/.paseo）。连接后仍需按会话开启自动发送。',
+                  'Enter this host’s Paseo home (usually ~/.paseo). Automatic delivery stays off until enabled per session.',
+                )}
+              </Text>
+              <TextInput
+                accessibilityLabel="Paseo home"
+                value={home}
+                onChangeText={setHome}
+                placeholder="~/.paseo"
+                placeholderTextColor={muted}
+                style={input}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              <Button
+                {...buttonProps}
+                primary
+                title={c('连接', 'Connect')}
+                disabled={settings.status !== 'ready'}
+                action={() => {
+                  void run(async () => {
+                    if (settings.status !== 'ready') return;
+                    const binding = await inspect({ home, agentId });
+                    if (!(await settings.save(binding, settings.revision)))
+                      throw new Error(c('连接设置保存失败', 'Connection settings were not saved'));
+                    toast.show(c('已连接到当前主机', 'Connected to host'), { variant: 'success' });
+                  });
+                }}
+              />
+            </View>
+          </HostCard>
         </SettingsSection>
       ) : (
         <>
-          {policy.notice ? <Text style={hint}>{reason(policy.notice)}</Text> : null}
+          {policy.notice ? (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 7,
+                borderRadius: 6,
+                backgroundColor: theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+              }}
+            >
+              <Icon name="Info" size={13} color={colors.warning} />
+              <Text style={{ ...hint, flex: 1, color: fg }}>{reason(policy.notice)}</Text>
+            </View>
+          ) : null}
           {policy.paused ? (
-            <View style={row}>
-              <Text style={hint}>
+            <View
+              style={{
+                ...row,
+                justifyContent: 'space-between',
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 6,
+                backgroundColor: theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+              }}
+            >
+              <Text style={{ ...hint, color: colors.warning }}>
                 {c('本会话自动续跑已暂停', 'Continuation paused for this session')}
               </Text>
               <QueueAction
@@ -518,13 +694,16 @@ function Panel({
                 title={c('检查后恢复', 'Resume after review')}
                 label={c('检查后恢复', 'Resume after review')}
                 onPress={() => {
-                  void run(() =>
-                    save({
+                  void run(async () => {
+                    await save({
                       agentId,
                       revision: state!.revision,
                       values: { ...policy, paused: false },
-                    }),
-                  );
+                    });
+                    toast.show(c('已恢复本会话自动续跑', 'Continuation resumed'), {
+                      variant: 'success',
+                    });
+                  });
                 }}
               />
             </View>
@@ -532,25 +711,15 @@ function Panel({
           {section === 'compose' ? (
             <View style={{ gap: 10 }}>
               {editing ? (
-                <View style={{ gap: 4 }}>
-                  <View style={{ ...row, justifyContent: 'flex-end' }}>
-                    <QueueAction
-                      theme={theme}
-                      compact={layout.compact}
-                      title={c('放弃编辑', 'Discard edit')}
-                      label={c('放弃编辑', 'Discard edit')}
-                      disabled={busy || Boolean(pendingRequest.current)}
-                      onPress={finishEditor}
-                    />
-                  </View>
-                  {!editChanged ? (
-                    <Text style={hint}>
-                      {c(
-                        '已暂停这条消息，关闭窗口也不会发送',
-                        'This message is paused, even if you close this view.',
-                      )}
-                    </Text>
-                  ) : null}
+                <View style={{ ...row, justifyContent: 'flex-end' }}>
+                  <QueueAction
+                    theme={theme}
+                    compact={layout.compact}
+                    title={c('放弃编辑', 'Discard edit')}
+                    label={c('放弃编辑', 'Discard edit')}
+                    disabled={busy || Boolean(pendingRequest.current)}
+                    onPress={finishEditor}
+                  />
                 </View>
               ) : null}
               {editing && editChanged && !pendingRequest.current ? (
@@ -566,7 +735,7 @@ function Panel({
                     title={c('更新编辑版本', 'Update edit version')}
                     action={() => {
                       const current = jobs.find((j) => j.id === editing.id);
-                      if (current?.status === 'queued') void beginEdit(current, true);
+                      if (current?.status === 'queued') beginEdit(current, true);
                       else
                         setError(
                           c(
@@ -587,8 +756,19 @@ function Panel({
                 maxLength={16000}
                 placeholder={c('输入要发送的消息', 'Message to send')}
                 placeholderTextColor={muted}
-                style={{ ...input, minHeight: 80, maxHeight: 160, textAlignVertical: 'top' }}
+                style={{ ...input, minHeight: 84, maxHeight: 168, textAlignVertical: 'top' }}
               />
+              {!editing && !text.trim() && !pendingRequest.current && composerPrompt ? (
+                <QueueAction
+                  theme={theme}
+                  compact={layout.compact}
+                  icon="CornerDownLeft"
+                  title={c('填入当前输入框内容', 'Use composer text')}
+                  label={c('填入当前输入框内容', 'Use composer text')}
+                  disabled={busy}
+                  onPress={() => setText(composerPrompt)}
+                />
+              ) : null}
               <SendMode
                 theme={theme}
                 compact={layout.compact}
@@ -599,30 +779,50 @@ function Panel({
               {mode === 'at' ? (
                 <View style={{ gap: 8 }}>
                   <View style={{ ...row, gap: 6 }}>
-                    {[10, 30, 60].map((minutes) => (
+                    {[10, 30, 60, 120].map((minutes) => (
                       <Button
                         {...buttonProps}
                         key={minutes}
                         dense
-                        selected={preset === minutes}
+                        selected={preset === String(minutes)}
                         title={c(`${minutes} 分钟后`, `In ${minutes} min`)}
-                        displayTitle={minutes === 60 ? c('1 小时后', 'In 1 hour') : undefined}
+                        displayTitle={
+                          minutes === 60
+                            ? c('1 小时后', 'In 1 hour')
+                            : minutes === 120
+                              ? c('2 小时后', 'In 2 hours')
+                              : undefined
+                        }
                         disabled={Boolean(pendingRequest.current)}
                         action={() => {
                           setAt(localTime(Date.now() + minutes * 60_000));
-                          setPreset(minutes);
+                          setPreset(String(minutes));
                         }}
                       />
                     ))}
+                    <Button
+                      {...buttonProps}
+                      dense
+                      selected={preset === 'tomorrow-9'}
+                      title={c('明早 9:00', 'Tomorrow 9:00')}
+                      disabled={Boolean(pendingRequest.current)}
+                      action={() => {
+                        const target = new Date();
+                        target.setDate(target.getDate() + 1);
+                        target.setHours(9, 0, 0, 0);
+                        setAt(localTime(target.getTime()));
+                        setPreset('tomorrow-9');
+                      }}
+                    />
                   </View>
                   <View style={{ ...row, alignItems: 'flex-end' }}>
                     <View style={{ flex: 1, minWidth: 128, gap: 4 }}>
                       <Text style={hint}>{c('日期', 'Date')}</Text>
                       <TextInput
                         accessibilityLabel={c('日期', 'Date')}
-                        value={at.split(' ')[0] ?? ''}
+                        value={atDate}
                         onChangeText={(date) => {
-                          setAt(`${date} ${at.split(' ')[1] ?? '09:00'}`);
+                          setAt(`${date} ${atTime}`);
                           setPreset(null);
                         }}
                         editable={!busy && !pendingRequest.current}
@@ -636,9 +836,9 @@ function Panel({
                       <Text style={hint}>{c('时间（本地）', 'Time (local)')}</Text>
                       <TextInput
                         accessibilityLabel={c('时间', 'Time')}
-                        value={at.split(' ')[1] ?? ''}
+                        value={atTime}
                         onChangeText={(time) => {
-                          setAt(`${at.split(' ')[0] ?? ''} ${time}`);
+                          setAt(`${atDate} ${time}`);
                           setPreset(null);
                         }}
                         editable={!busy && !pendingRequest.current}
@@ -649,19 +849,52 @@ function Panel({
                       />
                     </View>
                   </View>
+                  <Text
+                    style={{
+                      ...hint,
+                      color:
+                        atPreview.error || (atPreview.at !== null && atPreview.at <= Date.now())
+                          ? colors.danger
+                          : muted,
+                    }}
+                  >
+                    {atPreview.error
+                      ? c('使用 YYYY-MM-DD HH:mm 格式', 'Use YYYY-MM-DD HH:mm')
+                      : atPreview.at !== null && atPreview.at <= Date.now()
+                        ? c('请选择未来时间', 'Choose a future time')
+                        : relativePreview
+                          ? `${zone} · ${relativePreview}`
+                          : zone}
+                  </Text>
                 </View>
               ) : null}
               {mode === 'quota' ? (
                 <View style={{ gap: 8 }}>
-                  <Text style={hint}>
-                    {c(
-                      '额度恢复后等待；两个数值相同表示固定延迟。',
-                      'Wait after recovery. Equal values give a fixed delay.',
-                    )}
-                  </Text>
+                  <View style={{ ...row, gap: 6 }}>
+                    {(
+                      [
+                        [0, 0, c('立即（0 分钟）', '0 min')],
+                        [2, 5, c('2–5 分钟', '2–5 min')],
+                        [5, 10, c('5–10 分钟', '5–10 min')],
+                      ] as const
+                    ).map(([lo, hi, labelText]) => (
+                      <Button
+                        {...buttonProps}
+                        key={`${lo}-${hi}`}
+                        dense
+                        selected={min === String(lo) && max === String(hi)}
+                        title={labelText}
+                        disabled={Boolean(pendingRequest.current)}
+                        action={() => {
+                          setMin(String(lo));
+                          setMax(String(hi));
+                        }}
+                      />
+                    ))}
+                  </View>
                   <View style={row}>
                     <View style={{ flex: 1, gap: 4 }}>
-                      <Text style={hint}>{c('至少（分钟）', 'At least (min)')}</Text>
+                      <Text style={hint}>{c('至少等待（分钟）', 'At least (min)')}</Text>
                       <TextInput
                         accessibilityLabel={c('最少分钟', 'Minimum minutes')}
                         value={min}
@@ -673,7 +906,7 @@ function Panel({
                     </View>
 
                     <View style={{ flex: 1, gap: 4 }}>
-                      <Text style={hint}>{c('最多（分钟）', 'At most (min)')}</Text>
+                      <Text style={hint}>{c('最多等待（分钟）', 'At most (min)')}</Text>
                       <TextInput
                         accessibilityLabel={c('最多分钟', 'Maximum minutes')}
                         value={max}
@@ -684,6 +917,12 @@ function Panel({
                       />
                     </View>
                   </View>
+                  <Text style={hint}>
+                    {c(
+                      '当前会话所属订阅的全部额度窗口均有余量后按随机延迟发送；两个数值相同表示固定延迟。',
+                      'Waits until every quota window for this conversation has capacity, then delays randomly between min and max.',
+                    )}
+                  </Text>
                 </View>
               ) : null}
               <Text style={hint}>
@@ -692,10 +931,15 @@ function Panel({
                       '到点直接发送这一条，运行中也会追加',
                       'Sends this message at the chosen time, including during an active turn.',
                     )
-                  : c(
-                      '仅发送这一条，忙时等待空闲',
-                      'Sends only this message, once the conversation is idle.',
-                    )}
+                  : mode === 'quota'
+                    ? c(
+                        '确认当前会话额度可用且空闲后，仅发送这一条',
+                        'Sends only this message once quota is available for this conversation and it is idle.',
+                      )
+                    : c(
+                        '仅发送这一条，忙时等待空闲',
+                        'Sends only this message, once the conversation is idle.',
+                      )}
               </Text>
               <View
                 style={{
@@ -708,48 +952,14 @@ function Panel({
               >
                 <Button
                   {...buttonProps}
-                  quiet
-                  displayTitle={
-                    editing ? c('保存并暂停', 'Save paused') : c('仅排队', 'Queue only')
-                  }
-                  title={
-                    editing
-                      ? c('保存并暂停', 'Save paused')
-                      : c('仅加入队列', 'Queue without sending')
-                  }
-                  disabled={
-                    !text.trim() ||
-                    (editChanged && !pendingRequest.current) ||
-                    Boolean(
-                      pendingRequest.current &&
-                        JSON.parse(pendingRequest.current.payload).allowDelivery,
-                    )
-                  }
-                  action={() => {
-                    void submit(false);
-                  }}
-                />
-                <Button
-                  {...buttonProps}
                   primary
-                  displayTitle={
-                    editing ? c('保存并安排', 'Save & schedule') : c('安排发送', 'Schedule')
-                  }
+                  displayTitle={editing ? c('保存修改', 'Save changes') : c('安排发送', 'Schedule')}
                   title={
-                    editing
-                      ? c('保存并安排', 'Save and schedule')
-                      : c('安排发送', 'Schedule message')
+                    editing ? c('保存修改', 'Save changes') : c('安排发送', 'Schedule message')
                   }
-                  disabled={
-                    !text.trim() ||
-                    (editChanged && !pendingRequest.current) ||
-                    Boolean(
-                      pendingRequest.current &&
-                        !JSON.parse(pendingRequest.current.payload).allowDelivery,
-                    )
-                  }
+                  disabled={!text.trim() || (editChanged && !pendingRequest.current)}
                   action={() => {
-                    void submit(true);
+                    void submit();
                   }}
                 />
               </View>
@@ -766,7 +976,16 @@ function Panel({
           {section === 'queue' ? (
             <>
               {drafts.has(draftKey) ? (
-                <View style={{ gap: 8 }}>
+                <View
+                  style={{
+                    gap: 8,
+                    padding: 10,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.warning,
+                    backgroundColor: theme.colors.surface1,
+                  }}
+                >
                   <Text style={hint}>
                     {c(
                       '上次命令未成功入队，原文保留如下',
@@ -781,7 +1000,10 @@ function Panel({
                       {...buttonProps}
                       title={c('复制原文', 'Copy text')}
                       action={() => {
-                        void run(() => copyText(drafts.get(draftKey)!));
+                        void run(async () => {
+                          await copyText(drafts.get(draftKey)!);
+                          toast.show(c('已复制', 'Copied'), { variant: 'success' });
+                        });
                       }}
                     />
                     <Button
@@ -801,228 +1023,286 @@ function Panel({
                 busy={busy}
                 jobs={jobs}
                 now={query.data?.now ?? Date.now()}
-                automatic={policy.automatic}
-                paused={
-                  policy.paused &&
-                  !jobs.some(
-                    (j) =>
-                      j.status === 'queued' &&
-                      j.source === 'user' &&
-                      j.trigger.kind !== 'idle' &&
-                      j.manual &&
-                      !j.paused,
-                  )
-                }
                 editingId={editing?.id}
                 editDisabled={Boolean(pendingRequest.current)}
                 goalObjective={g?.objective}
                 onEdit={(j) => {
                   if (editing?.id === j.id) setSection('compose');
-                  else void beginEdit(j);
+                  else beginEdit(j);
                 }}
                 onAction={(j, name) => {
                   void action(j, name);
                 }}
                 onCopy={(value) => {
-                  void run(() => copyText(value));
-                }}
-                onPauseAll={() => {
-                  void run(() => pause({ agentId }));
+                  void run(async () => {
+                    await copyText(value);
+                    toast.show(c('已复制到剪贴板', 'Copied'), { variant: 'success' });
+                  });
                 }}
               />
             </>
           ) : null}
           {section === 'rules' ? (
-            <SettingsSection
-              key={`${rulesReload}:${rules ? rulesRevision : state?.revision}`}
-              title={c('自动续跑', 'Automatic continuation')}
-            >
-              <SettingsSwitch
-                label={c('自动发送', 'Automatic delivery')}
-                hint={c(
-                  '仅在空闲时发送。Paseo 0.15.4 无法彻底排除其他客户端同时发送的竞争。',
-                  'Sends only after idle checks. Paseo 0.15.4 cannot eliminate races with other clients.',
-                )}
-                value={currentRules.automatic}
-                onValueChange={(v) => rule('automatic', v)}
-              />
-              {provider === 'codex' ? (
-                <SettingsSwitch
-                  label={c('已关闭本会话的原生 /goal', 'Native /goal is off in this session')}
-                  value={currentRules.nativeGoalOff}
-                  onValueChange={(v) => rule('nativeGoalOff', v)}
-                />
-              ) : null}
-              <SettingsSwitch
-                label={c('临时错误后重试', 'Retry temporary errors')}
-                value={currentRules.retry}
-                onValueChange={(v) => rule('retry', v)}
-              />
-              <SettingsSwitch
-                label={c('额度恢复后继续', 'Continue after quota recovery')}
-                value={currentRules.quotaResume}
-                onValueChange={(v) => rule('quotaResume', v)}
-              />
-              <SettingsInput
-                label={c('继续文案', 'Continuation message')}
-                initialValue={currentRules.continueText}
-                onChangeText={(v) => rule('continueText', v)}
-              />
-              <SettingsInput
-                label={c('最多连续恢复次数', 'Maximum consecutive recovery attempts')}
-                initialValue={String(currentRules.maxRetries)}
-                onChangeText={(v) => rule('maxRetries', Number(v))}
-              />
-              <SettingsInput
-                label={c('恢复后至少等待（分钟）', 'Minimum recovery delay (minutes)')}
-                initialValue={String(currentRules.delay.min)}
-                onChangeText={(v) => rule('delay', { ...currentRules.delay, min: Number(v) })}
-              />
-              <SettingsInput
-                label={c('恢复后最多等待（分钟）', 'Maximum recovery delay (minutes)')}
-                initialValue={String(currentRules.delay.max)}
-                onChangeText={(v) => rule('delay', { ...currentRules.delay, max: Number(v) })}
-              />
-              <Button
-                {...buttonProps}
-                title={c('保存设置', 'Save settings')}
-                disabled={!rules}
-                action={() => {
-                  void run(async () => {
-                    const values = Policy.parse(currentRules);
-                    await save({ agentId, revision: rulesRevision, values });
-                    setRules(null);
-                  });
-                }}
-              />
-              {rules ? (
-                <Button
-                  {...buttonProps}
-                  title={c('重新载入设置', 'Reload settings')}
-                  action={() => {
-                    void run(async () => {
-                      await query.refetch();
-                      setRules(null);
-                      setRulesReload((n) => n + 1);
-                    });
-                  }}
-                />
-              ) : null}
-              <Text style={hint}>
-                {c(
-                  '未知错误、登录错误和上下文超限会暂停；权限请求仍由你处理。普通输入会暂停自动续跑。',
-                  'Unknown, authentication and context errors pause delivery. You handle permissions. New ordinary input pauses automation.',
-                )}
-              </Text>
-            </SettingsSection>
-          ) : null}
-          {section === 'goal' ? (
-            <SettingsSection title={c('目标', 'Goal')}>
-              {g ? (
-                <View style={{ gap: 8 }}>
-                  <Text style={label}>{g.objective}</Text>
-                  <Text style={hint}>
-                    {
-                      {
-                        active: c('进行中', 'Active'),
-                        paused: c('已暂停', 'Paused'),
-                        blocked: c('需要处理', 'Needs attention'),
-                        completed: c('模型报告已完成', 'Model reported completion'),
-                        budget: c('已达到预算或期限', 'Budget or deadline reached'),
-                      }[g.status]
-                    }{' '}
-                    · {g.turns}/{g.maxTurns}
-                  </Text>
-                  {g.progress ? (
-                    <Text selectable style={label}>
-                      {g.progress}
-                    </Text>
-                  ) : null}
-                  {g.evidence.map((e, i) => (
-                    <Text key={i} selectable style={hint}>
-                      {e}
-                    </Text>
-                  ))}
-                  <View style={row}>
-                    {g.status === 'active' ? (
-                      <Button
-                        {...buttonProps}
-                        title={c('暂停目标', 'Pause goal')}
-                        action={() => {
-                          void goalAction('pause');
-                        }}
-                      />
-                    ) : !['completed', 'budget'].includes(g.status) ? (
-                      <Button
-                        {...buttonProps}
-                        title={c('恢复目标', 'Resume goal')}
-                        action={() => {
-                          void goalAction('resume');
-                        }}
-                      />
-                    ) : null}
-                    <Button
-                      {...buttonProps}
-                      title={c('清除目标', 'Clear goal')}
-                      action={() => {
-                        void goalAction('clear');
-                      }}
-                    />
-                  </View>
-                </View>
-              ) : (
-                <>
-                  <TextInput
-                    accessibilityLabel={c('目标描述', 'Objective')}
-                    value={objective}
-                    onChangeText={setObjective}
-                    maxLength={8000}
-                    multiline
-                    placeholder={c(
-                      '描述目标与完成条件',
-                      'Describe the objective and completion criteria',
+            <View style={{ gap: 16 }}>
+              <SettingsSection
+                key={`${rulesReload}:${rules ? rulesRevision : state?.revision}`}
+                title={c('自动续跑', 'Automatic continuation')}
+              >
+                <HostCard>
+                  <SettingsSwitch
+                    label={c('自动发送', 'Automatic delivery')}
+                    hint={c(
+                      '仅在空闲时发送。无法彻底排除其他客户端在最后一次检查后同时发送。',
+                      'Sends only after idle checks. Cannot eliminate races with another client sending right after the check.',
                     )}
-                    placeholderTextColor={muted}
-                    style={{ ...input, minHeight: 88 }}
-                  />
-                  <SettingsInput
-                    label={c('最多回合', 'Maximum turns')}
-                    initialValue={turns}
-                    onChangeText={setTurns}
-                  />
-                  <SettingsInput
-                    label={c('有效小时数', 'Expires after hours')}
-                    initialValue={hours}
-                    onChangeText={setHours}
+                    value={currentRules.automatic}
+                    onValueChange={(v) => rule('automatic', v)}
                   />
                   {provider === 'codex' ? (
                     <SettingsSwitch
                       label={c('已关闭本会话的原生 /goal', 'Native /goal is off in this session')}
-                      value={nativeOff}
-                      onValueChange={setNativeOff}
+                      value={currentRules.nativeGoalOff}
+                      onValueChange={(v) => rule('nativeGoalOff', v)}
+                    />
+                  ) : null}
+                  <SettingsSwitch
+                    label={c('临时错误后重试', 'Retry temporary errors')}
+                    value={currentRules.retry}
+                    onValueChange={(v) => rule('retry', v)}
+                  />
+                  <SettingsSwitch
+                    label={c('额度恢复后继续', 'Continue after quota recovery')}
+                    value={currentRules.quotaResume}
+                    onValueChange={(v) => rule('quotaResume', v)}
+                  />
+                  <SettingsInput
+                    label={c('继续文案', 'Continuation message')}
+                    initialValue={continueTextValue}
+                    error={
+                      !continueTextValue.trim()
+                        ? c('请输入继续文案', 'Enter a continuation message')
+                        : null
+                    }
+                    onChangeText={(v) => rule('continueText', v)}
+                  />
+                  <SettingsInput
+                    label={c('最多连续恢复次数', 'Maximum consecutive recovery attempts')}
+                    initialValue={String(currentRules.maxRetries)}
+                    error={retriesError}
+                    onChangeText={(v) => rule('maxRetries', Number(v))}
+                  />
+                  <SettingsInput
+                    label={c('恢复后至少等待（分钟）', 'Minimum recovery delay (minutes)')}
+                    initialValue={String(delayRules.min)}
+                    error={minDelayError}
+                    onChangeText={(v) =>
+                      rule('delay', { ...delayRules, min: Number(v.trim() || NaN) })
+                    }
+                  />
+                  <SettingsInput
+                    label={c('恢复后最多等待（分钟）', 'Maximum recovery delay (minutes)')}
+                    initialValue={String(delayRules.max)}
+                    error={maxDelayError}
+                    onChangeText={(v) =>
+                      rule('delay', { ...delayRules, max: Number(v.trim() || NaN) })
+                    }
+                  />
+                </HostCard>
+                <View style={{ ...row, justifyContent: 'flex-end' }}>
+                  {rules ? (
+                    <Button
+                      {...buttonProps}
+                      quiet
+                      title={c('重新载入设置', 'Reload settings')}
+                      action={() => {
+                        void run(async () => {
+                          await query.refetch();
+                          setRules(null);
+                          setRulesReload((n) => n + 1);
+                        });
+                      }}
                     />
                   ) : null}
                   <Button
                     {...buttonProps}
-                    title={c('建立目标', 'Create goal')}
-                    disabled={!objective.trim() || (provider === 'codex' && !nativeOff)}
+                    primary
+                    title={c('保存设置', 'Save settings')}
+                    disabled={!rules || rulesInvalid}
                     action={() => {
                       void run(async () => {
-                        await changeGoal({
-                          agentId,
-                          revision: state!.revision,
-                          action: 'create',
-                          objective,
-                          maxTurns: Number(turns),
-                          hours: Number(hours),
-                          nativeGoalOff: nativeOff,
+                        const values = Policy.parse(currentRules);
+                        await save({ agentId, revision: rulesRevision, values });
+                        setRules(null);
+                        toast.show(c('续跑设置已保存', 'Continuation settings saved'), {
+                          variant: 'success',
                         });
-                        setObjective('');
                       });
                     }}
                   />
-                </>
-              )}
+                </View>
+                <Text style={hint}>
+                  {c(
+                    '未知错误、登录错误和上下文超限会暂停；权限请求仍由你处理。普通输入会暂停自动续跑。',
+                    'Unknown, authentication and context errors pause delivery. You handle permissions. New ordinary input pauses automation.',
+                  )}
+                </Text>
+              </SettingsSection>
+            </View>
+          ) : null}
+          {section === 'goal' ? (
+            <SettingsSection title={c('目标', 'Goal')}>
+              <HostCard>
+                {g ? (
+                  <View style={{ padding: 12, gap: 10 }}>
+                    <Text style={{ ...label, fontWeight: '500' }}>{g.objective}</Text>
+                    <View style={{ gap: 5 }}>
+                      <View style={{ ...row, justifyContent: 'space-between' }}>
+                        <Text
+                          style={{
+                            ...hint,
+                            color:
+                              g.status === 'completed'
+                                ? colors.success
+                                : g.status === 'blocked' || g.status === 'budget'
+                                  ? colors.danger
+                                  : g.status === 'active'
+                                    ? theme.colors.accent
+                                    : colors.warning,
+                            fontWeight: '500',
+                          }}
+                        >
+                          {
+                            {
+                              active: c('进行中', 'Active'),
+                              paused: c('已暂停', 'Paused'),
+                              blocked: c('需要处理', 'Needs attention'),
+                              completed: c('模型报告已完成', 'Model reported completion'),
+                              budget: c('已达到预算或期限', 'Budget or deadline reached'),
+                            }[g.status]
+                          }
+                        </Text>
+                        <Text style={hint}>
+                          {c(`第 ${g.turns} / ${g.maxTurns} 轮`, `Turn ${g.turns} / ${g.maxTurns}`)}
+                        </Text>
+                      </View>
+                      <View
+                        style={{
+                          height: 4,
+                          borderRadius: 2,
+                          backgroundColor: theme.colors.surface2,
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <View
+                          style={{
+                            height: 4,
+                            borderRadius: 2,
+                            width: `${Math.min(100, Math.round((g.turns / Math.max(1, g.maxTurns)) * 100))}%`,
+                            backgroundColor:
+                              g.status === 'completed'
+                                ? colors.success
+                                : g.status === 'blocked' || g.status === 'budget'
+                                  ? colors.danger
+                                  : theme.colors.accent,
+                          }}
+                        />
+                      </View>
+                    </View>
+                    {g.progress ? (
+                      <Text selectable style={label}>
+                        {g.progress}
+                      </Text>
+                    ) : null}
+                    {g.evidence.map((e, i) => (
+                      <Text key={i} selectable style={hint}>
+                        • {e}
+                      </Text>
+                    ))}
+                    <View style={row}>
+                      {g.status === 'active' ? (
+                        <Button
+                          {...buttonProps}
+                          title={c('暂停目标', 'Pause goal')}
+                          action={() => {
+                            void goalAction('pause');
+                          }}
+                        />
+                      ) : !['completed', 'budget'].includes(g.status) ? (
+                        <Button
+                          {...buttonProps}
+                          primary
+                          title={c('恢复目标', 'Resume goal')}
+                          action={() => {
+                            void goalAction('resume');
+                          }}
+                        />
+                      ) : null}
+                      <Button
+                        {...buttonProps}
+                        quiet
+                        title={c('清除目标', 'Clear goal')}
+                        action={() => {
+                          void goalAction('clear');
+                        }}
+                      />
+                    </View>
+                  </View>
+                ) : (
+                  <View style={{ padding: 12, gap: 10 }}>
+                    <TextInput
+                      accessibilityLabel={c('目标描述', 'Objective')}
+                      value={objective}
+                      onChangeText={setObjective}
+                      maxLength={8000}
+                      multiline
+                      placeholder={c(
+                        '描述目标与完成条件',
+                        'Describe the objective and completion criteria',
+                      )}
+                      placeholderTextColor={muted}
+                      style={{ ...input, minHeight: 88, textAlignVertical: 'top' }}
+                    />
+                    <SettingsInput
+                      label={c('最多回合', 'Maximum turns')}
+                      initialValue={turns}
+                      onChangeText={setTurns}
+                    />
+                    <SettingsInput
+                      label={c('有效小时数', 'Expires after hours')}
+                      initialValue={hours}
+                      onChangeText={setHours}
+                    />
+                    {provider === 'codex' ? (
+                      <SettingsSwitch
+                        label={c('已关闭本会话的原生 /goal', 'Native /goal is off in this session')}
+                        value={nativeOff}
+                        onValueChange={setNativeOff}
+                      />
+                    ) : null}
+                    <Button
+                      {...buttonProps}
+                      primary
+                      title={c('建立目标', 'Create goal')}
+                      disabled={!objective.trim() || (provider === 'codex' && !nativeOff)}
+                      action={() => {
+                        void run(async () => {
+                          await changeGoal({
+                            agentId,
+                            revision: state!.revision,
+                            action: 'create',
+                            objective,
+                            maxTurns: Number(turns),
+                            hours: Number(hours),
+                            nativeGoalOff: nativeOff,
+                          });
+                          setObjective('');
+                          toast.show(c('已建立目标', 'Goal created'), { variant: 'success' });
+                        });
+                      }}
+                    />
+                  </View>
+                )}
+              </HostCard>
               <Text style={hint}>
                 {c(
                   '目标会生成排队消息。完成状态来自模型报告；缺少有效报告、没有进展或需要你处理时停止。',
