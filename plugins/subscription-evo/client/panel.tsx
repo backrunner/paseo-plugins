@@ -52,7 +52,15 @@ import {
   type Section,
 } from './drafts';
 import { localTime, parseLocalTime } from '../shared/time';
-import { messages, reasons, relativeMinutes, statusColors, useCopy } from './messages';
+import { useHostStatus, useOnHostOnline } from './connection';
+import {
+  errorMessages,
+  messages,
+  reasons,
+  relativeMinutes,
+  statusColors,
+  useCopy,
+} from './messages';
 import { SendMode } from './send-mode';
 import { QueueHeader, QueueList, QueueAction } from './queue';
 
@@ -263,7 +271,7 @@ function Panel({
   const [section, setSection] = useState<Section>(initialSection);
   const composerPrompt = section === 'compose' ? composer?.prompt?.trim() : '';
   const [savedDraft] = useState(() => savedEdit?.draft ?? editorDrafts.get(draftKey));
-  const [home, setHome] = useState('');
+  const [home, setHome] = useState('~/.paseo');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
@@ -304,6 +312,35 @@ function Panel({
       }
     }
   }, [draftKey, text, mode, at, min, max, editing, section]);
+  const hostStatus = useHostStatus(host.id);
+  useOnHostOnline(host.id, () => {
+    void query.refetch();
+    void queryClient.invalidateQueries({ queryKey: ['evo-queue-counts', host.id] });
+    queueChanged();
+  });
+  const autoSaved = useRef<string | null>(null);
+  useEffect(() => {
+    const detected = query.data?.autoDetected;
+    const key = detected ? `${detected.serverId}:${detected.home}` : null;
+    if (
+      detected &&
+      key &&
+      settings.status === 'ready' &&
+      !settings.values.home &&
+      !settings.saving &&
+      autoSaved.current !== key
+    ) {
+      autoSaved.current = key;
+      void settings
+        .save(detected, settings.revision)
+        .then((ok) => {
+          if (!ok && autoSaved.current === key) autoSaved.current = null;
+        })
+        .catch(() => {
+          if (autoSaved.current === key) autoSaved.current = null;
+        });
+    }
+  }, [query.data?.autoDetected, settings]);
   const state = query.data?.state;
   const rawPolicy = state?.policies[agentId];
   const policy = rawPolicy
@@ -548,7 +585,6 @@ function Panel({
     atPreview.at !== null
       ? relativeMinutes(atPreview.at, Date.now(), locale.startsWith('zh'))
       : null;
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
   const delayRules = currentRules.delay ?? freshPolicy().delay;
   const continueTextValue = currentRules.continueText ?? '';
@@ -573,6 +609,36 @@ function Panel({
     retriesError || minDelayError || maxDelayError || !continueTextValue.trim(),
   );
 
+  const hostOffline =
+    hostStatus === 'offline' || hostStatus === 'connecting' || hostStatus === 'idle';
+  const serverStatus = query.data
+    ? (query.data.connectionStatus ?? (query.data.connected ? 'connected' : 'unconfigured'))
+    : null;
+  const isConnecting = serverStatus === 'connecting';
+  const isReconnecting = serverStatus === 'reconnecting' || hostOffline || query.isError;
+  const isUnconfigured = serverStatus === 'unconfigured';
+  const serverErrorText =
+    query.data?.errorCode && errorMessages[query.data.errorCode]
+      ? c(...errorMessages[query.data.errorCode])
+      : query.data?.error || '';
+  const fatalError = serverStatus === 'error' ? serverErrorText : '';
+  const actionError = error || (serverStatus === 'connected' ? serverErrorText : '');
+  const showSetupForm =
+    !query.isPending &&
+    !hostOffline &&
+    !query.isError &&
+    (isUnconfigured ||
+      (serverStatus === 'error' &&
+        ['wrong-daemon', 'unsafe-home', 'settings-invalid'].includes(query.data?.errorCode ?? '')));
+  const showStatusNotice =
+    !query.isPending && (isConnecting || isReconnecting)
+      ? isConnecting && !hostOffline && !query.isError
+        ? c('正在连接主机…', 'Connecting to host…')
+        : c('主机连接已断开，正在重连…', 'Host disconnected, reconnecting…')
+      : '';
+  const showContinuationStatus =
+    section === 'rules' || section === 'goal' || policy.automatic || Boolean(policy.goal);
+
   const content = (
     <>
       {!fixedSection && (section === 'queue' || section === 'compose') ? (
@@ -586,8 +652,43 @@ function Panel({
           onNavigate={() => setSection(section === 'queue' ? 'compose' : 'queue')}
         />
       ) : null}
-      {query.isPending ? <Text style={hint}>{c('正在读取队列…', 'Loading queue…')}</Text> : null}
-      {query.error || query.data?.error || error ? (
+      {query.isPending && !query.data ? (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 10,
+            borderRadius: 8,
+            backgroundColor: theme.colors.surface1,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+          }}
+        >
+          <Icon name="RefreshCw" size={13} color={muted} />
+          <Text style={hint}>{c('正在连接主机…', 'Connecting to host…')}</Text>
+        </View>
+      ) : null}
+      {showStatusNotice ? (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderRadius: 8,
+            backgroundColor: theme.colors.surface1,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+          }}
+        >
+          <Icon name="RefreshCw" size={13} color={colors.warning} />
+          <Text style={{ ...hint, flex: 1, color: fg }}>{showStatusNotice}</Text>
+        </View>
+      ) : null}
+      {fatalError || actionError ? (
         <View
           style={{
             gap: 8,
@@ -599,29 +700,14 @@ function Panel({
           }}
         >
           <Text selectable style={{ ...hint, color: colors.danger }}>
-            {error ||
-              query.data?.error ||
-              c('无法读取队列，请重试', 'Queue unavailable; try again')}
+            {actionError || fatalError}
           </Text>
-          <Button
-            {...buttonProps}
-            title={c('刷新', 'Refresh')}
-            action={() => {
-              void query.refetch();
-            }}
-          />
         </View>
       ) : null}
-      {!query.data?.connected ? (
+      {showSetupForm ? (
         <SettingsSection title={c('连接当前主机', 'Connect this host')}>
           <HostCard>
             <View style={{ padding: 12, gap: 10 }}>
-              <Text style={hint}>
-                {c(
-                  '填写当前主机的 Paseo home（通常为 ~/.paseo）。连接后仍需按会话开启自动发送。',
-                  'Enter this host’s Paseo home (usually ~/.paseo). Automatic delivery stays off until enabled per session.',
-                )}
-              </Text>
               <TextInput
                 accessibilityLabel="Paseo home"
                 value={home}
@@ -650,9 +736,9 @@ function Panel({
             </View>
           </HostCard>
         </SettingsSection>
-      ) : (
+      ) : query.data?.connected ? (
         <>
-          {policy.notice ? (
+          {showContinuationStatus && policy.notice ? (
             <View
               style={{
                 flexDirection: 'row',
@@ -670,7 +756,7 @@ function Panel({
               <Text style={{ ...hint, flex: 1, color: fg }}>{reason(policy.notice)}</Text>
             </View>
           ) : null}
-          {policy.paused ? (
+          {showContinuationStatus && policy.paused ? (
             <View
               style={{
                 ...row,
@@ -849,23 +935,25 @@ function Panel({
                       />
                     </View>
                   </View>
-                  <Text
-                    style={{
-                      ...hint,
-                      color:
-                        atPreview.error || (atPreview.at !== null && atPreview.at <= Date.now())
-                          ? colors.danger
-                          : muted,
-                    }}
-                  >
-                    {atPreview.error
-                      ? c('使用 YYYY-MM-DD HH:mm 格式', 'Use YYYY-MM-DD HH:mm')
-                      : atPreview.at !== null && atPreview.at <= Date.now()
-                        ? c('请选择未来时间', 'Choose a future time')
-                        : relativePreview
-                          ? `${zone} · ${relativePreview}`
-                          : zone}
-                  </Text>
+                  {atPreview.error ||
+                  (atPreview.at !== null && atPreview.at <= Date.now()) ||
+                  relativePreview ? (
+                    <Text
+                      style={{
+                        ...hint,
+                        color:
+                          atPreview.error || (atPreview.at !== null && atPreview.at <= Date.now())
+                            ? colors.danger
+                            : muted,
+                      }}
+                    >
+                      {atPreview.error
+                        ? c('使用 YYYY-MM-DD HH:mm 格式', 'Use YYYY-MM-DD HH:mm')
+                        : atPreview.at !== null && atPreview.at <= Date.now()
+                          ? c('请选择未来时间', 'Choose a future time')
+                          : relativePreview}
+                    </Text>
+                  ) : null}
                 </View>
               ) : null}
               {mode === 'quota' ? (
@@ -917,30 +1005,8 @@ function Panel({
                       />
                     </View>
                   </View>
-                  <Text style={hint}>
-                    {c(
-                      '当前会话所属订阅的全部额度窗口均有余量后按随机延迟发送；两个数值相同表示固定延迟。',
-                      'Waits until every quota window for this conversation has capacity, then delays randomly between min and max.',
-                    )}
-                  </Text>
                 </View>
               ) : null}
-              <Text style={hint}>
-                {mode === 'at'
-                  ? c(
-                      '到点直接发送这一条，运行中也会追加',
-                      'Sends this message at the chosen time, including during an active turn.',
-                    )
-                  : mode === 'quota'
-                    ? c(
-                        '确认当前会话额度可用且空闲后，仅发送这一条',
-                        'Sends only this message once quota is available for this conversation and it is idle.',
-                      )
-                    : c(
-                        '仅发送这一条，忙时等待空闲',
-                        'Sends only this message, once the conversation is idle.',
-                      )}
-              </Text>
               <View
                 style={{
                   ...row,
@@ -963,7 +1029,7 @@ function Panel({
                   }}
                 />
               </View>
-              {pendingRequest.current ? (
+              {pendingRequest.current && !error ? (
                 <Text style={hint}>
                   {c(
                     '保存结果尚未确认，请重试原操作',
@@ -1051,10 +1117,6 @@ function Panel({
                 <HostCard>
                   <SettingsSwitch
                     label={c('自动发送', 'Automatic delivery')}
-                    hint={c(
-                      '仅在空闲时发送。无法彻底排除其他客户端在最后一次检查后同时发送。',
-                      'Sends only after idle checks. Cannot eliminate races with another client sending right after the check.',
-                    )}
                     value={currentRules.automatic}
                     onValueChange={(v) => rule('automatic', v)}
                   />
@@ -1140,12 +1202,6 @@ function Panel({
                     }}
                   />
                 </View>
-                <Text style={hint}>
-                  {c(
-                    '未知错误、登录错误和上下文超限会暂停；权限请求仍由你处理。普通输入会暂停自动续跑。',
-                    'Unknown, authentication and context errors pause delivery. You handle permissions. New ordinary input pauses automation.',
-                  )}
-                </Text>
               </SettingsSection>
             </View>
           ) : null}
@@ -1303,16 +1359,10 @@ function Panel({
                   </View>
                 )}
               </HostCard>
-              <Text style={hint}>
-                {c(
-                  '目标会生成排队消息。完成状态来自模型报告；缺少有效报告、没有进展或需要你处理时停止。',
-                  'Goals produce queued messages. Completion is reported by the model. Missing reports, lack of progress or requests for input stop the loop.',
-                )}
-              </Text>
             </SettingsSection>
           ) : null}
         </>
-      )}
+      ) : null}
     </>
   );
   if (embedded) return <View style={{ gap: 12, width: '100%' }}>{content}</View>;

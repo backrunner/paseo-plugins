@@ -11,6 +11,15 @@ import {
   LaunchDetails,
 } from './model';
 
+export const ConnectionStatus = z.enum([
+  'unconfigured',
+  'connecting',
+  'connected',
+  'reconnecting',
+  'error',
+]);
+export type ConnectionStatus = z.infer<typeof ConnectionStatus>;
+export const AutoBinding = z.object({ home: z.string(), serverId: z.string() });
 export const connection = defineSettings({
   id: 'connection',
   scope: 'host',
@@ -32,8 +41,11 @@ export const view = defineRpc({
   output: z.object({
     state: State,
     connected: z.boolean(),
+    connectionStatus: ConnectionStatus.optional(),
     error: z.string().nullable(),
+    errorCode: z.string().nullable().optional(),
     home: z.string(),
+    autoDetected: AutoBinding.nullable().optional(),
     now: z.number(),
   }),
 });
@@ -49,7 +61,10 @@ export const launchList = defineRpc({
   output: z.object({
     launches: z.array(LaunchSummary),
     connected: z.boolean(),
+    connectionStatus: ConnectionStatus.optional(),
     error: z.string().nullable(),
+    errorCode: z.string().nullable().optional(),
+    autoDetected: AutoBinding.nullable().optional(),
   }),
 });
 export const launchCounts = defineRpc({

@@ -9,6 +9,7 @@ import {
 import { WorkspaceRowBadge } from '@getpaseo/plugin/client/ui';
 import { QueuePanel, GoalPanel } from './client/panel';
 import { AutomationSettings } from './client/settings';
+import { useOnHostOnline } from './client/connection';
 import { registerEntries } from './client/entries';
 import { registerLaunches, useLaunchCounts } from './client/launches';
 import { messages } from './client/messages';
@@ -39,6 +40,10 @@ function EvoWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemPro
     retry: false,
   });
   const launchesQuery = useLaunchCounts(host.id);
+  useOnHostOnline(host.id, () => {
+    void countsQuery.refetch();
+    void launchesQuery.refetch();
+  });
   const countsMap = countsQuery.data ?? {};
   let queuedMessages = 0;
   for (const ref of agents) queuedMessages += countsMap[ref.id] ?? 0;

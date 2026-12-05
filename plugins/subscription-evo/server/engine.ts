@@ -20,6 +20,7 @@ import {
   providerKey,
   PreconditionChanged,
   SendNotStarted,
+  SendRejected,
   type Agent,
   type Bridge,
 } from './bridge';
@@ -36,6 +37,7 @@ type End = PluginHookPayload<'agent.turn.after'>;
 const DAY = 86_400_000;
 
 function needsSchedulerCheck(job: Job, now: number) {
+  if (job.status === 'sent' && job.wait === 'post-send-sync') return true;
   if (!queued(job)) return job.status === 'unknown';
   if (job.paused) return false;
   // A fixed deadline needs no host reads until it is due. Lifecycle hooks still run.
@@ -53,9 +55,18 @@ export class Engine {
   private ticking = false;
   private stable = new Map<string, { value: string; at: number }>();
   private nextCheckAt = new Map<string, number>();
+  private connectionWaiting = new Set<string>();
+  private unknownAttempts = new Map<string, number>();
+  private unknownRejected = new Set<string>();
+  private notifiedUnknown = new Set<string>();
+  private reconnectAttempts = 0;
+  private nextReconnectAt = 0;
+  private reconnectEpoch = 0;
   private readonly usageMonitor: UsageMonitor;
   readonly launches: LaunchQueue;
+  reconnecting = false;
   error: string | null = null;
+  errorCode: string | null = null;
   constructor(
     readonly store: Store,
     readonly bridge: Bridge & LaunchBridge,
@@ -64,7 +75,39 @@ export class Engine {
     private readonly notifier?: Notifier,
   ) {
     this.usageMonitor = new UsageMonitor(bridge, now);
-    this.launches = new LaunchQueue(store, bridge, now, notifier);
+    this.launches = new LaunchQueue(store, bridge, now, notifier, () => this.markReconnecting());
+  }
+  private markReconnecting(at = this.now()) {
+    if (this.store.fault) return;
+    this.reconnectEpoch++;
+    if (!this.reconnecting) {
+      this.reconnecting = true;
+      this.reconnectAttempts = 1;
+      this.nextReconnectAt = at + 2000;
+    }
+  }
+  private onReconnected() {
+    this.reconnecting = false;
+    this.reconnectAttempts = 0;
+    this.nextReconnectAt = 0;
+    this.error = null;
+    this.errorCode = null;
+    for (const id of this.connectionWaiting) this.nextCheckAt.delete(id);
+    this.connectionWaiting.clear();
+    for (const job of this.store.state.jobs) {
+      if (job.status === 'unknown' && !this.unknownRejected.has(job.id)) {
+        this.nextCheckAt.delete(job.id);
+      }
+    }
+    this.launches.onReconnected();
+  }
+  wakeAgent(agentId: string) {
+    this.stable.delete(agentId);
+    for (const job of this.store.state.jobs) {
+      if (job.agentId === agentId && queued(job) && !this.connectionWaiting.has(job.id)) {
+        this.nextCheckAt.delete(job.id);
+      }
+    }
   }
   private serial<T>(operation: () => Promise<T>): Promise<T> {
     const task = this.tail.then(() => {
@@ -78,13 +121,23 @@ export class Engine {
     if (this.timer || this.stopped) return;
     this.timer = setInterval(() => {
       void this.launches.tick()?.catch(() => {
-        this.error = 'Connection or storage unavailable. Delivery stopped.';
+        if (this.store.fault) {
+          this.error = this.store.fault;
+          this.errorCode = 'storage-fault';
+        } else {
+          this.markReconnecting();
+        }
       });
       if (this.ticking) return;
       this.ticking = true;
       void this.tickMessages()
         .catch(() => {
-          this.error = 'Connection or storage unavailable. Delivery stopped.';
+          if (this.store.fault) {
+            this.error = this.store.fault;
+            this.errorCode = 'storage-fault';
+          } else {
+            this.markReconnecting();
+          }
         })
         .finally(() => {
           this.ticking = false;
@@ -302,6 +355,10 @@ export class Engine {
         return { ok: true, job: structuredClone(j) };
       });
       this.nextCheckAt.delete(input.id);
+      this.connectionWaiting.delete(input.id);
+      this.unknownAttempts.delete(input.id);
+      this.unknownRejected.delete(input.id);
+      this.notifiedUnknown.delete(input.id);
       return result;
     });
   }
@@ -453,26 +510,72 @@ export class Engine {
       await this.store.change((s) => this.pause(s, agent.id, 'session-changed'));
       return false;
     }
-    if (p.providerKey !== providerKey(agent)) {
+    const pendingSync = this.store.state.jobs.filter(
+      (j) =>
+        j.agentId === agent.id &&
+        j.status === 'sent' &&
+        (j.wait === 'queued-on-host' || j.wait === 'post-send-sync'),
+    );
+    if (
+      p.providerKey !== providerKey(agent) &&
+      pendingSync.length &&
+      agent.persistence !== null &&
+      p.providerKey === JSON.stringify([agent.provider, agent.model, null])
+    ) {
+      await this.store.change((s) => {
+        s.policies[agent.id].providerKey = providerKey(agent);
+      });
+    }
+    if (this.store.state.policies[agent.id].providerKey !== providerKey(agent)) {
       await this.store.change((s) => this.policy(s, agent));
       return false;
     }
-    if (p.observedUserAt !== agent.lastUserMessageAt) {
-      const hostQueued = this.store.state.jobs.filter(
-        (j) => j.agentId === agent.id && j.status === 'sent' && j.wait === 'queued-on-host',
-      );
-      const latestIds = hostQueued.length ? await this.bridge.latestUserMessageIds(agent.id) : [];
-      const delivered = hostQueued.find((j) => latestIds.includes(j.messageId));
+    const postSendSync = pendingSync.filter((j) => j.wait === 'post-send-sync');
+    if (p.observedUserAt !== agent.lastUserMessageAt || postSendSync.length) {
+      const latestIds = pendingSync.length ? await this.bridge.latestUserMessageIds(agent.id) : [];
+      const delivered = pendingSync.find((j) => latestIds.includes(j.messageId));
       if (delivered) {
         await this.store.change((s) => {
-          const item = s.jobs.find((j) => j.id === delivered.id)!;
-          item.wait = 'sent';
-          item.revision++;
+          for (const item of s.jobs) {
+            if (
+              item.agentId === agent.id &&
+              item.status === 'sent' &&
+              (item.id === delivered.id || item.wait === 'post-send-sync')
+            ) {
+              item.wait = 'sent';
+              item.revision++;
+            }
+          }
           s.policies[agent.id].observedUserAt = agent.lastUserMessageAt;
         });
         return true;
       }
+      if (p.observedUserAt === agent.lastUserMessageAt && postSendSync.length) {
+        await this.store.change((s) => {
+          for (const item of s.jobs) {
+            if (
+              item.agentId === agent.id &&
+              item.status === 'sent' &&
+              item.wait === 'post-send-sync'
+            ) {
+              item.wait = 'sent';
+              item.revision++;
+            }
+          }
+        });
+        return true;
+      }
       await this.store.change((s) => {
+        for (const item of s.jobs) {
+          if (
+            item.agentId === agent.id &&
+            item.status === 'sent' &&
+            item.wait === 'post-send-sync'
+          ) {
+            item.wait = 'sent';
+            item.revision++;
+          }
+        }
         this.pause(s, agent.id, 'manual-input');
         s.policies[agent.id].observedUserAt = agent.lastUserMessageAt;
       });
@@ -729,7 +832,11 @@ export class Engine {
     // Include invalidations queued after this pass, even before its first session runs.
     const epoch = this.epoch;
     return this.serial(async () => {
-      if (this.store.fault) throw new Error(this.store.fault);
+      if (this.store.fault) {
+        this.error = this.store.fault;
+        this.errorCode = 'storage-fault';
+        throw new Error(this.store.fault);
+      }
       const now = this.now();
       if (this.store.state.jobs.some((j) => queued(j) && j.expiresAt <= now)) {
         await this.store.change((s) => {
@@ -739,8 +846,26 @@ export class Engine {
             j.wait = 'expired';
             j.revision++;
             this.nextCheckAt.delete(j.id);
+            this.connectionWaiting.delete(j.id);
           }
         });
+      }
+      if (this.reconnecting) {
+        if (now < this.nextReconnectAt) return;
+        if (this.bridge.probe) {
+          try {
+            await this.bridge.probe();
+            this.onReconnected();
+            void this.launches.tick()?.catch(() => {
+              if (!this.store.fault) this.markReconnecting();
+            });
+          } catch {
+            this.reconnectAttempts++;
+            this.nextReconnectAt =
+              this.now() + Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempts - 1, 4));
+            return;
+          }
+        }
       }
       // Give the next global usage request to a session that has waited longest.
       const ids = [
@@ -753,7 +878,13 @@ export class Engine {
             .map(([id]) => id),
         ]),
       ].sort((a, b) => (this.usageMonitor.get(a)?.at ?? -1) - (this.usageMonitor.get(b)?.at ?? -1));
-      let failed = false;
+      if (this.reconnecting && !ids.length && !this.bridge.probe) {
+        this.onReconnected();
+        return;
+      }
+      let anyFailed = false;
+      const wasReconnecting = this.reconnecting;
+      const reconnectEpoch = this.reconnectEpoch;
       for (const id of ids) {
         if (this.stopped) return;
         const current = () =>
@@ -762,12 +893,40 @@ export class Engine {
         try {
           await this.step(id, current);
         } catch {
-          failed = true;
+          anyFailed = true;
           this.stable.delete(id);
+          if (this.store.fault) {
+            this.error = this.store.fault;
+            this.errorCode = 'storage-fault';
+            break;
+          }
+          if (this.bridge.probe) {
+            try {
+              await this.bridge.probe();
+            } catch {
+              this.reconnectAttempts++;
+              this.reconnecting = true;
+              this.nextReconnectAt =
+                this.now() + Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempts - 1, 4));
+              break;
+            }
+          }
         }
       }
-      if (ids.length)
-        this.error = failed ? 'Connection or storage unavailable. Delivery stopped.' : null;
+      if (anyFailed && !this.store.fault) {
+        if (!this.reconnecting) {
+          this.reconnectAttempts++;
+          this.reconnecting = true;
+          this.nextReconnectAt =
+            this.now() + Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempts - 1, 4));
+        }
+      } else if (!anyFailed && ids.length && !this.store.fault) {
+        if (wasReconnecting && this.reconnectEpoch === reconnectEpoch) this.onReconnected();
+        else if (this.error) {
+          this.error = null;
+          this.errorCode = null;
+        }
+      }
     });
   }
   private async step(id: string, current: () => boolean) {
@@ -775,16 +934,89 @@ export class Engine {
     const unknown = this.store.state.jobs.find((j) => j.agentId === id && j.status === 'unknown');
     if (unknown) {
       if ((this.nextCheckAt.get(unknown.id) ?? 0) > this.now()) return;
-      this.nextCheckAt.set(unknown.id, this.now() + 60_000);
-      if (await this.bridge.hasMessage(id, unknown.messageId)) {
+      const agent = await this.bridge.snapshot(id);
+      if (!current()) return;
+      const arrived = await this.bridge.hasMessage(id, unknown.messageId);
+      if (arrived) {
+        const latestIds = await this.bridge.latestUserMessageIds(id);
         await this.store.change((s) => {
           const j = s.jobs.find((j) => j.id === unknown.id)!;
           j.status = 'sent';
-          j.wait = 'receipt-found';
+          j.wait = 'sent';
           j.revision++;
-          this.pause(s, id, 'receipt-found-review');
+          const policy = s.policies[id];
+          if (policy) {
+            if (
+              agent.persistence !== null &&
+              policy.providerKey === JSON.stringify([agent.provider, agent.model, null])
+            ) {
+              policy.providerKey = providerKey(agent);
+            }
+            if (latestIds.includes(unknown.messageId)) {
+              policy.observedUserAt = agent.lastUserMessageAt;
+            }
+          }
         });
         this.nextCheckAt.delete(unknown.id);
+        this.unknownAttempts.delete(unknown.id);
+        this.unknownRejected.delete(unknown.id);
+        this.notifiedUnknown.delete(unknown.id);
+        return;
+      }
+      if (unknown.expiresAt <= this.now()) {
+        await this.store.change((s) => {
+          const j = s.jobs.find((j) => j.id === unknown.id)!;
+          j.status = 'expired';
+          j.wait = 'expired';
+          j.revision++;
+        });
+        this.nextCheckAt.delete(unknown.id);
+        this.unknownAttempts.delete(unknown.id);
+        this.unknownRejected.delete(unknown.id);
+        this.notifiedUnknown.delete(unknown.id);
+        return;
+      }
+      if (agent.archivedAt || agent.internal) {
+        await this.store.change((s) => this.pause(s, id, 'archived'));
+        this.nextCheckAt.set(unknown.id, this.now() + 60_000);
+        return;
+      }
+      if (this.unknownRejected.has(unknown.id)) {
+        this.nextCheckAt.set(unknown.id, this.now() + 60_000);
+        return;
+      }
+      if (
+        agent.activeTurn !== null ||
+        agent.status === 'running' ||
+        agent.status === 'initializing'
+      ) {
+        this.nextCheckAt.set(unknown.id, this.now() + 5_000);
+        return;
+      }
+      const attempts = (this.unknownAttempts.get(unknown.id) ?? 0) + 1;
+      if (attempts <= 3) {
+        this.unknownAttempts.set(unknown.id, attempts);
+        await this.store.change((s) => {
+          const j = s.jobs.find((j) => j.id === unknown.id)!;
+          j.status = 'queued';
+          j.wait = 'connection-retry';
+          j.revision++;
+          if (j.goalId && s.policies[id]?.goal && s.policies[id].goal!.turns > 0)
+            s.policies[id].goal!.turns--;
+        });
+        this.nextCheckAt.delete(unknown.id);
+        return;
+      }
+      this.nextCheckAt.set(unknown.id, this.now() + 60_000);
+      if (!this.notifiedUnknown.has(unknown.id)) {
+        this.notifiedUnknown.add(unknown.id);
+        this.notifier?.notify({
+          title: 'Delivery outcome unknown',
+          body: 'Could not confirm whether a queued message reached the conversation.',
+          key: `evo-unknown:${unknown.id}`,
+          open: { type: 'agent', agentId: id },
+          data: { agentId: id, jobId: unknown.id, reason: 'outcome-unknown' },
+        });
       }
       return;
     }
@@ -932,6 +1164,10 @@ export class Engine {
         j.wait = sendResult?.queued ? 'queued-on-host' : 'sent';
         j.revision++;
       });
+      this.connectionWaiting.delete(jobId);
+      this.unknownAttempts.delete(jobId);
+      this.unknownRejected.delete(jobId);
+      this.notifiedUnknown.delete(jobId);
       const after = await this.bridge.snapshot(id);
       const persistenceInitialized =
         agent.persistence === null &&
@@ -963,29 +1199,45 @@ export class Engine {
         s.policies[id].observedUserAt = after.lastUserMessageAt;
       });
     } catch (error) {
-      let unknownOutcome = false;
+      let notifyUnknown = false;
       await this.store.change((s) => {
         const j = s.jobs.find((j) => j.id === jobId)!;
         if (j.status === 'sent') {
-          this.pause(s, id, 'delivery-review');
+          if (j.wait !== 'queued-on-host') {
+            j.wait = 'post-send-sync';
+            j.revision++;
+          }
+          this.markReconnecting();
           return;
         }
         if (error instanceof SendNotStarted || error instanceof PreconditionChanged) {
           j.status = 'queued';
           if (error instanceof SendNotStarted) {
+            this.connectionWaiting.add(jobId);
             this.nextCheckAt.set(jobId, this.now() + 30_000);
             j.wait = 'connection-retry';
           } else j.wait = timed ? 'queued' : 'idle-check';
           if (j.goalId && s.policies[id].goal) s.policies[id].goal!.turns--;
+        } else if (error instanceof SendRejected) {
+          j.status = 'unknown';
+          j.wait = 'outcome-unknown';
+          this.unknownRejected.add(jobId);
+          this.nextCheckAt.set(jobId, this.now() + 60_000);
+          notifyUnknown = !this.notifiedUnknown.has(jobId);
+          if (notifyUnknown) this.notifiedUnknown.add(jobId);
         } else {
           j.status = 'unknown';
           j.wait = 'outcome-unknown';
-          this.pause(s, id, 'outcome-unknown');
-          unknownOutcome = true;
+          this.nextCheckAt.set(jobId, this.now() + 5_000);
+          this.markReconnecting();
+          if ((this.unknownAttempts.get(jobId) ?? 0) >= 3 && !this.notifiedUnknown.has(jobId)) {
+            notifyUnknown = true;
+            this.notifiedUnknown.add(jobId);
+          }
         }
         if (j.status !== 'queued' || current()) j.revision++;
       });
-      if (unknownOutcome) {
+      if (notifyUnknown) {
         this.notifier?.notify({
           title: 'Delivery outcome unknown',
           body: 'Could not confirm whether a queued message reached the conversation.',

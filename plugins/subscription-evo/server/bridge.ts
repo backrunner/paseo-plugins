@@ -14,6 +14,7 @@ import { SubmissionRejected } from './rejection';
 export type Agent = AgentSnapshotPayload;
 export type DeliveryMode = 'idle' | 'at';
 export interface Bridge {
+  probe?(): Promise<void>;
   snapshot(id: string): Promise<Agent>;
   usage(id: string): Promise<QuotaReport[]>;
   turnText(id: string, turnId: string): Promise<string | null>;
@@ -57,6 +58,8 @@ export const canSend = (expected: Agent, current: Agent, mode: DeliveryMode) =>
 export class PreconditionChanged extends Error {}
 /** Opening or checking the writer failed before the send RPC was called. */
 export class SendNotStarted extends Error {}
+/** The connected daemon explicitly rejected the send request (not a transport drop). */
+export class SendRejected extends Error {}
 
 export async function inspectLocal(homeInput: string) {
   const home = await realpath(
@@ -163,26 +166,50 @@ export class LocalBridge implements Bridge, LaunchBridge {
     this.reader = client;
     return client;
   }
+  private async withReader<T>(fn: (client: DaemonClient) => Promise<T>): Promise<T> {
+    const client = await this.readClient();
+    try {
+      return await fn(client);
+    } catch (error) {
+      if (
+        !(error instanceof SubmissionRejected) &&
+        !(
+          error instanceof Error &&
+          ['Agent unavailable', 'History is incomplete'].includes(error.message)
+        )
+      ) {
+        if (this.reader === client) this.reader = null;
+        await client.close().catch(() => {});
+      }
+      throw error;
+    }
+  }
+  async probe() {
+    await this.readClient();
+  }
   async snapshot(id: string) {
-    const result = await (await this.readClient()).fetchAgent({ agentId: id, timeout: 5000 });
+    const result = await this.withReader((client) =>
+      client.fetchAgent({ agentId: id, timeout: 5000 }),
+    );
     if (!result || result.agent.id !== id) throw new Error('Agent unavailable');
     return result.agent;
   }
   async launchWorkspace(id: string) {
-    const client = await this.readClient();
-    if (client.getLastServerInfoMessage()?.features?.creationLifecycle !== true)
-      throw new SubmissionRejected('This host does not support scheduled conversation starts.');
-    const workspace = await client.findWorkspace(id);
-    const directory = workspace?.workspaceDirectory;
-    if (
-      !workspace ||
-      !directory ||
-      workspace.archivingAt ||
-      workspace.background ||
-      workspace.internal
-    )
-      return null;
-    return { name: workspace.name, directory };
+    return this.withReader(async (client) => {
+      if (client.getLastServerInfoMessage()?.features?.creationLifecycle !== true)
+        throw new SubmissionRejected('This host does not support scheduled conversation starts.');
+      const workspace = await client.findWorkspace(id);
+      const directory = workspace?.workspaceDirectory;
+      if (
+        !workspace ||
+        !directory ||
+        workspace.archivingAt ||
+        workspace.background ||
+        workspace.internal
+      )
+        return null;
+      return { name: workspace.name, directory };
+    });
   }
   async createScheduledAgent(launch: Launch, allowed: () => boolean) {
     if (launch.serverId !== this.serverId) throw new LaunchNotStarted('workspace');
@@ -245,17 +272,18 @@ export class LocalBridge implements Bridge, LaunchBridge {
   }
   async confirmScheduledAgent(launch: Launch) {
     if (launch.serverId !== this.serverId) return false;
-    const client = await this.readClient();
-    const result = await client.fetchAgent({ agentId: launch.agentId, timeout: 5000 });
+    const result = await this.withReader((client) =>
+      client.fetchAgent({ agentId: launch.agentId, timeout: 5000 }),
+    );
     return (
       result?.agent.workspaceId === launch.workspaceId &&
       (await this.hasMessage(launch.agentId, launch.id))
     );
   }
   async usage(id: string): Promise<QuotaReport[]> {
-    const { reports } = await (
-      await this.readClient()
-    ).listUsageReports({ agentId: id, forceRefresh: true });
+    const { reports } = await this.withReader((client) =>
+      client.listUsageReports({ agentId: id, forceRefresh: true }),
+    );
     return reports.map((entry) => ({
       id: entry.id,
       fetchedAt: Date.parse(entry.fetchedAt),
@@ -271,9 +299,14 @@ export class LocalBridge implements Bridge, LaunchBridge {
     }));
   }
   private async history(id: string) {
-    const page = await (
-      await this.readClient()
-    ).fetchAgentTimeline(id, { direction: 'tail', limit: 100, wholeTurns: true, timeout: 5000 });
+    const page = await this.withReader((client) =>
+      client.fetchAgentTimeline(id, {
+        direction: 'tail',
+        limit: 100,
+        wholeTurns: true,
+        timeout: 5000,
+      }),
+    );
     if (page.error || page.gap || page.staleCursor) throw new Error('History is incomplete');
     return page.entries;
   }
@@ -323,10 +356,22 @@ export class LocalBridge implements Bridge, LaunchBridge {
         throw new PreconditionChanged('Delivery precondition changed');
       // Timed messages steer an active turn immediately. Idle-only delivery still has a race
       // with other clients because Paseo offers no atomic idle-only send.
-      const receipt = await client.sendAgentMessage(id, text, {
-        messageId,
-        activeTurnBehavior: 'steer',
-      });
+      let receipt;
+      try {
+        receipt = await client.sendAgentMessage(id, text, {
+          messageId,
+          activeTurnBehavior: 'steer',
+        });
+      } catch (error) {
+        if (
+          client.getConnectionState().status === 'connected' &&
+          error instanceof Error &&
+          !/timeout|timed out|closed|disconnect|abort|socket|network|econn/i.test(error.message)
+        ) {
+          throw new SendRejected(error.message, { cause: error });
+        }
+        throw error;
+      }
       return { queued: receipt?.deliveryStatus === 'queued' };
     } finally {
       this.writers.delete(client);

@@ -178,7 +178,7 @@ test('a legacy paused launch survives reload and requires a deliberate reschedul
   );
 });
 
-test('an unconfirmed start is held through restart and can be verified without another start', async (t) => {
+test('an unconfirmed start is automatically verified after restart without another start', async (t) => {
   const f = await fixture(t);
   await f.queue.submit(f.input);
   f.loseReply();
@@ -186,14 +186,12 @@ test('an unconfirmed start is held through restart and can be verified without a
   await f.queue.tick();
   assert.equal(f.store.state.launches[0]?.status, 'unknown');
   await f.restart();
-  await f.queue.tick();
   const { id, revision } = f.store.state.launches[0]!;
   await assert.rejects(f.queue.edit({ id, revision, action: 'cancel' }), /no longer/);
-  f.setVisible(false);
-  const request = { id, revision, action: 'check' as const };
-  assert.equal((await f.queue.edit(request)).launch.status, 'unknown');
-  f.setVisible(true);
-  assert.equal((await f.queue.edit(request)).launch.status, 'started');
+  // Automatically confirms started on the next tick without manual check click.
+  await f.queue.tick();
+  assert.equal(f.store.state.launches[0]?.status, 'started');
+  assert.equal(f.store.state.launches[0]?.problem, null);
   assert.equal(f.starts.length, 1);
 });
 
@@ -223,26 +221,25 @@ test('rejects an unavailable target and keeps retrying after backoff when a work
   assert.equal(f.starts.length, 1);
 });
 
-test('reload converts an interrupted start to an unconfirmed outcome before polling and notifies on outcome', async (t) => {
+test('reload converts an interrupted start to unknown, auto-retries when undelivered, and notifies on start', async (t) => {
   const f = await fixture(t);
   await f.queue.submit(f.input);
   await f.store.change((state) => {
     state.launches[0]!.status = 'starting';
   });
   await f.restart();
-  f.advance(f.input.at);
-  await f.queue.tick();
   assert.equal(f.store.state.launches[0]?.status, 'unknown');
-  assert.equal(f.starts.length, 0);
-
-  // Verify successful launch notification carries open.type === 'agent'
-  const second = await f.queue.submit({
-    ...f.input,
-    requestId: 'launch-notify-1',
-    at: f.input.at + 5_000,
-  });
-  assert.ok('id' in second);
-  f.advance(f.input.at + 5_000);
+  f.advance(f.input.at);
+  // First tick confirms it was not started and requeues it with the same idempotency ID.
   await f.queue.tick();
+  assert.equal(f.store.state.launches[0]?.status, 'scheduled');
+  assert.equal(f.store.state.launches[0]?.problem, 'connection');
+  assert.equal(f.starts.length, 0);
+  // After backoff (or reconnect wake), it starts automatically and notifies.
+  f.queue.onReconnected();
+  await f.queue.tick();
+  assert.equal(f.store.state.launches[0]?.status, 'started');
+  assert.equal(f.store.state.launches[0]?.problem, null);
+  assert.equal(f.starts.length, 1);
   assert.equal(f.notifications.at(-1)?.open?.type, 'agent');
 });

@@ -18,6 +18,11 @@ export function registerEntries(client: PluginClientContext) {
   >();
   let counts: Record<string, number> = {};
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let unsubscribeAgents: (() => void) | undefined;
+  let releaseAgents: (() => Promise<void>) | undefined;
+  let attempt = 0;
+  let connecting = false;
   let refreshing = false;
   let refreshAgain = false;
   const remove = (id: string) => {
@@ -105,35 +110,72 @@ export function registerEntries(client: PluginClientContext) {
       throw error;
     }
   };
-  const unwatch = watchQueue(() => void refresh());
-  void client.paseo.agents
-    .list({ subscribe: {}, signal: lifetime.signal })
-    .then(({ subscription }) => {
-      if (lifetime.signal.aborted) return;
-      subscription.subscribe({
-        snapshot: ({ entries: agents }) => {
-          if (lifetime.signal.aborted) return;
-          const ids = new Set(agents.map(({ agent }) => agent.id));
-          for (const id of entries.keys()) if (!ids.has(id)) remove(id);
-          agents.forEach(({ agent }) => register(agent));
-          void refresh();
-        },
-        update: (event) => {
-          if (lifetime.signal.aborted || event.type !== 'agent_update') return;
-          if (event.payload.kind === 'upsert') register(event.payload.agent);
-          else remove(event.payload.agentId);
-        },
+  const teardownSubscription = () => {
+    unsubscribeAgents?.();
+    unsubscribeAgents = undefined;
+    const release = releaseAgents;
+    releaseAgents = undefined;
+    if (release) void release().catch(() => {});
+  };
+  const scheduleReconnect = () => {
+    if (lifetime.signal.aborted || retryTimer) return;
+    attempt++;
+    const delay = Math.min(15_000, 1000 * 2 ** Math.min(attempt - 1, 4));
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      connectAgents();
+    }, delay);
+    (retryTimer as { unref?: () => void }).unref?.();
+  };
+  const connectAgents = () => {
+    if (lifetime.signal.aborted || connecting) return;
+    connecting = true;
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+    teardownSubscription();
+    void client.paseo.agents
+      .list({ subscribe: {}, signal: lifetime.signal })
+      .then(({ subscription }) => {
+        connecting = false;
+        if (lifetime.signal.aborted) {
+          void subscription.release?.().catch(() => {});
+          return;
+        }
+        attempt = 0;
+        releaseAgents = () => subscription.release?.() ?? Promise.resolve();
+        unsubscribeAgents = subscription.subscribe({
+          snapshot: ({ entries: agents }) => {
+            if (lifetime.signal.aborted) return;
+            attempt = 0;
+            const ids = new Set(agents.map(({ agent }) => agent.id));
+            for (const id of entries.keys()) if (!ids.has(id)) remove(id);
+            agents.forEach(({ agent }) => register(agent));
+            void refresh();
+          },
+          update: (event) => {
+            if (lifetime.signal.aborted || event.type !== 'agent_update') return;
+            if (event.payload.kind === 'upsert') register(event.payload.agent);
+            else remove(event.payload.agentId);
+          },
+          error: () => {
+            if (lifetime.signal.aborted) return;
+            teardownSubscription();
+            scheduleReconnect();
+          },
+        });
+      })
+      .catch(() => {
+        connecting = false;
+        if (!lifetime.signal.aborted) scheduleReconnect();
       });
-    })
-    .catch(() => {
-      if (!lifetime.signal.aborted)
-        console.error(
-          'SubscriptionEvo composer controls unavailable. Open Evo from the Command Center.',
-        );
-    });
+  };
+  const unwatch = watchQueue(() => void refresh());
+  connectAgents();
   return () => {
     lifetime.abort();
     clearTimeout(timer);
+    clearTimeout(retryTimer);
+    teardownSubscription();
     unwatch();
     for (const id of entries.keys()) remove(id);
   };

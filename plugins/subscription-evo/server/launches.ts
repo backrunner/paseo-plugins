@@ -28,13 +28,27 @@ export class LaunchQueue {
   private stopped = false;
   private running: Promise<void> | null = null;
   private nextCheckAt = new Map<string, number>();
+  private recoveryAttempts = new Map<string, number>();
+  private notifiedUnknown = new Set<string>();
 
   constructor(
     private readonly store: Store,
     private readonly bridge: LaunchBridge,
     private readonly now: () => number,
     private readonly notifier?: Notifier,
+    private readonly onConnectionIssue?: () => void,
   ) {}
+
+  onReconnected() {
+    for (const launch of this.store.state.launches) {
+      if (
+        (launch.status === 'scheduled' && launch.problem === 'connection') ||
+        launch.status === 'unknown'
+      ) {
+        this.nextCheckAt.delete(launch.id);
+      }
+    }
+  }
 
   stop() {
     this.stopped = true;
@@ -138,6 +152,8 @@ export class LaunchQueue {
       launch.problem = null;
       launch.revision++;
       this.nextCheckAt.delete(launch.id);
+      this.recoveryAttempts.delete(launch.id);
+      this.notifiedUnknown.delete(launch.id);
       return { launch };
     });
   }
@@ -148,7 +164,10 @@ export class LaunchQueue {
     if (
       !this.store.state.launches.some(
         (job) =>
-          job.status === 'scheduled' && job.at <= now && (this.nextCheckAt.get(job.id) ?? 0) <= now,
+          (job.status === 'unknown' && (this.nextCheckAt.get(job.id) ?? 0) <= now) ||
+          (job.status === 'scheduled' &&
+            job.at <= now &&
+            (this.nextCheckAt.get(job.id) ?? 0) <= now),
       )
     )
       return;
@@ -158,8 +177,75 @@ export class LaunchQueue {
     return this.running;
   }
 
+  private async verifyUnknown(unknown: Launch) {
+    let confirmed: boolean;
+    try {
+      confirmed = await this.bridge.confirmScheduledAgent(unknown);
+    } catch {
+      this.nextCheckAt.set(unknown.id, this.now() + 5_000);
+      this.onConnectionIssue?.();
+      return;
+    }
+    if (this.stopped || this.store.fault) return;
+    if (confirmed) {
+      let markedStarted = false;
+      await this.store.change(({ launches }) => {
+        const saved = launches.find((job) => job.id === unknown.id);
+        if (!saved || saved.status !== 'unknown' || saved.revision !== unknown.revision) return;
+        saved.status = 'started';
+        saved.problem = null;
+        saved.revision++;
+        markedStarted = true;
+      });
+      this.nextCheckAt.delete(unknown.id);
+      this.recoveryAttempts.delete(unknown.id);
+      this.notifiedUnknown.delete(unknown.id);
+      if (markedStarted) {
+        this.notifier?.notify({
+          title: `Scheduled conversation started · ${unknown.workspaceName}`,
+          body: 'Open the conversation to see the first message.',
+          key: `evo-launch-started:${unknown.id}`,
+          open: { type: 'agent', agentId: unknown.agentId },
+          data: { launchId: unknown.id, agentId: unknown.agentId },
+        });
+      }
+      return;
+    }
+    const attempts = (this.recoveryAttempts.get(unknown.id) ?? 0) + 1;
+    if (attempts <= 3) {
+      this.recoveryAttempts.set(unknown.id, attempts);
+      await this.store.change(({ launches }) => {
+        const saved = launches.find((job) => job.id === unknown.id);
+        if (!saved || saved.status !== 'unknown' || saved.revision !== unknown.revision) return;
+        saved.status = 'scheduled';
+        saved.problem = 'connection';
+        saved.revision++;
+      });
+      this.nextCheckAt.set(unknown.id, this.now() + 5_000);
+      return;
+    }
+    this.nextCheckAt.set(unknown.id, this.now() + 60_000);
+    if (!this.notifiedUnknown.has(unknown.id)) {
+      this.notifiedUnknown.add(unknown.id);
+      this.notifier?.notify({
+        title: `Scheduled start needs attention · ${unknown.workspaceName}`,
+        body: 'Could not confirm whether the conversation started.',
+        key: `evo-launch-problem:${unknown.id}`,
+        open: { type: 'screen', screenId: 'launches' },
+        data: { launchId: unknown.id, problem: 'unconfirmed' },
+      });
+    }
+  }
+
   private async startNext() {
     const now = this.now();
+    const unknown = this.store.state.launches.find(
+      (job) => job.status === 'unknown' && (this.nextCheckAt.get(job.id) ?? 0) <= now,
+    );
+    if (unknown) {
+      await this.verifyUnknown(unknown);
+      return;
+    }
     const ready = this.store.state.launches
       .filter(
         (job) =>
@@ -190,15 +276,22 @@ export class LaunchQueue {
     try {
       await this.bridge.createScheduledAgent(launch, () => !this.stopped && !this.store.fault);
       this.nextCheckAt.delete(launch.id);
+      this.recoveryAttempts.delete(launch.id);
+      this.notifiedUnknown.delete(launch.id);
     } catch (error) {
       if (error instanceof LaunchNotStarted) {
         status = 'scheduled';
         problem = error.problem;
-        this.nextCheckAt.set(launch.id, this.now() + 30_000);
+        this.nextCheckAt.set(
+          launch.id,
+          this.now() + (error.problem === 'connection' ? 15_000 : 30_000),
+        );
+        if (error.problem === 'connection') this.onConnectionIssue?.();
       } else {
         status = 'unknown';
         problem = 'unconfirmed';
-        this.nextCheckAt.delete(launch.id);
+        this.nextCheckAt.set(launch.id, this.now() + 5_000);
+        this.onConnectionIssue?.();
       }
     }
     await this.store.change(({ launches }) => {
@@ -216,15 +309,19 @@ export class LaunchQueue {
         open: { type: 'agent', agentId: launch.agentId },
         data: { launchId: launch.id, agentId: launch.agentId },
       });
-    } else if (status === 'unknown' || prevProblem !== problem) {
+    } else if (problem === 'workspace' && prevProblem !== problem) {
       this.notifier?.notify({
         title: `Scheduled start needs attention · ${launch.workspaceName}`,
-        body:
-          problem === 'workspace'
-            ? 'The target workspace changed or is unavailable.'
-            : problem === 'connection'
-              ? 'Could not connect to the host to start.'
-              : 'Could not confirm whether the conversation started.',
+        body: 'The target workspace changed or is unavailable.',
+        key: `evo-launch-problem:${launch.id}`,
+        open: { type: 'screen', screenId: 'launches' },
+        data: { launchId: launch.id, problem },
+      });
+    } else if (status === 'unknown' && (this.recoveryAttempts.get(launch.id) ?? 0) >= 3) {
+      this.notifiedUnknown.add(launch.id);
+      this.notifier?.notify({
+        title: `Scheduled start needs attention · ${launch.workspaceName}`,
+        body: 'Could not confirm whether the conversation started.',
         key: `evo-launch-problem:${launch.id}`,
         open: { type: 'screen', screenId: 'launches' },
         data: { launchId: launch.id, problem: problem ?? 'unconfirmed' },

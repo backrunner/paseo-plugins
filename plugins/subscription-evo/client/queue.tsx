@@ -178,14 +178,7 @@ function Count({ theme, value }: { theme: Theme; value: number }) {
 function stateColor(theme: Theme, state: string) {
   const colors = statusColors(theme);
   if (state === 'sending') return colors.success;
-  if (
-    state === 'outcome-unknown' ||
-    state === 'quota-auth' ||
-    state === 'quota-account-changed' ||
-    state === 'delivery-review' ||
-    state === 'receipt-found-review' ||
-    state.startsWith('error-')
-  ) {
+  if (state === 'quota-auth' || state === 'quota-account-changed' || state.startsWith('error-')) {
     return colors.danger;
   }
   if (
@@ -194,6 +187,9 @@ function stateColor(theme: Theme, state: string) {
     state === 'provider-unavailable' ||
     state === 'approval' ||
     state === 'connection-retry' ||
+    state === 'outcome-unknown' ||
+    state === 'delivery-review' ||
+    state === 'receipt-found-review' ||
     state === 'quota-unknown' ||
     state === 'quota-check-failed' ||
     state === 'quota-windows-missing' ||

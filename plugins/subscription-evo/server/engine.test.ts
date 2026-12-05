@@ -10,6 +10,7 @@ import { Store } from './store';
 import {
   PreconditionChanged,
   SendNotStarted,
+  SendRejected,
   canSend,
   type DeliveryMode,
   type Agent,
@@ -549,7 +550,7 @@ test('a failure before the send RPC backs off and retries the original message I
   assert.equal(f.daemon.sent.length, 1);
 });
 
-test('an unresolved send checks history at most once per minute, even with a second due message', async (t) => {
+test('a rejected send checks history at most once per minute, even with a second due message', async (t) => {
   const f = await fixture(t);
   for (const text of ['first', 'second'])
     await f.engine.add({
@@ -561,10 +562,19 @@ test('an unresolved send checks history at most once per minute, even with a sec
     });
   let reads = 0;
   f.daemon.hasMessage = async () => ++reads === 2;
-  f.daemon.sendError = true;
+  const origSend = f.daemon.send.bind(f.daemon);
+  f.daemon.send = async (...args) => {
+    await origSend(...args);
+    throw new SendRejected('rejected by host');
+  };
   f.advance(1000);
   await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].status, 'unknown');
   await f.engine.tick();
+  assert.equal(reads, 0);
+  f.advance(60_000);
+  await f.engine.tick();
+  assert.equal(reads, 1);
   f.advance(59_999);
   await f.engine.tick();
   assert.equal(reads, 1);
@@ -573,6 +583,116 @@ test('an unresolved send checks history at most once per minute, even with a sec
   assert.equal(reads, 2);
   assert.equal(f.store.state.jobs[0].status, 'sent');
   assert.equal(f.daemon.sent.length, 1);
+});
+
+test('mid-send disconnect auto-retries with the same messageId when undelivered', async (t) => {
+  const f = await fixture(t);
+  await f.engine.add({
+    allowDelivery: true,
+    agentId: f.id,
+    requestId: 'drop-1',
+    text: 'retry me',
+    trigger: { kind: 'at', at: f.now() + 1000 },
+  });
+  const attempts: string[] = [];
+  let failOnce = true;
+  const origSend = f.daemon.send.bind(f.daemon);
+  f.daemon.send = async (...args) => {
+    attempts.push(args[2]);
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('socket closed mid-send');
+    }
+    return origSend(...args);
+  };
+  f.advance(1000);
+  await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].status, 'unknown');
+  assert.equal(f.store.state.policies[f.id].paused, false);
+  // After 5s, history confirms undelivered and idle, so it requeues with the same messageId.
+  f.advance(5_000);
+  await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].status, 'queued');
+  assert.equal(f.store.state.jobs[0].wait, 'connection-retry');
+  // Next tick delivers using the exact same messageId.
+  await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].status, 'sent');
+  assert.deepEqual(attempts, [f.store.state.jobs[0].messageId, f.store.state.jobs[0].messageId]);
+  assert.equal(f.daemon.sent.length, 1);
+});
+
+test('host disconnect marks reconnecting without fatal error and wakes queued messages immediately on reconnect', async (t) => {
+  const f = await fixture(t);
+  let down = false;
+  (f.daemon as unknown as Bridge).probe = async () => {
+    if (down) throw new Error('ECONNREFUSED');
+  };
+  const origSend = f.daemon.send.bind(f.daemon);
+  f.daemon.send = async (...args) => {
+    if (down) throw new SendNotStarted('Writer unavailable');
+    return origSend(...args);
+  };
+  await f.engine.add({
+    allowDelivery: true,
+    agentId: f.id,
+    requestId: 'reconnect-wake',
+    text: 'deliver after reconnect',
+    trigger: { kind: 'at', at: f.now() + 1000 },
+  });
+  down = true;
+  f.advance(1000);
+  await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].wait, 'connection-retry');
+  const origSnapshot = f.daemon.snapshot.bind(f.daemon);
+  f.daemon.snapshot = async () => {
+    if (down) throw new Error('ECONNREFUSED');
+    return origSnapshot();
+  };
+  f.advance(30_000);
+  await f.engine.tick();
+  assert.equal(f.engine.reconnecting, true);
+  assert.equal(f.engine.error, null);
+  // Host recovers after just 2s and delivers immediately.
+  down = false;
+  f.advance(2_000);
+  await f.engine.tick();
+  assert.equal(f.engine.reconnecting, false);
+  assert.equal(f.engine.error, null);
+  assert.equal(f.store.state.jobs[0].status, 'sent');
+  assert.equal(f.daemon.sent.length, 1);
+});
+
+test('post-send snapshot disconnect reconciles automatically on reconnect without pausing continuation', async (t) => {
+  const f = await fixture(t);
+  await f.add();
+  await f.policy({ automatic: true });
+  const origSnapshot = f.daemon.snapshot.bind(f.daemon);
+  let failNextSnapshot = false;
+  f.daemon.snapshot = async () => {
+    if (failNextSnapshot) {
+      failNextSnapshot = false;
+      throw new Error('socket closed');
+    }
+    return origSnapshot();
+  };
+  const origSend = f.daemon.send.bind(f.daemon);
+  f.daemon.send = async (...args) => {
+    const res = await origSend(...args);
+    failNextSnapshot = true;
+    return res;
+  };
+  await f.ready();
+  assert.equal(f.store.state.jobs[0].status, 'sent');
+  assert.equal(f.store.state.jobs[0].wait, 'post-send-sync');
+  assert.equal(f.store.state.policies[f.id].paused, false);
+  assert.equal(f.engine.reconnecting, true);
+  assert.equal(f.engine.error, null);
+  // Reconnect reconciles observedUserAt cleanly without pausing.
+  f.advance(2_000);
+  await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].wait, 'sent');
+  assert.equal(f.store.state.policies[f.id].paused, false);
+  assert.equal(f.engine.reconnecting, false);
 });
 
 test('an uncertain timed send blocks later deadlines without automatically resending', async (t) => {
@@ -1405,10 +1525,17 @@ test('a healthy session cannot mask another session losing its host connection',
     f.daemon.sent.map((m) => m.text),
     ['healthy'],
   );
-  assert.match(f.engine.error ?? '', /Connection/);
-  offline = false;
-  await f.engine.tick();
+  assert.equal(f.engine.reconnecting, true);
   assert.equal(f.engine.error, null);
+  offline = false;
+  f.advance(2_000);
+  await f.engine.tick();
+  assert.equal(f.engine.reconnecting, false);
+  assert.equal(f.engine.error, null);
+  assert.deepEqual(
+    f.daemon.sent.map((m) => m.text),
+    ['healthy', 'waiting'],
+  );
 });
 
 for (const action of ['save', 'goal', 'add'] as const)
@@ -1633,7 +1760,7 @@ test('only unsent messages can be withdrawn or edited, and identities stay scope
   assert.equal(f.daemon.sent.length, 0);
 });
 
-test('lost send acknowledgement is not resent, and later messages stay blocked', async (t) => {
+test('lost send acknowledgement is verified without resending and resumes without pausing', async (t) => {
   const f = await fixture(t);
   await f.add();
   await f.add();
@@ -1642,9 +1769,10 @@ test('lost send acknowledgement is not resent, and later messages stay blocked',
   await f.ready();
   assert.equal(f.daemon.sent.length, 1);
   assert.equal(f.store.state.jobs[0].status, 'unknown');
+  f.advance(5_000);
   await f.engine.tick();
   assert.equal(f.store.state.jobs[0].status, 'sent');
-  assert.equal(f.store.state.policies[f.id].paused, true);
+  assert.equal(f.store.state.policies[f.id].paused, false);
   assert.equal(f.daemon.sent.length, 1);
 });
 

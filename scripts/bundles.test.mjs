@@ -71,6 +71,9 @@ async function clientFixture({
   compact = false,
   dark = false,
   connected = true,
+  connectionStatus,
+  viewFailure = false,
+  hostStatus = 'online',
   surface = 'schedule',
   locale = 'en',
   composer,
@@ -95,7 +98,10 @@ async function clientFixture({
   });
   let panel,
     observer,
-    countFailure = false;
+    countFailure = false,
+    currentHostStatus = hostStatus,
+    currentConnectionStatus = connectionStatus,
+    currentViewFailure = viewFailure;
   let openedPanels = 0;
   const panels = new Map(),
     screens = new Map(),
@@ -138,12 +144,15 @@ async function clientFixture({
   };
   const state = { version: 1, revision: 0, jobs: [], policies: {}, events: [] };
   const rpc = async (contract, input) => {
-    if (contract.name === 'launch.list')
+    if (contract.name === 'launch.list') {
+      if (currentViewFailure) throw new Error('Host disconnected');
       return {
         launches: launches.map(({ text, ...summary }) => structuredClone(summary)),
         connected,
+        ...(currentConnectionStatus ? { connectionStatus: currentConnectionStatus } : {}),
         error: null,
       };
+    }
     if (contract.name === 'launch.read')
       return structuredClone(launches.find((launch) => launch.id === input.id));
     if (contract.name === 'launch.counts') {
@@ -192,17 +201,20 @@ async function clientFixture({
           counts[job.agentId] = (counts[job.agentId] ?? 0) + 1;
       return counts;
     }
-    if (contract.name === 'queue.view')
+    if (contract.name === 'queue.view') {
+      if (currentViewFailure) throw new Error('Host disconnected');
       return {
         state: structuredClone({
           ...state,
           jobs: state.jobs.filter((j) => j.agentId === input.agentId),
         }),
         connected,
+        ...(currentConnectionStatus ? { connectionStatus: currentConnectionStatus } : {}),
         error: null,
         home: '/fixture',
         now: Date.now(),
       };
+    }
     if (contract.name === 'queue.add' || contract.name === 'queue.submit') {
       request = input;
       if (rejected) return { rejected };
@@ -277,6 +289,7 @@ async function clientFixture({
     useTranslation: translationSdk.useTranslation,
     useAgent: (_id, select) => select({ provider: 'codex' }),
     useAgents: ({ where } = {}) => agents.filter((a) => !where || where(a)),
+    useHosts: () => [{ serverId: 'h', label: 'Host', status: currentHostStatus }],
     useComposer: () => composer,
     useComposers: () => (composer ? [composer] : []),
     usePaseo: () => paseo,
@@ -459,6 +472,15 @@ async function clientFixture({
   return {
     get renderer() {
       return renderer;
+    },
+    setViewFailure(value) {
+      currentViewFailure = value;
+    },
+    setConnectionStatus(value) {
+      currentConnectionStatus = value;
+    },
+    setHostStatus(value) {
+      currentHostStatus = value;
     },
     theme,
     state,
@@ -1113,18 +1135,18 @@ test('secondary queue actions stay reachable without exposing pause controls', a
   }
 });
 
-test('scheduled delivery shows quota waiting states without pause controls', async () => {
+test('scheduled delivery shows quota waiting states without pause controls or redundant copy', async () => {
   const f = await clientFixture();
   try {
+    const texts = () => f.renderer.root.findAllByType('Text').map((n) => String(n.props.children));
     assert.ok(
-      f.renderer.root
-        .findAllByType('Text')
-        .some(
-          (n) =>
-            n.props.children ===
-            'Sends this message at the chosen time, including during an active turn.',
-        ),
+      !texts().some((t) =>
+        t.includes('Sends this message at the chosen time, including during an active turn.'),
+      ),
+      'Redundant compose description should be removed',
     );
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    assert.ok(!texts().some((t) => t.includes(tz)), 'Timezone prefix should not be shown');
     await enterMessage(f, 'first');
     await f.press('Schedule message');
     await f.reopen();
@@ -1134,10 +1156,12 @@ test('scheduled delivery shows quota waiting states without pause controls', asy
     await f.refresh();
     assert.ok(!buttons(f).includes('Pause all delivery'));
     assert.ok(
-      f.renderer.root
-        .findAllByType('Text')
-        .some((n) => n.props.children === 'Continuation paused for this session'),
+      !texts().includes('Continuation paused for this session'),
+      'Paused continuation banner should not clutter normal queue when automation is off',
     );
+    f.state.policies.a = { automatic: true, paused: true, notice: 'manual-input' };
+    await f.refresh();
+    assert.ok(texts().includes('Continuation paused for this session'));
     for (const job of f.state.jobs) {
       job.trigger = { kind: 'quota', delay: { min: 5, max: 10 } };
       job.dueAt = null;
@@ -1145,17 +1169,11 @@ test('scheduled delivery shows quota waiting states without pause controls', asy
     }
     await f.refresh();
     assert.ok(!buttons(f).includes('Pause all delivery'));
-    assert.ok(
-      f.renderer.root
-        .findAllByType('Text')
-        .some((n) => n.props.children === 'Waiting for quota recovery'),
-    );
+    assert.ok(texts().includes('Waiting for quota recovery'));
     f.state.jobs[0].wait = 'quota-auth';
     await f.refresh();
     assert.ok(
-      f.renderer.root
-        .findAllByType('Text')
-        .some((n) => n.props.children === 'Quota authentication error; waiting for recovery'),
+      texts().includes('Quota auth error; waiting'),
       'A quota error shows its waiting status instead of paused',
     );
   } finally {
@@ -1402,5 +1420,121 @@ test('scheduled launch cards allow direct editing and withdrawal without pause c
     assert.equal(f.launches[0].status, 'canceled');
   } finally {
     await f.dispose();
+  }
+});
+
+test('server bundle stays in connecting status without error on transient startup failure and retries', async () => {
+  const contribute = await evaluate('server');
+  const handlers = new Map();
+  const settings = {
+    status: 'ready',
+    revision: '1',
+    values: { home: '/nonexistent-paseo-home-for-test', serverId: 'srv-1' },
+  };
+  const cleanup = contribute({
+    registerSettings: () => ({
+      read: async () => settings,
+      subscribe: () => () => {},
+    }),
+    handle: (contract, handler) => handlers.set(contract.name, { contract, handler }),
+    addHook: () => () => {},
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const view = await handlers.get('queue.view').handler({ agentId: 'a' });
+    assert.equal(view.connected, false);
+    assert.equal(view.connectionStatus, 'connecting');
+    assert.equal(view.error, null);
+    assert.equal(view.errorCode, null);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('disconnect and startup show calm reconnecting status instead of error or setup form and recover on host online', async () => {
+  const f = await clientFixture({
+    connected: false,
+    connectionStatus: 'connecting',
+    hostStatus: 'connecting',
+  });
+  try {
+    const texts = () => f.renderer.root.findAllByType('Text').map((n) => String(n.props.children));
+    assert.ok(texts().includes('Host disconnected, reconnecting…'));
+    assert.ok(!texts().includes('Queue unavailable; try again'));
+    assert.ok(!buttons(f).includes('Connect'), 'Connecting state must not show setup form');
+    assert.ok(!buttons(f).includes('Refresh'), 'Connecting state must not require manual refresh');
+
+    f.setViewFailure(true);
+    await f.refresh();
+    assert.ok(texts().includes('Host disconnected, reconnecting…'));
+    assert.ok(!buttons(f).includes('Connect'));
+
+    f.setViewFailure(false);
+    f.setConnectionStatus('connected');
+    f.setHostStatus('online');
+    await f.reopen('queue');
+    assert.ok(!texts().includes('Host disconnected, reconnecting…'));
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('composer entries automatically retry agent subscription after initial startup failure', async () => {
+  const pills = [];
+  let listCalls = 0;
+  const contribute = await evaluate('client', (name) =>
+    name === '@getpaseo/plugin/client'
+      ? {
+          defineTranslations: (x) => ({ ...x, message: (k) => k }),
+          useTranslation: () => ({ t: (k) => k, locale: 'en' }),
+        }
+      : name === '@getpaseo/plugin/client/ui'
+        ? {}
+        : name === 'react-native'
+          ? {}
+          : pluginRequire(name),
+  );
+  const cleanup = contribute({
+    paseo: {
+      agents: {
+        ref: () => ({ address: { serverId: 's' } }),
+        list: async () => {
+          listCalls++;
+          if (listCalls === 1) throw new Error('Host not connected yet');
+          return {
+            subscription: {
+              subscribe: (obs) => {
+                obs.snapshot({ entries: [{ agent: { id: 'a1', workspaceId: 'w1' } }] });
+                return () => {};
+              },
+              release: async () => {},
+            },
+          };
+        },
+      },
+    },
+    rpc: async () => ({}),
+    addAgentPanel: () => () => {},
+    addSettingsScreen: () => () => {},
+    addScreen: () => () => {},
+    addComposerItem: () => () => {},
+    addSidebarFooterItem: () => () => {},
+    addWorkspaceRowBadgeItem: () => () => {},
+    onNotificationOpen: () => () => {},
+    addCommandCenterItem: () => () => {},
+    addSlashCommand: () => () => {},
+    addComposerPill: (value) => {
+      pills.push(value);
+      return { remove() {}, update() {} };
+    },
+    openPanel() {},
+    openScreen() {},
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    assert.ok(listCalls >= 2, 'Expected automatic retry after initial agents.list failure');
+    assert.ok(pills.some((p) => p.id === 'schedule' && p.agentId === 'a1'));
+  } finally {
+    cleanup();
   }
 });
