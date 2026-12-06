@@ -155,6 +155,42 @@ importers:
         specifier: ^5.9.3
         version: 5.9.3
 
+  plugins/secure-write:
+    devDependencies:
+      '@getpaseo/client':
+        specifier: 0.18.2
+        version: 0.18.2
+      '@getpaseo/plugin':
+        specifier: 0.18.2
+        version: 0.18.2(@getpaseo/client@0.18.2)(@getpaseo/protocol@0.18.2)(react-native@0.81.5(@babel/core@7.29.13(supports-color@8.1.1))(@types/react@19.2.18)(react@19.1.0)(supports-color@8.1.1))(react@19.1.0)(typescript@5.9.3)(zod@4.6.7)
+      '@getpaseo/protocol':
+        specifier: 0.18.2
+        version: 0.18.2
+      '@tanstack/react-query':
+        specifier: ^5.90.11
+        version: 5.107.1(@types/react@19.2.18)(react@19.1.0)
+      '@types/node':
+        specifier: ^22.20.5
+        version: 22.20.5
+      '@types/react':
+        specifier: ~19.2.0
+        version: 19.2.18
+      react:
+        specifier: 19.1.0
+        version: 19.1.0
+      react-native:
+        specifier: 0.81.5
+        version: 0.81.5(@babel/core@7.29.13(supports-color@8.1.1))(@types/react@19.2.18)(react@19.1.0)(supports-color@8.1.1)
+      tsx:
+        specifier: 4.20.6
+        version: 4.20.6
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      zod:
+        specifier: ^4.4.3
+        version: 4.6.7
+
   plugins/session-reference:
     devDependencies:
       '@getpaseo/client':

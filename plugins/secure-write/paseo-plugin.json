@@ -1,0 +1,8 @@
+{
+  "id": "secure-write",
+  "name": "Secure Write",
+  "description": "Prompt users to securely enter API keys and secrets and write them directly to files, completely bypassing agent context.",
+  "requirements": {
+    "paseo": ">=0.18.0"
+  }
+}
