@@ -7,6 +7,7 @@
     "test": "pnpm -r test && node --test scripts/*.test.mjs",
     "verify": "pnpm typecheck && pnpm test",
     "verify:reference": "pnpm --filter @paseo-plugins/session-reference typecheck && pnpm --filter @paseo-plugins/session-reference test && node --test scripts/session-reference-ui.test.mjs",
+    "verify:secure-write": "pnpm --filter @paseo-plugins/secure-write typecheck && pnpm --filter @paseo-plugins/secure-write test && node --test scripts/secure-write.test.mjs",
     "check:reference-live": "node scripts/check-session-reference.mjs",
     "verify:evo": "pnpm --filter @paseo-plugins/subscription-evo typecheck && pnpm --filter @paseo-plugins/subscription-evo test && node --test scripts/bundles.test.mjs scripts/dev-plugin.test.mjs",
     "format:evo": "prettier --write 'plugins/subscription-evo/**/*.{ts,tsx,json}' 'scripts/{bundles,dev-plugin,check-upstream-compiler}*.mjs'",
