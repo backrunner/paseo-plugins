@@ -1,12 +1,13 @@
 # Paseo plugins
 
-Paseo 社区插件 monorepo，与 Paseo 官方项目无隶属关系。三个插件接受 0.16.2 起的 0.16.x，以及 0.17.4 起的所有新版宿主。宿主通过插件清单检查版本，SubscriptionEvo 连接时还会核对主机身份、授予的权限和持久化请求回执能力。
+Paseo 社区插件 monorepo，与 Paseo 官方项目无隶属关系。已有插件支持 Paseo 0.16.2+ / 0.17.4+（Secure Write 需 0.18.0+）。宿主通过插件清单检查版本，SubscriptionEvo 连接时还会核对主机身份、授予的权限和持久化请求回执能力。
 
 | 插件 | 版本 | 用途 | 说明 |
 | --- | --- | --- | --- |
 | SubscriptionEvo | 0.2.0 | 定时消息与新对话、额度恢复续跑与目标循环 | [使用与验证](docs/subscription-evo-implementation.md) |
 | Session Reference | 0.1.1 | 引用已有会话，按需读取和搜索历史 | [使用与安装](docs/session-reference.md) |
 | Media Preview | 0.1.0 | 在工作区文件标签页预览音频和视频 | [使用与安装](plugins/media-preview/README.md) |
+| Secure Write | 0.1.0 | 弹窗安全输入密钥并直接写文件，完全绕过 Agent 上下文 | [插件说明](plugins/secure-write/OVERVIEW.zh-CN.md) |
 
 当前版本仍处于开发阶段；各插件的实际验收范围和限制见对应说明。
 
