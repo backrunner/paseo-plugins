@@ -3,9 +3,16 @@ import {
   type PluginServerContext,
   type AgentToolResult,
 } from '@getpaseo/plugin/server';
-import { readInput, searchInput, searchSessions } from './shared/contracts';
-import { searchCatalog } from './server/catalog';
-import { History } from './server/history';
+import {
+  listSessions,
+  prepareSession,
+  previewSession,
+  readInput,
+  searchInput,
+  searchSessions,
+} from './shared/contracts';
+import { listCatalog, prepareCatalogItem, searchCatalog } from './server/catalog';
+import { History, previewAgentHistory } from './server/history';
 
 async function result(operation: () => Promise<unknown>): Promise<AgentToolResult> {
   try {
@@ -17,6 +24,28 @@ async function result(operation: () => Promise<unknown>): Promise<AgentToolResul
     };
   }
 }
+
+async function withTimeout<T>(
+  parent: AbortSignal,
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (parent.aborted) {
+    controller.abort();
+  } else {
+    parent.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    parent.removeEventListener('abort', onParentAbort);
+  }
+}
+
 export default function contribute(server: PluginServerContext) {
   const lifetime = new AbortController();
   const read = defineAgentTool({
@@ -33,9 +62,20 @@ export default function contribute(server: PluginServerContext) {
     input: searchInput,
     execute: (input, { paseo, signal }) => result(() => new History(paseo, signal).search(input)),
   });
+
   server.handle(searchSessions, ({ query }, { paseo }) =>
-    searchCatalog(paseo, query, AbortSignal.any([lifetime.signal, AbortSignal.timeout(20000)])),
+    withTimeout(lifetime.signal, 20000, (signal) => searchCatalog(paseo, query, signal)),
   );
+  server.handle(listSessions, (input, { paseo }) =>
+    withTimeout(lifetime.signal, 15000, (signal) => listCatalog(paseo, input, signal)),
+  );
+  server.handle(prepareSession, ({ agentId }, { paseo }) =>
+    withTimeout(lifetime.signal, 15000, (signal) => prepareCatalogItem(paseo, agentId, signal)),
+  );
+  server.handle(previewSession, ({ agentId }, { paseo }) =>
+    withTimeout(lifetime.signal, 15000, (signal) => previewAgentHistory(paseo, agentId, signal)),
+  );
+
   const remove = server.addHook('agent.open.before', async ({ request }) => {
     if (request.purpose === 'history') return;
     return { ...request, tools: [...request.tools, read, search] };

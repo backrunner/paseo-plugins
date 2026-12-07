@@ -1,6 +1,6 @@
 import type { PaseoApi, PaseoAgentHandle } from '@getpaseo/client';
 import { createHash } from 'node:crypto';
-import type { ReadInput, SearchInput, Reference } from '../shared/contracts';
+import type { PreviewExcerpt, ReadInput, SearchInput, Reference } from '../shared/contracts';
 import { referenceSchema } from '../shared/contracts';
 
 export type Page = Awaited<ReturnType<PaseoAgentHandle['timeline']['refetch']>>;
@@ -9,6 +9,13 @@ const TEXT_BUDGET = 6000;
 const PAGE_SIZE = 50;
 const RESELECT =
   'The referenced history changed or is unavailable. Reattach the source conversation to create a fresh reference.';
+
+export function checkAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    const reason = (signal as { reason?: unknown }).reason;
+    throw reason instanceof Error ? reason : new Error('Aborted');
+  }
+}
 
 export function digest(entry: Entry): string {
   return createHash('sha256')
@@ -48,10 +55,24 @@ export function checkPage(page: Page, agentId: string, epoch?: string): void {
   }
   if (page.entries.some((e) => e.seqStart > e.seqEnd)) throw new Error(RESELECT);
 }
+
+function formatUserMessage(item: Extract<Entry['item'], { type: 'user_message' }>): string {
+  const images = item.images;
+  if (!images || images.length === 0) return item.text;
+  const names = images
+    .map((img) => img.fileName)
+    .filter((name) => typeof name === 'string' && name.trim().length > 0)
+    .slice(0, 4);
+  const label = images.length === 1 ? '1 attached image' : `${images.length} attached images`;
+  const note = names.length ? `[${label}: ${names.join(', ')}]` : `[${label}]`;
+  return item.text.length > 0 ? `${item.text}\n${note}` : note;
+}
+
 export function content(entry: Entry, includeTools: boolean): string | null {
   const item = entry.item;
   switch (item.type) {
     case 'user_message':
+      return formatUserMessage(item);
     case 'assistant_message':
       return item.text;
     case 'todo':
@@ -62,6 +83,11 @@ export function content(entry: Entry, includeTools: boolean): string | null {
         .join('\n');
     case 'error':
       return item.message;
+    case 'provider_switch': {
+      const from = item.fromModel ? `${item.fromProvider} (${item.fromModel})` : item.fromProvider;
+      const to = item.toModel ? `${item.toProvider} (${item.toModel})` : item.toProvider;
+      return `[Switched provider: ${from} -> ${to}]`;
+    }
     case 'tool_call':
       return includeTools
         ? JSON.stringify({
@@ -100,13 +126,116 @@ function fragment(entry: Entry, text: string, offset: number, size: number): Fra
   };
 }
 
+function previewSlice(entry: Entry, text: string, maxChars = 320): PreviewExcerpt {
+  const clean = text.replace(/\r\n/g, '\n').trim();
+  const part = fragment(entry, clean, 0, maxChars);
+  return {
+    seq: part.seq,
+    type: part.type,
+    timestamp: part.timestamp,
+    text: part.text,
+    truncated: part.nextOffset !== null,
+  };
+}
+
+export async function previewAgentHistory(
+  paseo: PaseoApi,
+  agentId: string,
+  signal: AbortSignal,
+): Promise<{
+  agentId: string;
+  cutoffTime: string | null;
+  initial: PreviewExcerpt | null;
+  recent: PreviewExcerpt[];
+  hasMoreHistory: boolean;
+  error?: 'empty-history' | 'history-unavailable';
+}> {
+  checkAborted(signal);
+  const handle = paseo.agents.ref(agentId);
+  let tail: Page;
+  try {
+    tail = await handle.timeline.refetch({
+      direction: 'tail',
+      limit: 20,
+      projection: 'projected',
+    });
+    checkAborted(signal);
+    checkPage(tail, agentId);
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return {
+      agentId,
+      cutoffTime: null,
+      initial: null,
+      recent: [],
+      hasMoreHistory: false,
+      error: 'history-unavailable',
+    };
+  }
+
+  const orderedDesc = [...tail.entries].sort((a, b) => b.seqEnd - a.seqEnd);
+  const anchor = orderedDesc[0];
+  if (!anchor) {
+    return {
+      agentId,
+      cutoffTime: null,
+      initial: null,
+      recent: [],
+      hasMoreHistory: false,
+      error: 'empty-history',
+    };
+  }
+
+  const recentDesc: PreviewExcerpt[] = [];
+  for (const entry of orderedDesc) {
+    const text = content(entry, false);
+    if (text && text.trim().length > 0) {
+      recentDesc.push(previewSlice(entry, text, 320));
+      if (recentDesc.length >= 2) break;
+    }
+  }
+  const recent = recentDesc.reverse();
+
+  let initial: PreviewExcerpt | null = null;
+  try {
+    checkAborted(signal);
+    const head = await handle.timeline.refetch({
+      direction: 'after',
+      cursor: { epoch: tail.epoch, seq: 0 },
+      limit: 30,
+      projection: 'projected',
+    });
+    checkAborted(signal);
+    checkPage(head, agentId, tail.epoch);
+    const first = head.entries.find(
+      (e) => e.seqEnd <= tail.window.maxSeq && e.item.type === 'user_message',
+    );
+    if (first) {
+      const text = content(first, false);
+      if (text && text.trim().length > 0 && !recent.some((item) => item.seq === first.seqStart)) {
+        initial = previewSlice(first, text, 280);
+      }
+    }
+  } catch (error) {
+    if (signal.aborted) throw error;
+  }
+
+  return {
+    agentId,
+    cutoffTime: anchor.timestamp,
+    initial,
+    recent,
+    hasMoreHistory: tail.hasOlder || tail.entries.length > recent.length + (initial ? 1 : 0),
+  };
+}
+
 export class History {
   constructor(
     private readonly paseo: PaseoApi,
     private readonly signal: AbortSignal,
   ) {}
   private alive() {
-    this.signal.throwIfAborted();
+    checkAborted(this.signal);
   }
   private async page(
     handle: PaseoAgentHandle,
@@ -146,6 +275,8 @@ export class History {
         agentId: ref.agent,
         title: page.agent?.title ?? null,
         cwd: page.agent?.cwd ?? null,
+        provider: page.agent?.provider ?? null,
+        model: page.agent?.model ?? null,
         status: page.agent?.status ?? null,
         cutoffSeq: ref.seq,
         cutoffTime: anchor.timestamp,

@@ -13,8 +13,9 @@ import {
   digest,
   encodeReference,
   decodeReference,
+  previewAgentHistory,
 } from './history';
-import { searchCatalog } from './catalog';
+import { listCatalog, prepareCatalogItem, searchCatalog } from './catalog';
 import { readInput, searchInput } from '../shared/contracts';
 
 function entry(
@@ -390,4 +391,176 @@ test('an older tool updated past the cutoff cannot leak future data', async () =
     f.history.read(readInput.parse({ reference, includeTools: true })),
     /Reattach/,
   );
+});
+
+test('formats Paseo 0.19 provider_switch items and user_message images cleanly', async () => {
+  const f = fixture(3);
+  f.entries[0]!.item = {
+    type: 'user_message',
+    text: '',
+    images: [
+      { id: 'img1', fileName: 'mockup.png', mimeType: 'image/png', size: 100, path: '/tmp/a.png' },
+    ],
+  };
+  f.entries[1]!.item = {
+    type: 'provider_switch',
+    fromProvider: 'claude',
+    toProvider: 'codex',
+    fromModel: 'claude-opus-4-6',
+    toModel: 'gpt-5.4',
+    context: { includedItems: 1, truncated: false, charCount: 40, budgetChars: 10000 },
+  };
+  f.entries[2]!.item = { type: 'assistant_message', text: 'Continuing with Codex' };
+
+  const output = await f.history.read(readInput.parse({ reference: f.token() }));
+  assert.equal(output.entries.length, 3);
+  assert.match(output.entries[0]!.text, /1 attached image: mockup\.png/);
+  assert.match(
+    output.entries[1]!.text,
+    /Switched provider: claude \(claude-opus-4-6\) -> codex \(gpt-5\.4\)/,
+  );
+  const found = await f.history.search(
+    searchInput.parse({ reference: f.token(), query: 'gpt-5.4' }),
+  );
+  assert.equal(found.matches.length, 1);
+  assert.equal(found.matches[0]!.seq, 2);
+});
+
+test('listCatalog excludes background helpers, ranks workspace & active first, and matches workspace name', async () => {
+  const agents = [
+    {
+      id: 'bg-helper',
+      title: 'Background helper',
+      cwd: '/repo/app',
+      provider: 'codex',
+      model: 'gpt-5.4',
+      status: 'idle',
+      internal: false,
+      background: true,
+      updatedAt: '2026-12-06T12:00:00Z',
+    },
+    {
+      id: 'archived-here',
+      title: 'Old work',
+      cwd: '/repo/app',
+      workspaceId: 'ws-here',
+      provider: 'claude',
+      model: 'opus',
+      status: 'closed',
+      archivedAt: '2026-12-05T00:00:00Z',
+      updatedAt: '2026-12-06T11:00:00Z',
+    },
+    {
+      id: 'active-other',
+      title: 'Other project task',
+      cwd: '/repo/other',
+      workspaceId: 'ws-other',
+      provider: 'codex',
+      model: 'gpt-5.4',
+      status: 'idle',
+      updatedAt: '2026-12-06T10:00:00Z',
+    },
+    {
+      id: 'active-here',
+      title: 'Current project task',
+      cwd: '/repo/app',
+      workspaceId: 'ws-here',
+      provider: 'claude',
+      model: 'sonnet',
+      status: 'running',
+      updatedAt: '2026-12-06T09:00:00Z',
+    },
+  ] as unknown as PaseoAgent[];
+
+  const paseo = {
+    agents: {
+      list: async ({ filter }: { filter?: { includeArchived?: boolean } } = {}) =>
+        ({
+          entries: agents
+            .filter((a) => (filter?.includeArchived ? true : !a.archivedAt))
+            .map((agent) => ({ agent })),
+          pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+          requestId: 'test',
+        }) as PaseoAgentListResult,
+    },
+    workspaces: {
+      list: async () => ({
+        entries: [
+          {
+            id: 'ws-here',
+            name: 'paseo-plugins',
+            title: 'Paseo Plugins',
+            projectDisplayName: 'paseo-plugins',
+            projectRootPath: '/repo/app',
+            workspaceDirectory: '/repo/app',
+          },
+        ],
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const controller = new AbortController();
+  const ranked = await listCatalog(
+    paseo,
+    { workspaceId: 'ws-here', cwd: '/repo/app', includeArchived: true },
+    controller.signal,
+  );
+  assert.deepEqual(
+    ranked.items.map((i) => i.agentId),
+    ['active-here', 'active-other', 'archived-here'],
+  );
+  assert.equal(ranked.items[0]!.workspaceName, 'Paseo Plugins');
+
+  const scoped = await listCatalog(
+    paseo,
+    { workspaceId: 'ws-here', scope: 'workspace', includeArchived: false },
+    controller.signal,
+  );
+  assert.deepEqual(
+    scoped.items.map((i) => i.agentId),
+    ['active-here'],
+  );
+
+  const byWorkspaceName = await listCatalog(
+    paseo,
+    { query: 'Paseo Plugins sonnet', includeArchived: true },
+    controller.signal,
+  );
+  assert.deepEqual(
+    byWorkspaceName.items.map((i) => i.agentId),
+    ['active-here'],
+  );
+});
+
+test('prepareCatalogItem and previewAgentHistory capture fresh cutoffs and bounded excerpts', async () => {
+  const f = fixture(6);
+  f.entries[0] = entry(1, 'Initial user request about 3D models', 'user_message');
+  f.entries[5] = entry(6, 'Latest assistant reply with details', 'assistant_message');
+
+  const prepared = await prepareCatalogItem(f.paseo, 'source', f.controller.signal);
+  assert.equal(prepared.error, undefined);
+  assert.ok(prepared.item);
+  assert.match(prepared.item!.text, /Reference: [A-Za-z0-9_-]+/);
+
+  const preview = await previewAgentHistory(f.paseo, 'source', f.controller.signal);
+  assert.equal(preview.error, undefined);
+  assert.equal(preview.initial?.seq, 1);
+  assert.match(preview.initial!.text, /Initial user request/);
+  assert.equal(preview.recent.length, 2);
+  assert.equal(preview.recent.at(-1)!.seq, 6);
+  assert.equal(preview.hasMoreHistory, true);
+
+  const emptyFix = fixture(0);
+  const emptyPrepared = await prepareCatalogItem(
+    emptyFix.paseo,
+    'source',
+    emptyFix.controller.signal,
+  );
+  assert.equal(emptyPrepared.error, 'empty-history');
+  const emptyPreview = await previewAgentHistory(
+    emptyFix.paseo,
+    'source',
+    emptyFix.controller.signal,
+  );
+  assert.equal(emptyPreview.error, 'empty-history');
 });

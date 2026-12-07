@@ -1,27 +1,125 @@
 import { defineAttachmentSource } from '@getpaseo/plugin';
 import type { PluginClientContext } from '@getpaseo/plugin/client';
+import { Combobox } from '@getpaseo/plugin/client/ui';
+import { SessionReferenceBrowser } from './client/browser';
+import { SessionReferenceComposerItem, SOURCE_ID } from './client/composer';
 import { messages } from './client/messages';
-import { searchSessions } from './shared/contracts';
 import { presentSession } from './client/presentation';
+import { searchSessions } from './shared/contracts';
+
+const BROWSER_SCREEN_ID = 'browser';
 
 export default function contribute(client: PluginClientContext) {
-  return client.addAttachmentSource(
-    defineAttachmentSource({
-      id: 'sessions',
-      title: messages.message('title'),
-      pickerTitle: messages.message('picker'),
-      searchPlaceholder: messages.message('search'),
-      icon: 'MessagesSquare',
-      search: {
-        ...searchSessions,
-        output: searchSessions.output.transform(({ items, error }) => {
-          if (error === 'history-unavailable') {
-            throw new Error(client.i18n.t(messages, 'historyUnavailable'));
-          }
-          const locale = client.i18n.locale;
-          return { items: items.map((item) => presentSession(item, locale)) };
-        }),
-      },
-    }),
+  const cleanups: (() => void)[] = [];
+
+  cleanups.push(
+    client.addAttachmentSource(
+      defineAttachmentSource({
+        id: SOURCE_ID,
+        title: messages.message('title'),
+        pickerTitle: messages.message('picker'),
+        searchPlaceholder: messages.message('search'),
+        icon: 'MessagesSquare',
+        search: {
+          ...searchSessions,
+          output: searchSessions.output.transform(({ items, error, query }) => {
+            if (error === 'history-unavailable') {
+              throw new Error(client.i18n.t(messages, 'historyUnavailable'));
+            }
+            const locale = client.i18n.locale;
+            return {
+              items: items.map((item) => presentSession(item, locale, Date.now(), query ?? '')),
+            };
+          }),
+        },
+      }),
+    ),
   );
+
+  if (typeof client.addComposerItem === 'function' && typeof Combobox === 'function') {
+    cleanups.push(
+      client.addComposerItem({
+        id: 'session-reference',
+        Component: SessionReferenceComposerItem,
+      }),
+    );
+  }
+
+  if (typeof client.addScreen === 'function') {
+    cleanups.push(
+      client.addScreen({
+        id: BROWSER_SCREEN_ID,
+        title: messages.message('browserTitle'),
+        Component: SessionReferenceBrowser,
+      }),
+    );
+  }
+
+  if (typeof client.addCommandCenterItem === 'function') {
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: 'browse-agent',
+        title: messages.message('commandBrowse'),
+        icon: 'MessagesSquare',
+        context: 'agent',
+        keywords: ['session', 'reference', 'conversation', 'history', 'handoff', '引用', '会话'],
+        onSelect({ agent, workspace, openScreen }) {
+          openScreen({
+            screenId: BROWSER_SCREEN_ID,
+            params: {
+              targetAgentId: agent.id,
+              workspaceId: workspace.id,
+              cwd: workspace.directory,
+            },
+          });
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: 'browse-workspace',
+        title: messages.message('commandBrowseWorkspace'),
+        icon: 'MessagesSquare',
+        context: 'workspace',
+        keywords: ['session', 'reference', 'conversation', 'history', '引用', '会话'],
+        onSelect({ workspace, openScreen }) {
+          openScreen({
+            screenId: BROWSER_SCREEN_ID,
+            params: {
+              workspaceId: workspace.id,
+              cwd: workspace.directory,
+            },
+          });
+        },
+      }),
+    );
+  }
+
+  if (typeof client.addSlashCommand === 'function') {
+    cleanups.push(
+      client.addSlashCommand({
+        name: 'ref',
+        description: messages.message('slashDescription'),
+        argumentHint: messages.message('slashHint'),
+        context: 'agent',
+        onSubmit({ args, agent, workspace, openScreen }) {
+          openScreen({
+            screenId: BROWSER_SCREEN_ID,
+            params: {
+              targetAgentId: agent.id,
+              workspaceId: workspace.id,
+              cwd: workspace.directory,
+              ...(args ? { query: args } : {}),
+            },
+          });
+        },
+      }),
+    );
+  }
+
+  return () => {
+    for (let i = cleanups.length - 1; i >= 0; i--) {
+      cleanups[i]!();
+    }
+  };
 }

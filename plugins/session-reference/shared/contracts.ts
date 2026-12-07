@@ -1,18 +1,98 @@
 import { defineRpc, PluginAttachmentItemSchema } from '@getpaseo/plugin';
 import { z } from 'zod';
 
+export const attachmentDetailsSchema = z.object({
+  cwd: z.string(),
+  timestamp: z.string(),
+  archived: z.boolean(),
+  workspaceName: z.string().nullable().optional(),
+  provider: z.string().optional(),
+  model: z.string().nullable().optional(),
+  status: z.string().optional(),
+});
+
+export const sessionAttachmentItemSchema = PluginAttachmentItemSchema.extend({
+  details: attachmentDetailsSchema.optional(),
+});
+
+export type SessionAttachmentItem = z.infer<typeof sessionAttachmentItemSchema>;
+
+export const sessionSummarySchema = z.object({
+  agentId: z.string(),
+  identifier: z.string(),
+  title: z.string(),
+  cwd: z.string(),
+  workspaceId: z.string().nullable(),
+  workspaceName: z.string().nullable(),
+  provider: z.string(),
+  model: z.string().nullable(),
+  status: z.string(),
+  archived: z.boolean(),
+  updatedAt: z.string(),
+  lastUserMessageAt: z.string().nullable(),
+});
+
+export type SessionSummary = z.infer<typeof sessionSummarySchema>;
+
+export const previewExcerptSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  type: z.string(),
+  timestamp: z.string(),
+  text: z.string(),
+  truncated: z.boolean(),
+});
+
+export type PreviewExcerpt = z.infer<typeof previewExcerptSchema>;
+
 export const searchSessions = defineRpc({
   name: 'sessions.search',
   input: z.object({ query: z.string().max(300) }),
   output: z.object({
+    query: z.string().optional(),
     error: z.literal('history-unavailable').optional(),
-    items: z.array(
-      PluginAttachmentItemSchema.extend({
-        details: z
-          .object({ cwd: z.string(), timestamp: z.string(), archived: z.boolean() })
-          .optional(),
-      }),
-    ),
+    items: z.array(sessionAttachmentItemSchema),
+  }),
+});
+
+export const listSessions = defineRpc({
+  name: 'sessions.list',
+  input: z.object({
+    query: z.string().max(300).default(''),
+    workspaceId: z.string().max(200).optional(),
+    cwd: z.string().max(1000).optional(),
+    scope: z.enum(['all', 'workspace']).default('all'),
+    includeArchived: z.boolean().default(true),
+    excludeAgentId: z.string().max(200).optional(),
+    limit: z.number().int().min(1).max(60).default(30),
+  }),
+  output: z.object({
+    items: z.array(sessionSummarySchema),
+  }),
+});
+
+export const prepareSession = defineRpc({
+  name: 'sessions.prepare',
+  input: z.object({
+    agentId: z.string().min(1).max(200),
+  }),
+  output: z.object({
+    item: sessionAttachmentItemSchema.nullable(),
+    error: z.enum(['empty-history', 'history-unavailable', 'not-found']).optional(),
+  }),
+});
+
+export const previewSession = defineRpc({
+  name: 'sessions.preview',
+  input: z.object({
+    agentId: z.string().min(1).max(200),
+  }),
+  output: z.object({
+    agentId: z.string(),
+    cutoffTime: z.string().nullable(),
+    initial: previewExcerptSchema.nullable(),
+    recent: z.array(previewExcerptSchema),
+    hasMoreHistory: z.boolean(),
+    error: z.enum(['empty-history', 'history-unavailable']).optional(),
   }),
 });
 

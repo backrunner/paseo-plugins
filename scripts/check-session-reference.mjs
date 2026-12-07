@@ -63,6 +63,16 @@ try {
   });
   assert.equal(catalog.error, undefined, 'The daemon could not read matching conversation history');
   assert.ok(catalog.items.length > 0, 'No readable source found');
+  const listed = await client.invokePluginRpc('session-reference', 'sessions.list', {
+    query: args[3],
+    includeArchived: true,
+    scope: 'all',
+    limit: 20,
+  });
+  assert.ok(
+    Array.isArray(listed.items) && listed.items.length > 0,
+    'sessions.list returned no items',
+  );
   let selected;
   for (const item of catalog.items) {
     const token = item.text.match(/Reference: (\S+)/)?.[1];
@@ -76,6 +86,16 @@ try {
     }
   }
   assert.ok(selected, 'Use a query matching an idle source for repeatable checks');
+  const prepared = await client.invokePluginRpc('session-reference', 'sessions.prepare', {
+    agentId: selected.ref.agent,
+  });
+  assert.equal(prepared.error, undefined);
+  assert.ok(prepared.item && prepared.item.text.includes('Reference: '));
+  const preview = await client.invokePluginRpc('session-reference', 'sessions.preview', {
+    agentId: selected.ref.agent,
+  });
+  assert.equal(preview.error, undefined);
+  assert.ok(preview.recent.length > 0 || preview.initial !== null);
   const compiled = await build({
     entryPoints: [resolve(source, 'index.server.ts')],
     bundle: true,
