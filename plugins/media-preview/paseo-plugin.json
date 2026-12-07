@@ -1,6 +1,6 @@
 {
   "id": "media-preview",
   "name": "Media Preview",
-  "description": "Preview audio and video directly in workspace file tabs.",
+  "description": "Preview audio, video, and 3D models directly in workspace file tabs.",
   "requirements": { "paseo": ">=0.16.2 <0.17.0 || >=0.17.4" }
 }

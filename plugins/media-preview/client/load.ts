@@ -1,15 +1,34 @@
 import type { PluginFile } from '@getpaseo/plugin/client';
-import { MAX_PREVIEW_BYTES, mediaFormat } from '../shared/media';
+import {
+  maxPreviewBytes,
+  mediaFormat,
+  type MediaKind,
+  type PreviewTransport,
+} from '../shared/media';
 
 export type FileState =
   | { status: 'loading' }
-  | { status: 'ready'; url: string }
-  | { status: 'blocked'; reason: 'large' | 'empty' | 'unsupported' | 'deleted' }
+  | { status: 'ready'; kind: 'audio' | 'video'; url: string }
+  | { status: 'ready-bytes'; kind: MediaKind; bytes: Uint8Array }
+  | {
+      status: 'blocked';
+      reason: 'large' | 'empty' | 'unsupported' | 'deleted';
+      limit?: number;
+    }
   | { status: 'error'; message: string };
+
+export interface ObserveFileOptions {
+  transport?: PreviewTransport;
+}
 
 // Stop old reads from reviving a deleted/replaced file or an unmounted player.
 // URLs belong to Paseo. The plugin must never revoke them.
-export function observeFile(file: PluginFile, update: (state: FileState) => void) {
+export function observeFile(
+  file: PluginFile,
+  update: (state: FileState) => void,
+  options: ObserveFileOptions = {},
+) {
+  const transport: PreviewTransport = options.transport ?? 'web';
   let active = true,
     generation = 0,
     reading = false,
@@ -18,12 +37,15 @@ export function observeFile(file: PluginFile, update: (state: FileState) => void
     if (!active) return;
     const current = ++generation;
     pending = false;
-    if (!mediaFormat(file.extension)) {
+    const format = mediaFormat(file.extension);
+    if (!format) {
       update({ status: 'blocked', reason: 'unsupported' });
       return;
     }
-    if (file.size > MAX_PREVIEW_BYTES) {
-      update({ status: 'blocked', reason: 'large' });
+    const [kind] = format;
+    const limit = maxPreviewBytes(kind, transport);
+    if (file.size > limit) {
+      update({ status: 'blocked', reason: 'large', limit });
       return;
     }
     if (file.size === 0) {
@@ -31,8 +53,8 @@ export function observeFile(file: PluginFile, update: (state: FileState) => void
       return;
     }
     update({ status: 'loading' });
-    // The host cannot cancel file.url(). Coalesce changes instead of holding
-    // several full-size transfers in memory at the same time.
+    // The host cannot cancel file.url() / file.readBytes(). Coalesce changes instead of
+    // holding several full-size transfers in memory at the same time.
     if (reading) {
       pending = true;
       return;
@@ -40,12 +62,26 @@ export function observeFile(file: PluginFile, update: (state: FileState) => void
     reading = true;
     pending = false;
     try {
-      const url = await file.url();
-      if (active && current === generation) {
-        if (file.size > MAX_PREVIEW_BYTES) update({ status: 'blocked', reason: 'large' });
-        else if (!url.startsWith('blob:'))
-          update({ status: 'error', message: 'Expected a local media URL' });
-        else update({ status: 'ready', url });
+      const needsBytes = transport === 'frame' || kind === 'model';
+      if (needsBytes) {
+        const bytes = await file.readBytes();
+        if (active && current === generation) {
+          if (bytes.byteLength > limit || file.size > limit) {
+            update({ status: 'blocked', reason: 'large', limit });
+          } else if (bytes.byteLength === 0) {
+            update({ status: 'blocked', reason: 'empty' });
+          } else {
+            update({ status: 'ready-bytes', kind, bytes });
+          }
+        }
+      } else {
+        const url = await file.url();
+        if (active && current === generation) {
+          if (file.size > limit) update({ status: 'blocked', reason: 'large', limit });
+          else if (!url.startsWith('blob:'))
+            update({ status: 'error', message: 'Expected a local media URL' });
+          else update({ status: 'ready', kind, url });
+        }
       }
     } catch (error) {
       if (active && current === generation)
