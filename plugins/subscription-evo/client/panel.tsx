@@ -101,6 +101,7 @@ export function Button({
   primary = false,
   quiet = false,
   dense = false,
+  fullWidth = false,
   displayTitle,
 }: {
   theme: PluginAgentPanelProps['theme'];
@@ -113,6 +114,7 @@ export function Button({
   primary?: boolean;
   quiet?: boolean;
   dense?: boolean;
+  fullWidth?: boolean;
   displayTitle?: string;
 }) {
   const [hovered, setHovered] = useState(false);
@@ -139,17 +141,21 @@ export function Button({
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       style={({ pressed }) => ({
-        paddingHorizontal: dense ? 9 : 12,
-        paddingVertical: compact ? 10 : dense ? 4 : 7,
+        paddingHorizontal: dense ? (compact ? 10 : 9) : 14,
+        paddingVertical: dense ? (compact ? 6 : 4) : compact ? 10 : 7,
         borderRadius: 6,
         backgroundColor: pressed
           ? primary
             ? theme.colors.accent
             : theme.colors.surface2
           : inactiveBg,
-        minHeight: compact ? 40 : dense ? 28 : 36,
+        minHeight: dense ? (compact ? 34 : 28) : compact ? 44 : 36,
         justifyContent: 'center',
-        ...(primary ? { minWidth: 112 } : {}),
+        ...(fullWidth
+          ? { width: '100%' as const, alignSelf: 'stretch' as const }
+          : primary
+            ? { minWidth: 112 }
+            : {}),
         ...(dense
           ? {
               borderWidth: 1,
@@ -202,13 +208,14 @@ export function GoalPanel(props: PluginAgentPanelProps) {
 export function AutomationEditor(props: PluginSurfaceProps & { agentId: string }) {
   return (
     <Boundary key={`${props.host.id}:${props.agentId}`} color={props.theme.colors.foreground}>
-      <Panel {...props} embedded initialSection="rules" fixedSection="rules" />
+      <Panel {...props} surface="embedded" initialSection="rules" fixedSection="rules" />
     </Boundary>
   );
 }
+type PanelSurface = 'panel' | 'popover' | 'embedded';
 type PanelProps = Pick<PluginAgentPanelProps, 'theme' | 'layout' | 'host'> & {
   agentId: string;
-  embedded?: boolean;
+  surface?: PanelSurface;
   initialSection?: Section;
   fixedSection?: 'rules' | 'goal';
 };
@@ -216,7 +223,7 @@ function Popover(props: PluginButtonContentProps & { initialSection: Section }) 
   if (props.context !== 'agent') return null;
   return (
     <Boundary key={`${props.host.id}:${props.agentId}`} color={props.theme.colors.foreground}>
-      <Panel {...props} agentId={props.agentId} embedded />
+      <Panel {...props} agentId={props.agentId} surface="popover" />
     </Boundary>
   );
 }
@@ -240,7 +247,7 @@ function Panel({
   layout,
   host,
   agentId,
-  embedded = false,
+  surface = 'panel',
   initialSection = 'queue',
   fixedSection,
 }: PanelProps) {
@@ -295,11 +302,11 @@ function Panel({
     () => getFocus(draftKey),
   );
   useEffect(() => {
-    if (focused && !embedded) {
+    if (focused && surface === 'panel') {
       if (!fixedSection) setSection(focused.section);
       if (focused.objective) setObjective(focused.objective);
     }
-  }, [focused, embedded, fixedSection]);
+  }, [focused, surface, fixedSection]);
   const pendingRequest = useRef<{ payload: string; id: string } | null>(
     savedDraft?.request ?? null,
   );
@@ -418,9 +425,11 @@ function Panel({
     borderWidth: 1,
     borderColor: theme.colors.border,
     borderRadius: 6,
-    padding: 10,
+    paddingHorizontal: 10,
+    paddingVertical: layout.compact ? 10 : 8,
     fontSize: 14,
-    minHeight: 40,
+    minHeight: layout.compact ? 42 : 40,
+    minWidth: 0,
   };
   const reason = (key: string) => (reasons[key] ? c(...reasons[key]) : key);
   async function run(fn: () => Promise<unknown>) {
@@ -639,19 +648,21 @@ function Panel({
   const showContinuationStatus =
     section === 'rules' || section === 'goal' || policy.automatic || Boolean(policy.goal);
 
+  const header =
+    !fixedSection && (section === 'queue' || section === 'compose') ? (
+      <QueueHeader
+        theme={theme}
+        compact={layout.compact}
+        section={section}
+        count={pending.length}
+        editing={Boolean(editing)}
+        busy={busy}
+        onNavigate={() => setSection(section === 'queue' ? 'compose' : 'queue')}
+      />
+    ) : null;
+
   const content = (
     <>
-      {!fixedSection && (section === 'queue' || section === 'compose') ? (
-        <QueueHeader
-          theme={theme}
-          compact={layout.compact}
-          section={section}
-          count={pending.length}
-          editing={Boolean(editing)}
-          busy={busy}
-          onNavigate={() => setSection(section === 'queue' ? 'compose' : 'queue')}
-        />
-      ) : null}
       {query.isPending && !query.data ? (
         <View
           style={{
@@ -721,6 +732,7 @@ function Panel({
               <Button
                 {...buttonProps}
                 primary
+                fullWidth={layout.compact}
                 title={c('连接', 'Connect')}
                 disabled={settings.status !== 'ready'}
                 action={() => {
@@ -769,7 +781,7 @@ function Panel({
                 borderColor: theme.colors.border,
               }}
             >
-              <Text style={{ ...hint, color: colors.warning }}>
+              <Text style={{ ...hint, color: colors.warning, flex: 1, minWidth: 140 }}>
                 {c('本会话自动续跑已暂停', 'Continuation paused for this session')}
               </Text>
               <QueueAction
@@ -902,8 +914,10 @@ function Panel({
                     />
                   </View>
                   <View style={{ ...row, alignItems: 'flex-end' }}>
-                    <View style={{ flex: 1, minWidth: 128, gap: 4 }}>
-                      <Text style={hint}>{c('日期', 'Date')}</Text>
+                    <View style={{ flex: 1.35, minWidth: 132, gap: 4 }}>
+                      <Text numberOfLines={1} style={hint}>
+                        {c('日期', 'Date')}
+                      </Text>
                       <TextInput
                         accessibilityLabel={c('日期', 'Date')}
                         value={atDate}
@@ -918,8 +932,10 @@ function Panel({
                         autoCapitalize="none"
                       />
                     </View>
-                    <View style={{ width: 100, gap: 4 }}>
-                      <Text style={hint}>{c('时间（本地）', 'Time (local)')}</Text>
+                    <View style={{ flex: 1, minWidth: 100, gap: 4 }}>
+                      <Text numberOfLines={1} style={hint}>
+                        {c('时间（本地）', 'Time (local)')}
+                      </Text>
                       <TextInput
                         accessibilityLabel={c('时间', 'Time')}
                         value={atTime}
@@ -980,9 +996,11 @@ function Panel({
                       />
                     ))}
                   </View>
-                  <View style={row}>
-                    <View style={{ flex: 1, gap: 4 }}>
-                      <Text style={hint}>{c('至少等待（分钟）', 'At least (min)')}</Text>
+                  <View style={{ ...row, alignItems: 'flex-end' }}>
+                    <View style={{ flex: 1, minWidth: 120, gap: 4 }}>
+                      <Text numberOfLines={1} style={hint}>
+                        {c('至少等待（分钟）', 'At least (min)')}
+                      </Text>
                       <TextInput
                         accessibilityLabel={c('最少分钟', 'Minimum minutes')}
                         value={min}
@@ -993,8 +1011,10 @@ function Panel({
                       />
                     </View>
 
-                    <View style={{ flex: 1, gap: 4 }}>
-                      <Text style={hint}>{c('最多等待（分钟）', 'At most (min)')}</Text>
+                    <View style={{ flex: 1, minWidth: 120, gap: 4 }}>
+                      <Text numberOfLines={1} style={hint}>
+                        {c('最多等待（分钟）', 'At most (min)')}
+                      </Text>
                       <TextInput
                         accessibilityLabel={c('最多分钟', 'Maximum minutes')}
                         value={max}
@@ -1019,6 +1039,7 @@ function Panel({
                 <Button
                   {...buttonProps}
                   primary
+                  fullWidth={layout.compact}
                   displayTitle={editing ? c('保存修改', 'Save changes') : c('安排发送', 'Schedule')}
                   title={
                     editing ? c('保存修改', 'Save changes') : c('安排发送', 'Schedule message')
@@ -1188,6 +1209,7 @@ function Panel({
                   <Button
                     {...buttonProps}
                     primary
+                    fullWidth={layout.compact && !rules}
                     title={c('保存设置', 'Save settings')}
                     disabled={!rules || rulesInvalid}
                     action={() => {
@@ -1304,20 +1326,22 @@ function Panel({
                     </View>
                   </View>
                 ) : (
-                  <View style={{ padding: 12, gap: 10 }}>
-                    <TextInput
-                      accessibilityLabel={c('目标描述', 'Objective')}
-                      value={objective}
-                      onChangeText={setObjective}
-                      maxLength={8000}
-                      multiline
-                      placeholder={c(
-                        '描述目标与完成条件',
-                        'Describe the objective and completion criteria',
-                      )}
-                      placeholderTextColor={muted}
-                      style={{ ...input, minHeight: 88, textAlignVertical: 'top' }}
-                    />
+                  <>
+                    <View style={{ padding: layout.compact ? 12 : 14 }}>
+                      <TextInput
+                        accessibilityLabel={c('目标描述', 'Objective')}
+                        value={objective}
+                        onChangeText={setObjective}
+                        maxLength={8000}
+                        multiline
+                        placeholder={c(
+                          '描述目标与完成条件',
+                          'Describe the objective and completion criteria',
+                        )}
+                        placeholderTextColor={muted}
+                        style={{ ...input, minHeight: 88, textAlignVertical: 'top' }}
+                      />
+                    </View>
                     <SettingsInput
                       label={c('最多回合', 'Maximum turns')}
                       initialValue={turns}
@@ -1335,50 +1359,103 @@ function Panel({
                         onValueChange={setNativeOff}
                       />
                     ) : null}
-                    <Button
-                      {...buttonProps}
-                      primary
-                      title={c('建立目标', 'Create goal')}
-                      disabled={!objective.trim() || (provider === 'codex' && !nativeOff)}
-                      action={() => {
-                        void run(async () => {
-                          await changeGoal({
-                            agentId,
-                            revision: state!.revision,
-                            action: 'create',
-                            objective,
-                            maxTurns: Number(turns),
-                            hours: Number(hours),
-                            nativeGoalOff: nativeOff,
-                          });
-                          setObjective('');
-                          toast.show(c('已建立目标', 'Goal created'), { variant: 'success' });
-                        });
-                      }}
-                    />
-                  </View>
+                  </>
                 )}
               </HostCard>
+              {!g ? (
+                <View style={{ ...row, justifyContent: 'flex-end' }}>
+                  <Button
+                    {...buttonProps}
+                    primary
+                    fullWidth={layout.compact}
+                    title={c('建立目标', 'Create goal')}
+                    disabled={!objective.trim() || (provider === 'codex' && !nativeOff)}
+                    action={() => {
+                      void run(async () => {
+                        await changeGoal({
+                          agentId,
+                          revision: state!.revision,
+                          action: 'create',
+                          objective,
+                          maxTurns: Number(turns),
+                          hours: Number(hours),
+                          nativeGoalOff: nativeOff,
+                        });
+                        setObjective('');
+                        toast.show(c('已建立目标', 'Goal created'), { variant: 'success' });
+                      });
+                    }}
+                  />
+                </View>
+              ) : null}
             </SettingsSection>
           ) : null}
         </>
       ) : null}
     </>
   );
-  if (embedded) return <View style={{ gap: 12, width: '100%' }}>{content}</View>;
+  if (surface === 'embedded') {
+    return (
+      <View style={{ gap: 12, width: '100%' }}>
+        {header}
+        {content}
+      </View>
+    );
+  }
+  if (surface === 'popover') {
+    const pad = layout.compact ? 16 : 12;
+    return (
+      <View style={{ flexGrow: 1, flexShrink: 1, minHeight: 0, width: '100%' }}>
+        {header ? (
+          <View
+            style={{
+              paddingHorizontal: pad,
+              paddingTop: 10,
+              paddingBottom: layout.compact ? 10 : 8,
+              borderBottomWidth: 1,
+              borderBottomColor: theme.colors.border,
+            }}
+          >
+            {header}
+          </View>
+        ) : null}
+        <ScrollView
+          style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}
+          contentContainerStyle={{
+            paddingHorizontal: pad,
+            paddingTop: 12,
+            paddingBottom: layout.compact ? 20 : 14,
+            gap: 12,
+          }}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        >
+          {content}
+        </ScrollView>
+      </View>
+    );
+  }
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
       contentContainerStyle={{
-        padding: layout.compact ? 12 : 16,
-        gap: 16,
-        maxWidth: 780,
-        width: '100%',
-        alignSelf: 'center',
+        padding: layout.compact ? 14 : 16,
+        paddingBottom: layout.compact ? 28 : 20,
       }}
       keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
     >
-      {content}
+      <View
+        style={{
+          gap: 16,
+          maxWidth: 780,
+          width: '100%',
+          alignSelf: 'center',
+        }}
+      >
+        {header}
+        {content}
+      </View>
     </ScrollView>
   );
 }

@@ -8,7 +8,7 @@ import { localDate, messages, reasons, statusColors, useCopy } from './messages'
 type Theme = PluginAgentPanelProps['theme'];
 type ActionName = 'withdraw' | 'cancel' | 'up';
 
-/** Small native-style actions. The host owns the surrounding popover and its scrolling. */
+/** Small native-style actions used in panels, popovers, and compact bottom sheets. */
 export function QueueAction({
   theme,
   compact,
@@ -44,9 +44,10 @@ export function QueueAction({
         alignItems: 'center',
         justifyContent: 'center',
         alignSelf: 'flex-start',
-        minHeight: compact ? 40 : 28,
-        minWidth: compact ? 40 : 28,
-        paddingHorizontal: 7,
+        flexShrink: 0,
+        minHeight: compact ? 36 : 28,
+        minWidth: compact ? 36 : 28,
+        paddingHorizontal: compact ? 8 : 7,
         borderRadius: 6,
         opacity: disabled ? 0.45 : 1,
         backgroundColor: pressed || hovered || expanded ? theme.colors.surface2 : 'transparent',
@@ -88,17 +89,19 @@ export function QueueHeader({
         alignItems: 'center',
         justifyContent: 'space-between',
         gap: 8,
-        minHeight: compact ? 40 : 28,
+        minHeight: compact ? 36 : 28,
       }}
     >
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flexShrink: 1 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1, minWidth: 0 }}>
         <Icon
           name={section === 'queue' ? 'ListOrdered' : editing ? 'Pencil' : 'Clock'}
           size={15}
           color={theme.colors.foregroundMuted}
         />
         <Text
+          numberOfLines={1}
           style={{
+            flexShrink: 1,
             color: theme.colors.foreground,
             fontSize: 13,
             lineHeight: 18,
@@ -137,7 +140,8 @@ export function QueueHeader({
             alignItems: 'center',
             gap: 6,
             paddingHorizontal: 8,
-            minHeight: compact ? 40 : 28,
+            minHeight: compact ? 36 : 28,
+            flexShrink: 0,
             borderRadius: 6,
             borderWidth: 1,
             borderColor: theme.colors.border,
@@ -158,20 +162,29 @@ export function QueueHeader({
 
 function Count({ theme, value }: { theme: Theme; value: number }) {
   return (
-    <Text
+    <View
       style={{
-        color: theme.colors.foregroundMuted,
-        fontSize: 11,
-        lineHeight: 16,
         minWidth: 18,
-        paddingHorizontal: 4,
+        height: 18,
+        paddingHorizontal: 5,
         borderRadius: 4,
-        textAlign: 'center',
         backgroundColor: theme.colors.surface2,
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexShrink: 0,
       }}
     >
-      {value}
-    </Text>
+      <Text
+        style={{
+          color: theme.colors.foregroundMuted,
+          fontSize: 11,
+          lineHeight: 14,
+          textAlign: 'center',
+        }}
+      >
+        {value}
+      </Text>
+    </View>
   );
 }
 
@@ -290,7 +303,15 @@ export function QueueList(props: QueueProps) {
               }}
             >
               <View style={{ ...row, justifyContent: 'space-between' }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    flex: 1,
+                    minWidth: 0,
+                  }}
+                >
                   <Text
                     style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}
                   >
@@ -410,39 +431,56 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
           <Text style={{ color: tone, fontSize: 12, lineHeight: 18, flex: 1 }}>{status}</Text>
         </View>
       ) : null}
-      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 2 }}>
-        {isQueued && job.source === 'user' ? (
-          <QueueAction
-            {...base}
-            icon="Pencil"
-            label={c('编辑', 'Edit')}
-            title={
-              props.editingId === job.id ? c('继续编辑', 'Continue editing') : c('编辑', 'Edit')
-            }
-            disabled={
-              busy || props.editDisabled || Boolean(props.editingId && props.editingId !== job.id)
-            }
-            onPress={() => props.onEdit(job)}
-          />
-        ) : null}
-        {isQueued ? (
-          <QueueAction
-            {...base}
-            title={c('撤回', 'Withdraw')}
-            icon="Undo2"
-            label={c('撤回', 'Withdraw')}
-            onPress={() => action('withdraw')}
-          />
-        ) : null}
-        {job.status === 'unknown' ? (
-          <QueueAction
-            {...base}
-            title={c('检查后移出队列', 'Dismiss after review')}
-            label={c('检查后移出队列', 'Dismiss after review')}
-            onPress={() => action('cancel')}
-          />
-        ) : null}
-        <View style={{ flex: 1 }} />
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 4,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 2,
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          {isQueued && job.source === 'user' ? (
+            <QueueAction
+              {...base}
+              icon="Pencil"
+              label={c('编辑', 'Edit')}
+              title={
+                props.editingId === job.id ? c('继续编辑', 'Continue editing') : c('编辑', 'Edit')
+              }
+              disabled={
+                busy || props.editDisabled || Boolean(props.editingId && props.editingId !== job.id)
+              }
+              onPress={() => props.onEdit(job)}
+            />
+          ) : null}
+          {isQueued ? (
+            <QueueAction
+              {...base}
+              title={c('撤回', 'Withdraw')}
+              icon="Undo2"
+              label={c('撤回', 'Withdraw')}
+              onPress={() => action('withdraw')}
+            />
+          ) : null}
+          {job.status === 'unknown' ? (
+            <QueueAction
+              {...base}
+              title={c('检查后移出队列', 'Dismiss after review')}
+              label={c('检查后移出队列', 'Dismiss after review')}
+              onPress={() => action('cancel')}
+            />
+          ) : null}
+        </View>
         <QueueAction
           {...base}
           title={c('更多操作', 'More actions')}

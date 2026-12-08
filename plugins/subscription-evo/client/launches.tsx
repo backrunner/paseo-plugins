@@ -149,7 +149,7 @@ export function registerLaunches(client: PluginClientContext) {
   };
 }
 
-function useLaunchStyles({ theme }: Appearance) {
+function useLaunchStyles({ theme, layout }: Appearance) {
   return {
     body: { color: theme.colors.foreground, fontSize: 14, lineHeight: 21 },
     hint: { color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 },
@@ -162,7 +162,7 @@ function useLaunchStyles({ theme }: Appearance) {
     },
     card: {
       gap: 10,
-      padding: 14,
+      padding: layout.compact ? 12 : 14,
       borderRadius: 10,
       backgroundColor: theme.colors.surface1,
       borderWidth: 1,
@@ -171,8 +171,10 @@ function useLaunchStyles({ theme }: Appearance) {
     field: {
       color: theme.colors.foreground,
       backgroundColor: theme.colors.surface0,
-      padding: 10,
-      minHeight: 40,
+      paddingHorizontal: 10,
+      paddingVertical: layout.compact ? 10 : 8,
+      minHeight: layout.compact ? 42 : 40,
+      minWidth: 0,
       borderRadius: 6,
       borderWidth: 1,
       borderColor: theme.colors.border,
@@ -255,8 +257,10 @@ function TimeField({
         />
       </View>
       <View style={{ ...styles.row, alignItems: 'flex-end' }}>
-        <View style={{ flex: 1, minWidth: 132, gap: 4 }}>
-          <Text style={styles.hint}>{c('日期', 'Date')}</Text>
+        <View style={{ flex: 1.35, minWidth: 132, gap: 4 }}>
+          <Text numberOfLines={1} style={styles.hint}>
+            {c('日期', 'Date')}
+          </Text>
           <TextInput
             accessibilityLabel={c('开始日期', 'Start date')}
             value={datePart}
@@ -272,8 +276,10 @@ function TimeField({
             style={styles.field}
           />
         </View>
-        <View style={{ width: 112, gap: 4 }}>
-          <Text style={styles.hint}>{c('时间（本地）', 'Time (local)')}</Text>
+        <View style={{ flex: 1, minWidth: 100, gap: 4 }}>
+          <Text numberOfLines={1} style={styles.hint}>
+            {c('时间（本地）', 'Time (local)')}
+          </Text>
           <TextInput
             accessibilityLabel={c('开始时间', 'Start time')}
             value={timePart}
@@ -418,7 +424,7 @@ function LaunchForm({
   }
 
   return (
-    <View style={styles.card}>
+    <View style={{ gap: 12 }}>
       <View style={styles.row}>
         <Icon name="CalendarClock" size={16} color={appearance.theme.colors.accent} />
         <Text accessibilityRole="header" style={{ ...styles.body, fontWeight: '600' }}>
@@ -441,7 +447,7 @@ function LaunchForm({
           />
         </SettingsCard>
       ) : (
-        <>
+        <View style={styles.card}>
           <SettingsSelect
             label={c('目标工作区', 'Target workspace')}
             options={[
@@ -457,7 +463,7 @@ function LaunchForm({
               {draft.pending?.directory ?? workspace?.directory}
             </Text>
           ) : null}
-        </>
+        </View>
       )}
 
       {query.isError ? (
@@ -472,69 +478,74 @@ function LaunchForm({
         </Text>
       ) : null}
 
-      <TimeField
-        appearance={appearance}
-        value={time}
-        onChange={(value) => {
-          draft.time = value;
-          setTime(value);
-        }}
-        disabled={locked}
-      />
+      <View style={styles.card}>
+        <TimeField
+          appearance={appearance}
+          value={time}
+          onChange={(value) => {
+            draft.time = value;
+            setTime(value);
+          }}
+          disabled={locked}
+        />
 
-      {chips.length ? (
-        <View style={styles.row}>
-          {chips.map((chip, idx) => (
-            <View
-              key={`${idx}:${chip}`}
-              style={{
-                paddingHorizontal: 7,
-                paddingVertical: 2,
-                borderRadius: 5,
-                backgroundColor: appearance.theme.colors.surface2,
-              }}
-            >
-              <Text style={styles.hint}>{chip}</Text>
-            </View>
-          ))}
+        {chips.length ? (
+          <View style={styles.row}>
+            {chips.map((chip, idx) => (
+              <View
+                key={`${idx}:${chip}`}
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 5,
+                  backgroundColor: appearance.theme.colors.surface2,
+                }}
+              >
+                <Text style={styles.hint}>{chip}</Text>
+              </View>
+            ))}
+          </View>
+        ) : null}
+        {Object.keys(options).length ? (
+          <Text selectable style={styles.hint}>
+            {JSON.stringify(options)}
+          </Text>
+        ) : null}
+
+        <View
+          style={{
+            padding: 10,
+            borderRadius: 8,
+            backgroundColor: appearance.theme.colors.surface0,
+            borderWidth: 1,
+            borderColor: appearance.theme.colors.border,
+            gap: 4,
+          }}
+        >
+          <Text style={styles.hint}>{c('首条消息', 'First message')}</Text>
+          <Text selectable style={styles.body}>
+            {draft.text}
+          </Text>
         </View>
-      ) : null}
-      {Object.keys(options).length ? (
-        <Text selectable style={styles.hint}>
-          {JSON.stringify(options)}
-        </Text>
-      ) : null}
 
-      <View
-        style={{
-          padding: 10,
-          borderRadius: 8,
-          backgroundColor: appearance.theme.colors.surface0,
-          borderWidth: 1,
-          borderColor: appearance.theme.colors.border,
-          gap: 4,
-        }}
-      >
-        <Text style={styles.hint}>{c('首条消息', 'First message')}</Text>
-        <Text selectable style={styles.body}>
-          {draft.text}
-        </Text>
+        {error ? (
+          <Text accessibilityLiveRegion="polite" style={styles.error}>
+            {error}
+          </Text>
+        ) : null}
+        <Button
+          theme={appearance.theme}
+          compact={appearance.layout.compact}
+          fullWidth={appearance.layout.compact}
+          busy={busy}
+          primary
+          disabled={!workspace && !draft.pending}
+          title={
+            draft.pending ? c('重试保存', 'Retry save') : c('确认定时开始', 'Confirm schedule')
+          }
+          action={() => void save()}
+        />
       </View>
-
-      {error ? (
-        <Text accessibilityLiveRegion="polite" style={styles.error}>
-          {error}
-        </Text>
-      ) : null}
-      <Button
-        {...appearance}
-        compact={appearance.layout.compact}
-        busy={busy}
-        primary
-        disabled={!workspace && !draft.pending}
-        title={draft.pending ? c('重试保存', 'Retry save') : c('确认定时开始', 'Confirm schedule')}
-        action={() => void save()}
-      />
     </View>
   );
 }
@@ -658,8 +669,15 @@ function LaunchCard({
 
   return (
     <View style={styles.card}>
-      <View style={{ ...styles.row, justifyContent: 'space-between' }}>
-        <Text style={{ ...styles.body, fontWeight: '600', flex: 1 }} numberOfLines={1}>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+        }}
+      >
+        <Text style={{ ...styles.body, fontWeight: '600', flex: 1, minWidth: 0 }} numberOfLines={1}>
           {launch.workspaceName}
         </Text>
         <View
@@ -667,6 +685,7 @@ function LaunchCard({
             flexDirection: 'row',
             alignItems: 'center',
             gap: 5,
+            flexShrink: 0,
             paddingHorizontal: 7,
             paddingVertical: 2,
             borderRadius: 5,
@@ -743,7 +762,12 @@ function LaunchCard({
             if (!open && !busy) setEditor(undefined);
           }}
         >
-          <Modal.Content>
+          <Modal.Content
+            contentContainerStyle={{
+              padding: appearance.layout.compact ? 16 : 24,
+              gap: 14,
+            }}
+          >
             <TextInput
               accessibilityLabel={c('首条消息', 'First message')}
               value={text}
@@ -761,6 +785,7 @@ function LaunchCard({
             ) : null}
             <Button
               {...actionProps}
+              fullWidth={appearance.layout.compact}
               busy={busy}
               primary
               disabled={!text.trim()}
@@ -850,132 +875,35 @@ function LaunchScreen({ draft, ...props }: PluginScreenProps & { draft?: Draft }
         : c('主机连接已断开，正在重连…', 'Host disconnected, reconnecting…')
       : '';
 
+  const hasHeaderContent = Boolean(
+    (query.isPending && !query.data) ||
+      statusNotice ||
+      (fatalError && !showSetupForm) ||
+      showSetupForm ||
+      (query.data?.connected && (draft || draftSaved || props.params.draft || !launches.length)),
+  );
+  const columnStyle = {
+    width: '100%' as const,
+    maxWidth: 720,
+    alignSelf: 'center' as const,
+  };
+
   return (
     <FlatList
       style={{ flex: 1, backgroundColor: props.theme.colors.surface0 }}
       data={launches}
       keyExtractor={(launch) => launch.id}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
       contentContainerStyle={{
         padding: props.layout.compact ? 12 : 24,
+        paddingBottom: 28,
         gap: 12,
-        width: '100%',
-        maxWidth: 720,
-        alignSelf: 'center',
       }}
       ListHeaderComponent={
-        <View style={{ gap: 12 }}>
-          {query.isPending && !query.data ? (
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-                padding: 12,
-                borderRadius: 8,
-                backgroundColor: props.theme.colors.surface1,
-                borderWidth: 1,
-                borderColor: props.theme.colors.border,
-              }}
-            >
-              <Icon name="RefreshCw" size={14} color={props.theme.colors.foregroundMuted} />
-              <Text style={styles.hint}>{c('正在连接主机…', 'Connecting to host…')}</Text>
-            </View>
-          ) : null}
-          {statusNotice ? (
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-                padding: 12,
-                borderRadius: 8,
-                backgroundColor: props.theme.colors.surface1,
-                borderWidth: 1,
-                borderColor: props.theme.colors.border,
-              }}
-            >
-              <Icon name="RefreshCw" size={14} color={statusColors(props.theme).warning} />
-              <Text style={{ ...styles.hint, flex: 1, color: props.theme.colors.foreground }}>
-                {statusNotice}
-              </Text>
-            </View>
-          ) : null}
-          {fatalError && !showSetupForm ? (
-            <View
-              style={{
-                padding: 12,
-                borderRadius: 8,
-                backgroundColor: props.theme.colors.surface1,
-                borderWidth: 1,
-                borderColor: statusColors(props.theme).danger,
-              }}
-            >
-              <Text selectable style={styles.error}>
-                {fatalError}
-              </Text>
-            </View>
-          ) : null}
-          {showSetupForm ? (
-            <View style={styles.card}>
-              <Text style={styles.body}>{c('连接当前主机', 'Connect this host')}</Text>
-              <TextInput
-                accessibilityLabel="Paseo home"
-                value={home}
-                onChangeText={setHome}
-                editable={!connecting}
-                autoCorrect={false}
-                autoCapitalize="none"
-                placeholder="~/.paseo"
-                placeholderTextColor={props.theme.colors.foregroundMuted}
-                style={styles.field}
-              />
-              {connectionError || fatalError ? (
-                <Text style={styles.error}>{connectionError || fatalError}</Text>
-              ) : null}
-              <Button
-                theme={props.theme}
-                compact={props.layout.compact}
-                busy={connecting}
-                primary
-                disabled={settings.status !== 'ready' || settings.saving}
-                title={c('连接', 'Connect')}
-                action={() => {
-                  if (settings.status !== 'ready') return;
-                  setConnecting(true);
-                  setConnectionError('');
-                  void connect({ home })
-                    .then((binding) => settings.save(binding, settings.revision))
-                    .then((ok) => {
-                      if (!ok)
-                        throw new Error(c('无法保存连接设置', 'Could not save the connection'));
-                      toast.show(c('已连接到当前主机', 'Connected to host'), {
-                        variant: 'success',
-                      });
-                      return query.refetch();
-                    })
-                    .catch((error: unknown) =>
-                      setConnectionError(
-                        error instanceof Error ? error.message : c('连接失败', 'Connection failed'),
-                      ),
-                    )
-                    .finally(() => setConnecting(false));
-                }}
-              />
-            </View>
-          ) : query.data?.connected ? (
-            draft && !draftSaved ? (
-              <LaunchForm
-                appearance={props}
-                draft={draft}
-                onSaved={() => {
-                  setSaved(true);
-                  void queryClient.invalidateQueries({ queryKey: ['evo-launches', props.host.id] });
-                  void queryClient.invalidateQueries({
-                    queryKey: ['evo-launch-counts', props.host.id],
-                  });
-                }}
-              />
-            ) : draftSaved ? (
+        hasHeaderContent ? (
+          <View style={{ ...columnStyle, gap: 12 }}>
+            {query.isPending && !query.data ? (
               <View
                 style={{
                   flexDirection: 'row',
@@ -988,58 +916,179 @@ function LaunchScreen({ draft, ...props }: PluginScreenProps & { draft?: Draft }
                   borderColor: props.theme.colors.border,
                 }}
               >
-                <Icon name="Check" size={15} color={statusColors(props.theme).success} />
-                <Text accessibilityLiveRegion="polite" style={styles.body}>
-                  {c('已保存定时任务', 'Schedule saved')}
+                <Icon name="RefreshCw" size={14} color={props.theme.colors.foregroundMuted} />
+                <Text style={styles.hint}>{c('正在连接主机…', 'Connecting to host…')}</Text>
+              </View>
+            ) : null}
+            {statusNotice ? (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: 12,
+                  borderRadius: 8,
+                  backgroundColor: props.theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: props.theme.colors.border,
+                }}
+              >
+                <Icon name="RefreshCw" size={14} color={statusColors(props.theme).warning} />
+                <Text style={{ ...styles.hint, flex: 1, color: props.theme.colors.foreground }}>
+                  {statusNotice}
                 </Text>
               </View>
-            ) : props.params.draft ? (
-              <Text style={styles.hint}>
-                {c(
-                  '请返回原新对话重新打开定时确认',
-                  'Return to the original draft to review a schedule',
-                )}
-              </Text>
-            ) : !launches.length ? (
-              <View style={{ ...styles.card, alignItems: 'center', paddingVertical: 28 }}>
-                <Icon name="CalendarClock" size={20} color={props.theme.colors.foregroundMuted} />
-                <Text style={styles.hint}>{c('没有定时新对话', 'No conversations scheduled')}</Text>
+            ) : null}
+            {fatalError && !showSetupForm ? (
+              <View
+                style={{
+                  padding: 12,
+                  borderRadius: 8,
+                  backgroundColor: props.theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: statusColors(props.theme).danger,
+                }}
+              >
+                <Text selectable style={styles.error}>
+                  {fatalError}
+                </Text>
               </View>
-            ) : null
-          ) : null}
-        </View>
+            ) : null}
+            {showSetupForm ? (
+              <View style={styles.card}>
+                <Text style={styles.body}>{c('连接当前主机', 'Connect this host')}</Text>
+                <TextInput
+                  accessibilityLabel="Paseo home"
+                  value={home}
+                  onChangeText={setHome}
+                  editable={!connecting}
+                  autoCorrect={false}
+                  autoCapitalize="none"
+                  placeholder="~/.paseo"
+                  placeholderTextColor={props.theme.colors.foregroundMuted}
+                  style={styles.field}
+                />
+                {connectionError || fatalError ? (
+                  <Text style={styles.error}>{connectionError || fatalError}</Text>
+                ) : null}
+                <Button
+                  theme={props.theme}
+                  compact={props.layout.compact}
+                  fullWidth={props.layout.compact}
+                  busy={connecting}
+                  primary
+                  disabled={settings.status !== 'ready' || settings.saving}
+                  title={c('连接', 'Connect')}
+                  action={() => {
+                    if (settings.status !== 'ready') return;
+                    setConnecting(true);
+                    setConnectionError('');
+                    void connect({ home })
+                      .then((binding) => settings.save(binding, settings.revision))
+                      .then((ok) => {
+                        if (!ok)
+                          throw new Error(c('无法保存连接设置', 'Could not save the connection'));
+                        toast.show(c('已连接到当前主机', 'Connected to host'), {
+                          variant: 'success',
+                        });
+                        return query.refetch();
+                      })
+                      .catch((error: unknown) =>
+                        setConnectionError(
+                          error instanceof Error
+                            ? error.message
+                            : c('连接失败', 'Connection failed'),
+                        ),
+                      )
+                      .finally(() => setConnecting(false));
+                  }}
+                />
+              </View>
+            ) : query.data?.connected ? (
+              draft && !draftSaved ? (
+                <LaunchForm
+                  appearance={props}
+                  draft={draft}
+                  onSaved={() => {
+                    setSaved(true);
+                    void queryClient.invalidateQueries({
+                      queryKey: ['evo-launches', props.host.id],
+                    });
+                    void queryClient.invalidateQueries({
+                      queryKey: ['evo-launch-counts', props.host.id],
+                    });
+                  }}
+                />
+              ) : draftSaved ? (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: 12,
+                    borderRadius: 8,
+                    backgroundColor: props.theme.colors.surface1,
+                    borderWidth: 1,
+                    borderColor: props.theme.colors.border,
+                  }}
+                >
+                  <Icon name="Check" size={15} color={statusColors(props.theme).success} />
+                  <Text accessibilityLiveRegion="polite" style={styles.body}>
+                    {c('已保存定时任务', 'Schedule saved')}
+                  </Text>
+                </View>
+              ) : props.params.draft ? (
+                <Text style={styles.hint}>
+                  {c(
+                    '请返回原新对话重新打开定时确认',
+                    'Return to the original draft to review a schedule',
+                  )}
+                </Text>
+              ) : !launches.length ? (
+                <View style={{ ...styles.card, alignItems: 'center', paddingVertical: 28 }}>
+                  <Icon name="CalendarClock" size={20} color={props.theme.colors.foregroundMuted} />
+                  <Text style={styles.hint}>
+                    {c('没有定时新对话', 'No conversations scheduled')}
+                  </Text>
+                </View>
+              ) : null
+            ) : null}
+          </View>
+        ) : null
       }
       renderItem={({ item }) => (
-        <LaunchCard
-          appearance={props}
-          launch={item}
-          onOpen={
-            props.navigation && item.serverId === props.host.id
-              ? () =>
-                  props.navigation?.openAgent({
-                    agentId: item.agentId,
-                    serverId: props.host.id,
-                    ...(props.navigation.supportsFocusHost ? { focusHost: true } : {}),
-                  })
-              : undefined
-          }
-          onChange={async (action, details) => {
-            try {
-              const { launch } = await edit({
-                id: item.id,
-                revision: item.revision,
-                action,
-                details,
-              });
-              return launch;
-            } finally {
-              void queryClient.invalidateQueries({
-                queryKey: ['evo-launch-counts', props.host.id],
-              });
-              await queryClient.invalidateQueries({ queryKey: ['evo-launches', props.host.id] });
+        <View style={columnStyle}>
+          <LaunchCard
+            appearance={props}
+            launch={item}
+            onOpen={
+              props.navigation && item.serverId === props.host.id
+                ? () =>
+                    props.navigation?.openAgent({
+                      agentId: item.agentId,
+                      serverId: props.host.id,
+                      ...(props.navigation.supportsFocusHost ? { focusHost: true } : {}),
+                    })
+                : undefined
             }
-          }}
-        />
+            onChange={async (action, details) => {
+              try {
+                const { launch } = await edit({
+                  id: item.id,
+                  revision: item.revision,
+                  action,
+                  details,
+                });
+                return launch;
+              } finally {
+                void queryClient.invalidateQueries({
+                  queryKey: ['evo-launch-counts', props.host.id],
+                });
+                await queryClient.invalidateQueries({ queryKey: ['evo-launches', props.host.id] });
+              }
+            }}
+          />
+        </View>
       )}
     />
   );

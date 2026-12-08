@@ -1189,8 +1189,8 @@ export function buildFrameMediaHtml(theme: ViewerTheme, label: string): string {
   const safeScheme = JSON.stringify(theme.colorScheme);
   const safeLabel = JSON.stringify(label);
   return `<!doctype html><html><head><meta charset="utf-8"><style>
-html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;display:flex;align-items:center;justify-content:center;background:${theme.surface0};color-scheme:${theme.colorScheme};}
-video,audio{width:100%;max-height:100%;object-fit:contain;border-radius:6px;background:${theme.surface0};color-scheme:${theme.colorScheme};}
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;display:flex;align-items:center;justify-content:center;background:${theme.surface0};color-scheme:${theme.colorScheme};}
+video,audio{width:100%;max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;background:${theme.surface0};color-scheme:${theme.colorScheme};}
 audio{min-height:54px;}
 </style></head><body><div id="mount" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center"></div><script>
 (function(){
@@ -1290,8 +1290,8 @@ export function buildFrameModelHtml(theme: ViewerTheme, label: string): string {
   const vsSrc = JSON.stringify(MESH_VERTEX_SHADER);
   const fsSrc = JSON.stringify(MESH_FRAGMENT_SHADER);
   return `<!doctype html><html><head><meta charset="utf-8"><style>
-html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:${theme.surface1 || theme.surface0};color-scheme:${theme.colorScheme};}
-canvas{width:100%;height:100%;display:block;touch-action:none;outline:none;}
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;background:${theme.surface1 || theme.surface0};color-scheme:${theme.colorScheme};}
+canvas{width:100%;height:100%;display:block;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;outline:none;}
 </style></head><body><canvas id="c" tabindex="0" role="img"></canvas><script>
 (function(){
   var canvas = document.getElementById('c');

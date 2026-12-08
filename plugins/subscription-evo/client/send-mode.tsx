@@ -56,12 +56,12 @@ export function SendMode({
             style={({ pressed }) => ({
               flex: 1,
               minWidth: 0,
-              minHeight: compact ? 38 : 30,
+              minHeight: compact ? 36 : 30,
               flexDirection: 'row',
-              gap: 5,
+              gap: compact ? 4 : 5,
               alignItems: 'center',
               justifyContent: 'center',
-              paddingHorizontal: 6,
+              paddingHorizontal: compact ? 4 : 6,
               paddingVertical: 5,
               borderRadius: 6,
               opacity: disabled ? 0.5 : 1,
@@ -82,8 +82,9 @@ export function SendMode({
             <Text
               numberOfLines={1}
               style={{
-                fontSize: 13,
-                lineHeight: 18,
+                flexShrink: 1,
+                fontSize: compact ? 12 : 13,
+                lineHeight: compact ? 16 : 18,
                 textAlign: 'center',
                 color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
                 fontWeight: active ? '600' : '400',

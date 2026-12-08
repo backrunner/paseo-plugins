@@ -68,7 +68,13 @@ export interface SecureWriteFormProps {
   onResolved?: () => void;
 }
 
-export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWriteFormProps) {
+export function SecureWriteForm({
+  request,
+  theme,
+  layout,
+  inModal = false,
+  onResolved,
+}: SecureWriteFormProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const submitSecret = useRpc(submitSecretRpc);
@@ -107,6 +113,8 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
   const styles = useMemo(() => {
     const c = theme.colors;
     const monoFont = layout.platform === 'ios' ? 'Menlo' : 'monospace';
+    const inputBg = inModal ? c.surface0 : c.surface1;
+    const controlHeight = layout.compact ? 42 : 36;
     return {
       container: {
         gap: 14,
@@ -115,37 +123,46 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
         gap: 6,
       } satisfies ViewStyle,
       targetTopRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
+        flexDirection: layout.compact ? 'column' : 'row',
+        alignItems: layout.compact ? 'flex-start' : 'flex-start',
         justifyContent: 'space-between',
-        gap: 8,
+        gap: layout.compact ? 6 : 10,
       } satisfies ViewStyle,
       pathGroup: {
         flexDirection: 'row',
-        alignItems: 'center',
+        alignItems: 'flex-start',
         gap: 6,
-        flex: 1,
+        ...(layout.compact ? { alignSelf: 'stretch' } : { flex: 1 }),
         minWidth: 0,
+      } satisfies ViewStyle,
+      pathIconWrap: {
+        marginTop: 2,
+        flexShrink: 0,
       } satisfies ViewStyle,
       pathText: {
         color: c.foreground,
         fontSize: 13,
+        lineHeight: 19,
         fontWeight: '600',
         fontFamily: monoFont,
-        flexShrink: 1,
+        flex: 1,
+        minWidth: 0,
       } satisfies TextStyle,
       subPathText: {
         color: c.foregroundMuted,
         fontSize: 11,
+        lineHeight: 16,
         fontFamily: monoFont,
       } satisfies TextStyle,
       metaBadge: {
         paddingHorizontal: 7,
-        paddingVertical: 2,
+        paddingVertical: 3,
         borderRadius: 6,
         backgroundColor: c.surface2,
         borderWidth: 1,
         borderColor: c.border,
+        flexShrink: 0,
+        alignSelf: 'flex-start',
       } satisfies ViewStyle,
       metaBadgeText: {
         color: c.foregroundMuted,
@@ -165,6 +182,7 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
       bypassText: {
         color: c.foregroundMuted,
         fontSize: 11,
+        lineHeight: 16,
         flex: 1,
       } satisfies TextStyle,
       alertsGroup: {
@@ -227,6 +245,7 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
         flexWrap: 'wrap',
         gap: 6,
         flex: 1,
+        minWidth: 0,
       } satisfies ViewStyle,
       fieldLabel: {
         color: c.foreground,
@@ -237,10 +256,12 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
         color: c.foregroundMuted,
         fontSize: 11,
         fontFamily: monoFont,
+        flexShrink: 1,
       } satisfies TextStyle,
       fieldActionTag: {
         color: c.foregroundMuted,
         fontSize: 11,
+        flexShrink: 0,
       } satisfies TextStyle,
       fieldDescription: {
         color: c.foregroundMuted,
@@ -254,8 +275,10 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
       } satisfies ViewStyle,
       input: {
         flex: 1,
+        minWidth: 0,
+        minHeight: controlHeight,
         color: c.foreground,
-        backgroundColor: c.surface0,
+        backgroundColor: inputBg,
         borderWidth: 1,
         borderColor: c.border,
         borderRadius: 8,
@@ -266,7 +289,7 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
       } satisfies TextStyle,
       multilineInput: {
         color: c.foreground,
-        backgroundColor: c.surface0,
+        backgroundColor: inputBg,
         borderWidth: 1,
         borderColor: c.border,
         borderRadius: 8,
@@ -278,24 +301,27 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
         textAlignVertical: 'top',
       } satisfies TextStyle,
       revealBtn: {
-        width: layout.compact ? 40 : 36,
-        height: layout.compact ? 40 : 36,
+        width: controlHeight,
+        height: controlHeight,
         borderRadius: 8,
         backgroundColor: c.surface1,
         borderWidth: 1,
         borderColor: c.border,
         alignItems: 'center',
         justifyContent: 'center',
+        flexShrink: 0,
       } satisfies ViewStyle,
       templateToggle: {
         flexDirection: 'row',
         alignItems: 'center',
         gap: 5,
+        minHeight: layout.compact ? 36 : 28,
+        paddingVertical: 4,
       } satisfies ViewStyle,
       templateBox: {
         padding: 10,
         borderRadius: 8,
-        backgroundColor: c.surface0,
+        backgroundColor: inputBg,
         borderWidth: 1,
         borderColor: c.border,
       } satisfies ViewStyle,
@@ -309,6 +335,7 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
         flexDirection: 'row',
         alignItems: 'center',
         gap: 9,
+        minHeight: layout.compact ? 44 : 38,
         paddingHorizontal: 10,
         paddingVertical: 9,
         borderRadius: 8,
@@ -323,6 +350,7 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
         borderWidth: 1.5,
         alignItems: 'center',
         justifyContent: 'center',
+        flexShrink: 0,
       } satisfies ViewStyle,
       checkboxLabel: {
         flex: 1,
@@ -336,11 +364,11 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
         lineHeight: 16,
       } satisfies TextStyle,
       footer: {
-        flexDirection: 'row',
-        alignItems: 'center',
+        flexDirection: layout.compact ? 'column' : 'row',
+        alignItems: layout.compact ? 'stretch' : 'center',
         justifyContent: 'space-between',
         gap: 10,
-        paddingTop: 4,
+        paddingTop: layout.compact ? 6 : 4,
       } satisfies ViewStyle,
       countdownRow: {
         flexDirection: 'row',
@@ -358,13 +386,15 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
       } satisfies ViewStyle,
       declineBtn: {
         paddingHorizontal: 13,
-        paddingVertical: 8,
+        paddingVertical: layout.compact ? 10 : 8,
+        minHeight: layout.compact ? 44 : 36,
         borderRadius: 8,
         backgroundColor: c.surface2,
         borderWidth: 1,
         borderColor: c.border,
         alignItems: 'center',
         justifyContent: 'center',
+        ...(layout.compact ? { flex: 1 } : {}),
       } satisfies ViewStyle,
       declineBtnText: {
         color: c.foreground,
@@ -373,13 +403,15 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
       } satisfies TextStyle,
       submitBtn: {
         paddingHorizontal: 14,
-        paddingVertical: 8,
+        paddingVertical: layout.compact ? 10 : 8,
+        minHeight: layout.compact ? 44 : 36,
         borderRadius: 8,
         backgroundColor: c.accent,
         alignItems: 'center',
         justifyContent: 'center',
         flexDirection: 'row',
         gap: 6,
+        ...(layout.compact ? { flex: 1 } : {}),
       } satisfies ViewStyle,
       submitBtnText: {
         color: c.accentForeground,
@@ -387,7 +419,7 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
         fontWeight: '600',
       } satisfies TextStyle,
     };
-  }, [theme, layout.compact, layout.platform]);
+  }, [theme, layout.compact, layout.platform, inModal]);
 
   const actionLabel = !request.fileExists
     ? t('actionCreate')
@@ -491,8 +523,10 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
       <View style={styles.targetHeader}>
         <View style={styles.targetTopRow}>
           <View style={styles.pathGroup}>
-            <Icon name="FileText" size={15} color={theme.colors.foregroundMuted} />
-            <Text selectable numberOfLines={2} style={styles.pathText}>
+            <View style={styles.pathIconWrap}>
+              <Icon name="FileText" size={15} color={theme.colors.foregroundMuted} />
+            </View>
+            <Text selectable numberOfLines={layout.compact ? 3 : 2} style={styles.pathText}>
               {request.displayPath}
             </Text>
           </View>
@@ -576,6 +610,12 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
             preview.key !== '(file content)';
           const actionHint = preview ? t(previewActionKey(preview.action)) : null;
 
+          const actionTagText = isOptional
+            ? t('fieldOptional')
+            : request.mode === 'dotenv' || request.mode === 'json'
+              ? (actionHint ?? '')
+              : '';
+
           return (
             <View key={field.id} style={styles.fieldGroup}>
               <View style={styles.fieldHeader}>
@@ -583,13 +623,7 @@ export function SecureWriteForm({ request, theme, layout, onResolved }: SecureWr
                   <Text style={styles.fieldLabel}>{field.label}</Text>
                   {showKeyTag ? <Text style={styles.fieldKeyTag}>{preview.key}</Text> : null}
                 </View>
-                <Text style={styles.fieldActionTag}>
-                  {isOptional
-                    ? t('fieldOptional')
-                    : request.mode === 'dotenv' || request.mode === 'json'
-                      ? (actionHint ?? '')
-                      : ''}
-                </Text>
+                {actionTagText ? <Text style={styles.fieldActionTag}>{actionTagText}</Text> : null}
               </View>
 
               {field.description ? (
@@ -806,7 +840,12 @@ export function SecureWriteModalHost({
         }
       }}
     >
-      <Modal.Content>
+      <Modal.Content
+        contentContainerStyle={{
+          padding: layout.compact ? 16 : 24,
+          gap: 14,
+        }}
+      >
         <SecureWriteForm
           key={request.requestId}
           request={request}

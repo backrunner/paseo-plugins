@@ -1,6 +1,7 @@
 import type { PluginFile, PluginFilePanelProps } from '@getpaseo/plugin/client';
+import * as PaseoUI from '@getpaseo/plugin/client/ui';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Platform, Pressable, ScrollView, Text, View } from 'react-native';
+import { Platform, Pressable, ScrollView as RNScrollView, Text, View } from 'react-native';
 import {
   formatBytes,
   formatCount,
@@ -24,6 +25,13 @@ import {
 export function MediaPanel(props: PluginFilePanelProps) {
   // A different file gets an entirely new player, controls and read lifecycle.
   return <FilePreview key={props.file.path} {...props} />;
+}
+
+function getHostScrollView(): typeof RNScrollView {
+  const candidate = (PaseoUI as Record<string, unknown>).ScrollView;
+  return typeof candidate === 'function' || (typeof candidate === 'object' && candidate !== null)
+    ? (candidate as typeof RNScrollView)
+    : RNScrollView;
 }
 
 function resolveViewerTheme(colors: PluginFilePanelProps['theme']['colors']): ViewerTheme {
@@ -81,7 +89,15 @@ function FilePreview({ file, theme, layout }: PluginFilePanelProps) {
       }}
     >
       {heading ? (
-        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', gap: 12 }}>
+        <View
+          style={{
+            flex: 1,
+            justifyContent: 'center',
+            alignItems: 'center',
+            gap: 12,
+            paddingHorizontal: 16,
+          }}
+        >
           <Text accessibilityRole="alert" style={{ color: colors.foreground, textAlign: 'center' }}>
             {heading}
           </Text>
@@ -91,7 +107,13 @@ function FilePreview({ file, theme, layout }: PluginFilePanelProps) {
             </Text>
           )}
           {canPreview && (
-            <Action title={t('retry')} colors={colors} onPress={() => setAttempt((n) => n + 1)} />
+            <Action
+              title={t('retry')}
+              colors={colors}
+              compact={layout.compact}
+              bordered
+              onPress={() => setAttempt((n) => n + 1)}
+            />
           )}
         </View>
       ) : state.status === 'ready' && format && format[0] !== 'model' ? (
@@ -102,6 +124,7 @@ function FilePreview({ file, theme, layout }: PluginFilePanelProps) {
           name={file.name}
           size={file.size}
           theme={theme}
+          compact={layout.compact}
         />
       ) : state.status === 'ready-bytes' && format && format[0] !== 'model' ? (
         <Playback
@@ -111,6 +134,7 @@ function FilePreview({ file, theme, layout }: PluginFilePanelProps) {
           name={file.name}
           size={file.size}
           theme={theme}
+          compact={layout.compact}
         />
       ) : state.status === 'ready-bytes' && format && format[0] === 'model' ? (
         <ModelPreview
@@ -120,6 +144,7 @@ function FilePreview({ file, theme, layout }: PluginFilePanelProps) {
           name={file.name}
           size={file.size}
           theme={theme}
+          compact={layout.compact}
           transport={transport}
           onRetry={() => setAttempt((n) => n + 1)}
         />
@@ -137,6 +162,8 @@ function Action({
   title,
   label = title,
   colors,
+  compact = false,
+  bordered = false,
   onPress,
   selected,
   disabled,
@@ -144,10 +171,14 @@ function Action({
   title: string;
   label?: string;
   colors: Colors;
+  compact?: boolean;
+  bordered?: boolean;
   onPress(): void;
   selected?: boolean;
   disabled?: boolean;
 }) {
+  const showSurface = bordered || compact;
+  const borderColor = selected ? colors.accent : (colors.border ?? colors.surface2);
   return (
     <Pressable
       accessibilityRole="button"
@@ -156,14 +187,27 @@ function Action({
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => ({
-        paddingVertical: 7,
-        paddingHorizontal: 10,
-        borderRadius: 4,
-        backgroundColor: selected || pressed ? colors.surface2 : 'transparent',
+        minHeight: compact ? 38 : 30,
+        paddingVertical: compact ? 8 : 6,
+        paddingHorizontal: compact ? 12 : 10,
+        borderRadius: 6,
+        justifyContent: 'center',
+        alignItems: 'center',
+        flexShrink: 0,
+        backgroundColor:
+          selected || pressed ? colors.surface2 : showSurface ? colors.surface1 : 'transparent',
+        ...(showSurface ? { borderWidth: 1, borderColor } : {}),
         opacity: disabled ? 0.5 : 1,
       })}
     >
-      <Text style={{ color: selected ? colors.accent : colors.foreground, fontSize: 13 }}>
+      <Text
+        numberOfLines={1}
+        style={{
+          color: selected ? colors.accent : colors.foreground,
+          fontSize: 13,
+          fontWeight: selected ? '600' : '400',
+        }}
+      >
         {label}
       </Text>
     </Pressable>
@@ -176,15 +220,18 @@ function Playback({
   name,
   size,
   theme,
+  compact,
 }: {
   source: { mode: 'url'; url: string } | { mode: 'bytes'; bytes: Uint8Array };
   format: readonly [Exclude<MediaKind, 'model'>, string];
   name: string;
   size: number;
   theme: PluginFilePanelProps['theme'];
+  compact: boolean;
 }) {
   const t = useCopy(),
     colors = theme.colors;
+  const HostScrollView = getHostScrollView();
   const [loop, setLoop] = useState(false),
     [rate, setRate] = useState(1),
     [failed, setFailed] = useState(false);
@@ -194,11 +241,60 @@ function Playback({
   const viewerTheme = useMemo(() => resolveViewerTheme(colors), [colors]);
   const handleError = useCallback(() => setFailed(true), []);
 
+  const controls = (
+    <>
+      <Action
+        title={t('back')}
+        label="−10 s"
+        colors={colors}
+        compact={compact}
+        disabled={!info || failed}
+        onPress={() => controlsRef.current?.seek(-10)}
+      />
+      <Action
+        title={t('forward')}
+        label="+10 s"
+        colors={colors}
+        compact={compact}
+        disabled={!info || failed}
+        onPress={() => controlsRef.current?.seek(10)}
+      />
+      <Action
+        title={t('loop')}
+        colors={colors}
+        compact={compact}
+        selected={loop}
+        onPress={() => setLoop((v) => !v)}
+      />
+      <Action
+        title={`${t('speed')} ${rate}×`}
+        label={`${rate}×`}
+        colors={colors}
+        compact={compact}
+        onPress={() => setRate(speeds[(speeds.indexOf(rate) + 1) % speeds.length])}
+      />
+    </>
+  );
+
+  const meta = (
+    <>
+      {!info && !failed && (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t('loadingPlayer')}</Text>
+      )}
+      {!!info?.width && (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          {info.width} × {info.height}
+        </Text>
+      )}
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{formatBytes(size)}</Text>
+    </>
+  );
+
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
       <View style={{ flex: 1, minHeight: 90, justifyContent: 'center', gap: 12 }}>
         {failed ? (
-          <View style={{ gap: 12, alignItems: 'center' }}>
+          <View style={{ gap: 12, alignItems: 'center', paddingHorizontal: 16 }}>
             <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>
               {t('decodeError')}
             </Text>
@@ -208,6 +304,8 @@ function Playback({
             <Action
               title={t('retry')}
               colors={colors}
+              compact={compact}
+              bordered
               onPress={() => {
                 setFailed(false);
                 setInfo(undefined);
@@ -243,66 +341,62 @@ function Playback({
           />
         )}
       </View>
-      <ScrollView
-        style={{ flexGrow: 0 }}
-        contentContainerStyle={{
-          flexDirection: 'row',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 8,
-        }}
-      >
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, alignItems: 'center' }}>
-          <Action
-            title={t('back')}
-            label="−10 s"
-            colors={colors}
-            disabled={!info || failed}
-            onPress={() => controlsRef.current?.seek(-10)}
-          />
-          <Action
-            title={t('forward')}
-            label="+10 s"
-            colors={colors}
-            disabled={!info || failed}
-            onPress={() => controlsRef.current?.seek(10)}
-          />
-          <Action
-            title={t('loop')}
-            colors={colors}
-            selected={loop}
-            onPress={() => setLoop((v) => !v)}
-          />
-          <Action
-            title={`${t('speed')} ${rate}×`}
-            label={`${rate}×`}
-            colors={colors}
-            onPress={() => setRate(speeds[(speeds.indexOf(rate) + 1) % speeds.length])}
-          />
+      {compact ? (
+        <View
+          style={{
+            gap: 8,
+            paddingTop: 8,
+            borderTopWidth: 1,
+            borderTopColor: colors.border ?? colors.surface2,
+          }}
+        >
+          <HostScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={{ flexGrow: 0 }}
+            contentContainerStyle={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}
+          >
+            {controls}
+          </HostScrollView>
+          <View
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              gap: 12,
+              alignItems: 'center',
+              paddingHorizontal: 2,
+            }}
+          >
+            {meta}
+          </View>
         </View>
+      ) : (
         <View
           style={{
             flexDirection: 'row',
-            gap: 16,
+            flexWrap: 'wrap',
             alignItems: 'center',
-            paddingHorizontal: 10,
-            paddingVertical: 7,
+            justifyContent: 'space-between',
+            gap: 8,
           }}
         >
-          {!info && !failed && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-              {t('loadingPlayer')}
-            </Text>
-          )}
-          {!!info?.width && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-              {info.width} × {info.height}
-            </Text>
-          )}
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{formatBytes(size)}</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, alignItems: 'center' }}>
+            {controls}
+          </View>
+          <View
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              gap: 16,
+              alignItems: 'center',
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+            }}
+          >
+            {meta}
+          </View>
         </View>
-      </ScrollView>
+      )}
     </View>
   );
 }
@@ -313,6 +407,7 @@ function ModelPreview({
   name,
   size,
   theme,
+  compact,
   transport,
   onRetry,
 }: {
@@ -321,11 +416,13 @@ function ModelPreview({
   name: string;
   size: number;
   theme: PluginFilePanelProps['theme'];
+  compact: boolean;
   transport: PreviewTransport;
   onRetry(): void;
 }) {
   const t = useCopy(),
     colors = theme.colors;
+  const HostScrollView = getHostScrollView();
   const [wireframe, setWireframe] = useState(false);
   const [showGrid, setShowGrid] = useState(true);
   const [autoRotate, setAutoRotate] = useState(false);
@@ -373,18 +470,84 @@ function ModelPreview({
     : null;
   const skippedTextures = Boolean(scene?.warnings.includes('external-textures-skipped'));
 
+  const controls = (
+    <>
+      <Action
+        title={t('resetView')}
+        colors={colors}
+        compact={compact}
+        disabled={!ready || Boolean(errorDetail)}
+        onPress={() => controlsRef.current?.resetView()}
+      />
+      {hasTriangles && (
+        <Action
+          title={t('wireframe')}
+          colors={colors}
+          compact={compact}
+          selected={wireframe}
+          disabled={!ready || Boolean(errorDetail)}
+          onPress={() => setWireframe((v) => !v)}
+        />
+      )}
+      <Action
+        title={t('grid')}
+        colors={colors}
+        compact={compact}
+        selected={showGrid}
+        disabled={!ready || Boolean(errorDetail)}
+        onPress={() => setShowGrid((v) => !v)}
+      />
+      <Action
+        title={t('autoRotate')}
+        colors={colors}
+        compact={compact}
+        selected={autoRotate}
+        disabled={!ready || Boolean(errorDetail)}
+        onPress={() => setAutoRotate((v) => !v)}
+      />
+    </>
+  );
+
+  const meta = (
+    <>
+      {!ready && !errorDetail && (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t('loadingModel')}</Text>
+      )}
+      {skippedTextures && (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          {t('modelExternalTextures')}
+        </Text>
+      )}
+      {geometryLabel && (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{geometryLabel}</Text>
+      )}
+      {scene && scene.stats.meshes > 1 && (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          {t('meshes', { count: scene.stats.meshes })}
+        </Text>
+      )}
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{formatBytes(size)}</Text>
+    </>
+  );
+
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
       <View style={{ flex: 1, minHeight: 160, justifyContent: 'center', gap: 12 }}>
         {errorDetail || !scene ? (
-          <View style={{ gap: 12, alignItems: 'center' }}>
+          <View style={{ gap: 12, alignItems: 'center', paddingHorizontal: 16 }}>
             <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>
               {t('modelError')}
             </Text>
             <Text style={{ color: colors.foregroundMuted, textAlign: 'center', maxWidth: 540 }}>
               {errorDetail ?? t('modelDetail')}
             </Text>
-            <Action title={t('retry')} colors={colors} onPress={onRetry} />
+            <Action
+              title={t('retry')}
+              colors={colors}
+              compact={compact}
+              bordered
+              onPress={onRetry}
+            />
           </View>
         ) : transport === 'web' ? (
           <WebModelViewer
@@ -412,76 +575,62 @@ function ModelPreview({
           />
         )}
       </View>
-      <ScrollView
-        style={{ flexGrow: 0 }}
-        contentContainerStyle={{
-          flexDirection: 'row',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 8,
-        }}
-      >
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, alignItems: 'center' }}>
-          <Action
-            title={t('resetView')}
-            colors={colors}
-            disabled={!ready || Boolean(errorDetail)}
-            onPress={() => controlsRef.current?.resetView()}
-          />
-          {hasTriangles && (
-            <Action
-              title={t('wireframe')}
-              colors={colors}
-              selected={wireframe}
-              disabled={!ready || Boolean(errorDetail)}
-              onPress={() => setWireframe((v) => !v)}
-            />
-          )}
-          <Action
-            title={t('grid')}
-            colors={colors}
-            selected={showGrid}
-            disabled={!ready || Boolean(errorDetail)}
-            onPress={() => setShowGrid((v) => !v)}
-          />
-          <Action
-            title={t('autoRotate')}
-            colors={colors}
-            selected={autoRotate}
-            disabled={!ready || Boolean(errorDetail)}
-            onPress={() => setAutoRotate((v) => !v)}
-          />
+      {compact ? (
+        <View
+          style={{
+            gap: 8,
+            paddingTop: 8,
+            borderTopWidth: 1,
+            borderTopColor: colors.border ?? colors.surface2,
+          }}
+        >
+          <HostScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={{ flexGrow: 0 }}
+            contentContainerStyle={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}
+          >
+            {controls}
+          </HostScrollView>
+          <View
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              gap: 12,
+              alignItems: 'center',
+              paddingHorizontal: 2,
+            }}
+          >
+            {meta}
+          </View>
         </View>
+      ) : (
         <View
           style={{
             flexDirection: 'row',
             flexWrap: 'wrap',
-            gap: 16,
             alignItems: 'center',
-            paddingHorizontal: 10,
-            paddingVertical: 7,
+            justifyContent: 'space-between',
+            gap: 8,
           }}
         >
-          {!ready && !errorDetail && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t('loadingModel')}</Text>
-          )}
-          {skippedTextures && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-              {t('modelExternalTextures')}
-            </Text>
-          )}
-          {geometryLabel && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{geometryLabel}</Text>
-          )}
-          {scene && scene.stats.meshes > 1 && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-              {t('meshes', { count: scene.stats.meshes })}
-            </Text>
-          )}
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{formatBytes(size)}</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, alignItems: 'center' }}>
+            {controls}
+          </View>
+          <View
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              gap: 16,
+              alignItems: 'center',
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+            }}
+          >
+            {meta}
+          </View>
         </View>
-      </ScrollView>
+      )}
     </View>
   );
 }

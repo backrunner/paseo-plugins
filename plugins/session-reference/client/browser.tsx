@@ -201,7 +201,7 @@ export function SessionReferenceBrowser({
             alignItems: 'center',
             gap: 8,
             paddingHorizontal: 12,
-            minHeight: 38,
+            minHeight: compact ? 42 : 38,
             borderRadius: 8,
             borderWidth: 1,
             borderColor: colors.border,
@@ -217,9 +217,10 @@ export function SessionReferenceBrowser({
             accessibilityLabel={t('search')}
             style={{
               flex: 1,
+              minWidth: 0,
               color: colors.foreground,
               fontSize: 14,
-              paddingVertical: 8,
+              paddingVertical: compact ? 9 : 8,
             }}
           />
           {query.length > 0 && (
@@ -246,12 +247,14 @@ export function SessionReferenceBrowser({
               <FilterChip
                 label={t('scopeWorkspace')}
                 selected={scope === 'workspace'}
+                compact={compact}
                 colors={colors}
                 onPress={() => setScope('workspace')}
               />
               <FilterChip
                 label={t('scopeAll')}
                 selected={scope === 'all'}
+                compact={compact}
                 colors={colors}
                 onPress={() => setScope('all')}
               />
@@ -261,6 +264,7 @@ export function SessionReferenceBrowser({
             label={t('includeArchived')}
             icon="Archive"
             selected={includeArchived}
+            compact={compact}
             colors={colors}
             onPress={() => setIncludeArchived((v) => !v)}
           />
@@ -290,6 +294,7 @@ export function SessionReferenceBrowser({
           </Text>
           <SmallButton
             label={t('retry')}
+            compact={compact}
             colors={colors}
             onPress={() => void sessionsQuery.refetch()}
           />
@@ -304,6 +309,7 @@ export function SessionReferenceBrowser({
           {hasWorkspaceScope && scope === 'workspace' && (
             <SmallButton
               label={t('showAllWorkspaces')}
+              compact={compact}
               colors={colors}
               onPress={() => setScope('all')}
             />
@@ -312,7 +318,9 @@ export function SessionReferenceBrowser({
       ) : (
         <FlatList
           style={{ flex: 1, minHeight: 0 }}
-          contentContainerStyle={{ padding: pad, gap: 10 }}
+          contentContainerStyle={{ padding: pad, paddingBottom: compact ? 24 : 20, gap: 10 }}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
           data={items}
           keyExtractor={(item) => item.agentId}
           renderItem={({ item }) => {
@@ -343,7 +351,7 @@ export function SessionReferenceBrowser({
                 >
                   <View
                     style={{
-                      flex: 1,
+                      ...(compact ? {} : { flex: 1 }),
                       minWidth: 0,
                       flexDirection: 'row',
                       gap: 10,
@@ -359,6 +367,7 @@ export function SessionReferenceBrowser({
                         alignItems: 'center',
                         justifyContent: 'center',
                         marginTop: 1,
+                        flexShrink: 0,
                       }}
                     >
                       {hasProviderIcon ? (
@@ -368,19 +377,34 @@ export function SessionReferenceBrowser({
                       )}
                     </View>
                     <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: compact ? 'flex-start' : 'center',
+                          gap: 6,
+                        }}
+                      >
                         <Text
-                          numberOfLines={1}
+                          numberOfLines={compact ? 2 : 1}
                           style={{
-                            flexShrink: 1,
+                            flex: 1,
+                            minWidth: 0,
                             color: colors.foreground,
                             fontSize: 14,
+                            lineHeight: 20,
                             fontWeight: '600',
                           }}
                         >
                           {item.title || t('untitled')}
                         </Text>
-                        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                        <Text
+                          style={{
+                            flexShrink: 0,
+                            color: colors.foregroundMuted,
+                            fontSize: 12,
+                            lineHeight: 20,
+                          }}
+                        >
                           {item.identifier}
                         </Text>
                       </View>
@@ -389,19 +413,19 @@ export function SessionReferenceBrowser({
                           flexDirection: 'row',
                           flexWrap: 'wrap',
                           alignItems: 'center',
-                          gap: 8,
+                          gap: compact ? 6 : 8,
                         }}
                       >
                         <Text
                           numberOfLines={1}
-                          style={{ color: colors.foregroundMuted, fontSize: 12 }}
+                          style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12 }}
                         >
                           {place}
                         </Text>
                         {item.model && (
                           <Text
                             numberOfLines={1}
-                            style={{ color: colors.foregroundMuted, fontSize: 12 }}
+                            style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12 }}
                           >
                             {item.model}
                           </Text>
@@ -432,14 +456,24 @@ export function SessionReferenceBrowser({
                   <View
                     style={{
                       flexDirection: 'row',
+                      flexWrap: 'wrap',
                       alignItems: 'center',
                       justifyContent: compact ? 'flex-end' : 'flex-start',
                       gap: 8,
+                      ...(compact
+                        ? {
+                            borderTopWidth: 1,
+                            borderTopColor: colors.border,
+                            paddingTop: 10,
+                          }
+                        : { flexShrink: 0 }),
                     }}
                   >
                     <SmallButton
                       label={isExpanded ? t('hidePreview') : t('preview')}
                       icon={isExpanded ? 'ChevronUp' : 'Eye'}
+                      compact={compact}
+                      fill={compact}
                       colors={colors}
                       onPress={() =>
                         setExpandedId((curr) => (curr === item.agentId ? null : item.agentId))
@@ -454,6 +488,8 @@ export function SessionReferenceBrowser({
                         primary={!isAttached}
                         selected={isAttached}
                         disabled={isPending}
+                        compact={compact}
+                        fill={compact}
                         colors={colors}
                         onPress={() => void handleToggleAttach(item)}
                       />
@@ -461,6 +497,8 @@ export function SessionReferenceBrowser({
                       <SmallButton
                         label={t('openConversation')}
                         icon="ExternalLink"
+                        compact={compact}
+                        fill={compact}
                         colors={colors}
                         onPress={() =>
                           navigation.openAgent({ agentId: item.agentId, focusHost: true })
@@ -494,21 +532,31 @@ export function SessionReferenceBrowser({
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'space-between',
-            gap: 12,
+            gap: 10,
             paddingHorizontal: pad,
-            paddingVertical: 12,
+            paddingVertical: compact ? 12 : 12,
             borderTopWidth: 1,
             borderTopColor: colors.border,
             backgroundColor: colors.surface1,
           }}
         >
-          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: '500' }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              color: colors.foreground,
+              fontSize: 13,
+              fontWeight: '500',
+            }}
+          >
             {t('attachedSummary', { count: attachedCount })}
           </Text>
           <SmallButton
             label={t('returnToChat')}
             icon="ArrowRight"
             primary
+            compact={compact}
             colors={colors}
             onPress={handleReturnToComposer}
           />
@@ -524,12 +572,14 @@ function FilterChip({
   label,
   icon,
   selected,
+  compact,
   colors,
   onPress,
 }: {
   label: string;
   icon?: string;
   selected: boolean;
+  compact: boolean;
   colors: Colors;
   onPress(): void;
 }) {
@@ -542,8 +592,9 @@ function FilterChip({
         flexDirection: 'row',
         alignItems: 'center',
         gap: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 6,
+        minHeight: compact ? 34 : 28,
+        paddingHorizontal: compact ? 12 : 10,
+        paddingVertical: compact ? 7 : 6,
         borderRadius: 999,
         borderWidth: 1,
         borderColor: selected ? colors.accent : colors.border,
@@ -587,6 +638,8 @@ function SmallButton({
   primary,
   selected,
   disabled,
+  compact = false,
+  fill = false,
   colors,
   onPress,
 }: {
@@ -595,6 +648,8 @@ function SmallButton({
   primary?: boolean;
   selected?: boolean;
   disabled?: boolean;
+  compact?: boolean;
+  fill?: boolean;
   colors: Colors;
   onPress(): void;
 }) {
@@ -609,9 +664,11 @@ function SmallButton({
       style={({ pressed }) => ({
         flexDirection: 'row',
         alignItems: 'center',
+        justifyContent: 'center',
         gap: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 7,
+        minHeight: compact ? 38 : 30,
+        paddingHorizontal: compact ? 12 : 10,
+        paddingVertical: compact ? 8 : 7,
         borderRadius: 6,
         borderWidth: primary ? 0 : 1,
         borderColor: selected ? colors.accent : colors.border,
@@ -621,10 +678,13 @@ function SmallButton({
             ? colors.surface2
             : colors.surface0,
         opacity: disabled ? 0.55 : pressed ? 0.85 : 1,
+        ...(fill ? { flex: 1, minWidth: 104 } : { flexShrink: 0 }),
       })}
     >
       {icon && <Icon name={icon} size={13} color={fg} />}
-      <Text style={{ color: fg, fontSize: 12, fontWeight: '600' }}>{label}</Text>
+      <Text numberOfLines={1} style={{ flexShrink: 1, color: fg, fontSize: 12, fontWeight: '600' }}>
+        {label}
+      </Text>
     </Pressable>
   );
 }

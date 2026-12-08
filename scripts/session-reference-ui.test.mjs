@@ -226,3 +226,165 @@ test('older hosts without 0.18/0.19 composer or screen APIs still register attac
   assert.equal(registered, false);
   i18n.dispose();
 });
+
+test('browser screen avoids Yoga column flex:1 collapse in compact mobile mode', async () => {
+  const source = fileURLToPath(new URL('../plugins/session-reference', import.meta.url));
+  const require = createRequire(resolve(source, 'package.json'));
+  const React = createRequire(import.meta.url)('react');
+  const TestRenderer = createRequire(import.meta.url)('react-test-renderer');
+  const { act } = TestRenderer;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const query = require('@tanstack/react-query');
+  const queryClient = new query.QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  });
+  const host = require('@getpaseo/plugin/client/host');
+  const i18n = new host.PluginTranslationRuntime({
+    getLocale: () => 'zh-CN',
+    subscribe: () => () => {},
+  });
+  const code = await compileClient(source);
+
+  const View = (props) => React.createElement('View', props, props.children);
+  const Text = (props) => React.createElement('Text', props, props.children);
+  const Pressable = (props) => React.createElement('Pressable', props, props.children);
+
+  const mockUi = {
+    Combobox: () => null,
+    Icon: (props) => React.createElement('Icon', props),
+    ProviderIcon: (props) => React.createElement('ProviderIcon', props),
+    ScrollView: (props) => React.createElement('ScrollView', props, props.children),
+    TextInput: (props) => React.createElement('TextInput', props),
+    FlatList: ({ data = [], renderItem, keyExtractor, ...rest }) =>
+      React.createElement(
+        'FlatList',
+        rest,
+        data.map((item, index) =>
+          React.createElement(
+            React.Fragment,
+            { key: keyExtractor ? keyExtractor(item, index) : String(index) },
+            renderItem({ item, index }),
+          ),
+        ),
+      ),
+    useToast: () => ({ show() {}, error() {} }),
+  };
+
+  const mockClient = {
+    defineTranslations: require('@getpaseo/plugin/client').defineTranslations,
+    useTranslation: (defs) => ({
+      locale: 'zh-CN',
+      t: (key, vars) => i18n.t(defs, key, vars),
+    }),
+    useComposers: () => [],
+    useRpc: () => async () => ({
+      items: [
+        {
+          agentId: 's-1',
+          identifier: '#a1b2c3',
+          title: '移动端布局检查会话',
+          provider: 'codex',
+          model: 'gpt-5.4-codex',
+          workspaceName: 'paseo-plugins',
+          cwd: '/repo/paseo-plugins',
+          status: 'idle',
+          archived: false,
+          updatedAt: new Date().toISOString(),
+          lastUserMessageAt: new Date().toISOString(),
+        },
+      ],
+    }),
+  };
+
+  const customRequire = (specifier) => {
+    if (specifier === 'react') return React;
+    if (specifier === 'react/jsx-runtime') return require('react/jsx-runtime');
+    if (specifier === '@tanstack/react-query') return query;
+    if (specifier === '@getpaseo/plugin/client') return mockClient;
+    if (specifier === '@getpaseo/plugin/client/ui') return mockUi;
+    if (specifier === 'react-native') return { Pressable, Text, View };
+    return require(specifier);
+  };
+
+  const contribute = new Function(
+    'require',
+    `const module={exports:{}}; ${code}; return module.exports.default;`,
+  )(customRequire);
+
+  const screens = [];
+  const cleanup = contribute({
+    i18n,
+    addAttachmentSource: () => () => {},
+    addComposerItem: () => () => {},
+    addScreen: (s) => {
+      screens.push(s);
+      return () => {};
+    },
+    addCommandCenterItem: () => () => {},
+    addSlashCommand: () => () => {},
+  });
+
+  const Browser = screens[0].Component;
+  const theme = {
+    colors: {
+      surface0: '#111',
+      surface1: '#1a1a1a',
+      surface2: '#242424',
+      border: '#333',
+      foreground: '#fff',
+      foregroundMuted: '#999',
+      accent: '#3b82f6',
+      accentForeground: '#fff',
+      statusWarning: '#f59e0b',
+      statusDanger: '#ef4444',
+    },
+  };
+
+  let renderer;
+  try {
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(
+          query.QueryClientProvider,
+          { client: queryClient },
+          React.createElement(Browser, {
+            theme,
+            host: { id: 'h1', label: 'Local' },
+            layout: { compact: true, platform: 'ios' },
+            params: { workspaceId: 'ws-1', cwd: '/repo/paseo-plugins' },
+          }),
+        ),
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const list = renderer.root.findByType('FlatList');
+    assert.equal(list.props.keyboardShouldPersistTaps, 'handled');
+
+    const compactCardRows = renderer.root
+      .findAllByType('View')
+      .filter((v) => v.props.style?.flexDirection === 'column' && v.props.style?.padding === 12);
+    assert.equal(compactCardRows.length, 1);
+    for (const child of compactCardRows[0].children) {
+      if (typeof child === 'object' && child?.props?.style) {
+        assert.notEqual(
+          child.props.style.flex,
+          1,
+          'Compact session card column child must not set flex:1 (collapses height in RN Yoga)',
+        );
+      }
+    }
+  } finally {
+    if (renderer) {
+      await act(async () => {
+        renderer.unmount();
+      });
+    }
+    cleanup();
+    queryClient.clear();
+    i18n.dispose();
+  }
+});

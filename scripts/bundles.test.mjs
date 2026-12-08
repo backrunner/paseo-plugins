@@ -633,11 +633,17 @@ test('client bundle uses native themed controls in wide/compact and light/dark s
         assert.deepEqual([...f.slash.keys()], ['evo-queue', 'evo-send', 'evo-retry', 'evo-goal']);
         for (const text of f.renderer.root.findAllByType('Text'))
           assert.ok(text.props.style?.color, 'Every text uses theme color');
+        const popScrollViews = f.renderer.root.findAllByType('ScrollView');
         assert.equal(
-          f.renderer.root.findAllByType('ScrollView').length,
-          0,
-          'Host owns popup scrolling',
+          popScrollViews.length,
+          1,
+          'Popover owns its ScrollView inside Paseo raw bounded canvas',
         );
+        assert.ok(
+          (popScrollViews[0].props.contentContainerStyle?.paddingHorizontal ?? 0) >= 12,
+          'Popover ScrollView provides horizontal inset padding',
+        );
+        assert.equal(popScrollViews[0].props.keyboardShouldPersistTaps, 'handled');
         assert.equal(
           f.renderer.root
             .findAllByType('TextInput')
@@ -1216,7 +1222,11 @@ test('After quota follows the conversation subscription without a subscription p
         await f.press(locale === 'zh-CN' ? '额度恢复' : 'After quota');
         for (const text of f.renderer.root.findAllByType('Text'))
           assert.ok(text.props.style?.color, 'Every After quota text uses theme color');
-        assert.equal(f.renderer.root.findAllByType('ScrollView').length, 0);
+        assert.equal(
+          f.renderer.root.findAllByType('ScrollView').length,
+          1,
+          'Popover keeps a single ScrollView in After quota mode',
+        );
         assert.equal(f.renderer.root.findAllByType('SettingsSwitch').length, 0);
         assert.equal(
           buttons(f).some((label) => label === 'Quota subscription' || label === '订阅额度'),

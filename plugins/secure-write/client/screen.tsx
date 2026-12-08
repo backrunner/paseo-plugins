@@ -33,6 +33,9 @@ export function createPromptScreen(store: SecureWriteClientStore) {
         } satisfies ViewStyle,
         content: {
           padding: layout.compact ? 16 : 24,
+          paddingBottom: layout.compact ? 28 : 24,
+        } satisfies ViewStyle,
+        column: {
           gap: 16,
           maxWidth: 720,
           width: '100%',
@@ -66,7 +69,10 @@ export function createPromptScreen(store: SecureWriteClientStore) {
         } satisfies ViewStyle,
         tabChip: {
           paddingHorizontal: 10,
-          paddingVertical: 6,
+          paddingVertical: layout.compact ? 8 : 6,
+          minHeight: layout.compact ? 36 : 30,
+          maxWidth: '100%',
+          justifyContent: 'center',
           borderRadius: 8,
           borderWidth: 1,
         } satisfies ViewStyle,
@@ -84,59 +90,66 @@ export function createPromptScreen(store: SecureWriteClientStore) {
 
     return (
       <View style={styles.screen}>
-        <ScrollView contentContainerStyle={styles.content}>
-          {!activeRequest ? (
-            <View style={styles.emptyCard}>
-              <Icon name="ShieldCheck" size={28} color={theme.colors.foregroundMuted} />
-              <Text style={styles.emptyTitle}>{t('screenEmptyTitle')}</Text>
-              <Text style={styles.emptyBody}>{t('screenEmptyBody')}</Text>
-            </View>
-          ) : (
-            <>
-              {snap.requests.length > 1 ? (
-                <View style={{ gap: 8 }}>
-                  <Text style={styles.countLabel}>
-                    {t('screenPendingCount', { count: snap.requests.length })}
-                  </Text>
-                  <View style={styles.tabRow}>
-                    {snap.requests.map((req) => {
-                      const active = req.requestId === activeRequest.requestId;
-                      return (
-                        <Pressable
-                          key={req.requestId}
-                          accessibilityRole="button"
-                          onPress={() => setSelectedId(req.requestId)}
-                          style={{
-                            ...styles.tabChip,
-                            backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
-                            borderColor: active ? theme.colors.accent : theme.colors.border,
-                          }}
-                        >
-                          <Text
+        <ScrollView
+          contentContainerStyle={styles.content}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        >
+          <View style={styles.column}>
+            {!activeRequest ? (
+              <View style={styles.emptyCard}>
+                <Icon name="ShieldCheck" size={28} color={theme.colors.foregroundMuted} />
+                <Text style={styles.emptyTitle}>{t('screenEmptyTitle')}</Text>
+                <Text style={styles.emptyBody}>{t('screenEmptyBody')}</Text>
+              </View>
+            ) : (
+              <>
+                {snap.requests.length > 1 ? (
+                  <View style={{ gap: 8 }}>
+                    <Text style={styles.countLabel}>
+                      {t('screenPendingCount', { count: snap.requests.length })}
+                    </Text>
+                    <View style={styles.tabRow}>
+                      {snap.requests.map((req) => {
+                        const active = req.requestId === activeRequest.requestId;
+                        return (
+                          <Pressable
+                            key={req.requestId}
+                            accessibilityRole="button"
+                            onPress={() => setSelectedId(req.requestId)}
                             style={{
-                              ...styles.tabChipText,
-                              color: active
-                                ? theme.colors.accentForeground
-                                : theme.colors.foreground,
+                              ...styles.tabChip,
+                              backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
+                              borderColor: active ? theme.colors.accent : theme.colors.border,
                             }}
                           >
-                            {req.displayPath}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                ...styles.tabChipText,
+                                color: active
+                                  ? theme.colors.accentForeground
+                                  : theme.colors.foreground,
+                              }}
+                            >
+                              {req.displayPath}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
                   </View>
-                </View>
-              ) : null}
+                ) : null}
 
-              <SecureWriteForm
-                key={activeRequest.requestId}
-                request={activeRequest}
-                theme={theme}
-                layout={layout}
-              />
-            </>
-          )}
+                <SecureWriteForm
+                  key={activeRequest.requestId}
+                  request={activeRequest}
+                  theme={theme}
+                  layout={layout}
+                />
+              </>
+            )}
+          </View>
         </ScrollView>
       </View>
     );
