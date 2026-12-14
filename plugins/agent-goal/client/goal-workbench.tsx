@@ -249,7 +249,7 @@ export function GoalWorkbench({
   };
 
   useActionHandler(
-    'goal.togglePause',
+    'goal.toggle-pause',
     () => {
       void handleTogglePause();
     },
@@ -986,7 +986,7 @@ export function GoalWorkbench({
                   <GhostAction
                     icon="Pause"
                     label={t('btnPause')}
-                    shortcutAction={showShortcuts ? 'goal.togglePause' : undefined}
+                    shortcutAction={showShortcuts ? 'goal.toggle-pause' : undefined}
                     disabled={isMutating}
                     compact={compact}
                     colors={c}
@@ -999,7 +999,7 @@ export function GoalWorkbench({
                   <SolidAction
                     icon="Play"
                     label={t('btnResume')}
-                    shortcutAction={showShortcuts ? 'goal.togglePause' : undefined}
+                    shortcutAction={showShortcuts ? 'goal.toggle-pause' : undefined}
                     disabled={isMutating}
                     compact={compact}
                     colors={c}

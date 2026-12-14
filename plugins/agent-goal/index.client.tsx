@@ -83,7 +83,7 @@ export default function contribute(client: PluginClientContext) {
   if (client.addAction && client.addKeybinding) {
     cleanups.push(
       client.addAction({
-        id: 'goal.openInspector',
+        id: 'goal.open-inspector',
         title: messages.message('actionOpenInspector'),
         icon: GOAL_STATUS_ICONS.active,
         context: 'agent',
@@ -98,7 +98,7 @@ export default function contribute(client: PluginClientContext) {
 
     cleanups.push(
       client.addAction({
-        id: 'goal.openWorkspaceOverview',
+        id: 'goal.open-workspace-overview',
         title: messages.message('actionOpenWorkspaceGoals'),
         icon: GOAL_STATUS_ICONS.idle,
         context: 'workspace',
@@ -117,7 +117,7 @@ export default function contribute(client: PluginClientContext) {
     );
     cleanups.push(
       client.addAction({
-        id: 'goal.togglePause',
+        id: 'goal.toggle-pause',
         title: messages.message('actionTogglePause'),
         context: 'global',
       }),
@@ -139,7 +139,7 @@ export default function contribute(client: PluginClientContext) {
 
     cleanups.push(
       client.addKeybinding({
-        action: 'goal.openInspector',
+        action: 'goal.open-inspector',
         combo: 'Mod+Shift+G',
       }),
     );
@@ -152,7 +152,7 @@ export default function contribute(client: PluginClientContext) {
     );
     cleanups.push(
       client.addKeybinding({
-        action: 'goal.togglePause',
+        action: 'goal.toggle-pause',
         combo: 'P',
         when: { scope: 'goal-surface' },
       }),
@@ -175,7 +175,7 @@ export default function contribute(client: PluginClientContext) {
     cleanups.push(
       client.addCommandCenterItem({
         id: 'cmd-open-inspector',
-        action: 'goal.openInspector',
+        action: 'goal.open-inspector',
         keywords: [
           'goal',
           'task',
@@ -191,7 +191,7 @@ export default function contribute(client: PluginClientContext) {
     cleanups.push(
       client.addCommandCenterItem({
         id: 'cmd-open-workspace-goals',
-        action: 'goal.openWorkspaceOverview',
+        action: 'goal.open-workspace-overview',
         keywords: ['goal', 'workspace', 'overview', 'milestones'],
       }),
     );

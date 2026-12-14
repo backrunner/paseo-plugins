@@ -411,8 +411,17 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
       workspaceId: 'ws_1',
       open: () => ({ tabId: 'tab_1', paneId: 'pane_1' }),
     }),
-    useActionScope: () => ({ id: 'scope_1' }),
-    useActionHandler: () => {},
+    useActionScope: (name) => {
+      assert.match(name, /^[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*$/, `valid action scope: ${name}`);
+      return { id: `scope_${name}` };
+    },
+    useActionHandler: (actionId) => {
+      assert.match(
+        actionId,
+        /^[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*$/,
+        `valid action handler id: ${actionId}`,
+      );
+    },
   };
 
   const mockTanstackQuery = {
@@ -485,18 +494,86 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
     commandCenter: [],
   };
 
+  const assertKebabId = (value, label) => {
+    assert.match(
+      value,
+      /^[a-z][a-z0-9-]*$/,
+      `Paseo ${label} must be lowercase kebab-case: ${value}`,
+    );
+  };
+  const assertBareId = (value, label) => {
+    assert.match(
+      value,
+      /^[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*$/,
+      `Paseo ${label} must match requireBareId lowercase pattern: ${value}`,
+    );
+  };
+  const registeredActionIds = new Set();
+
   const cleanup = contributeClient({
-    addScreen: (c) => (registrations.screens.push(c), () => {}),
-    addSettingsScreen: (c) => (registrations.settings.push(c), () => {}),
-    addAgentPanel: (c) => (registrations.agentPanels.push(c), () => {}),
-    addWorkspacePanel: (c) => (registrations.workspacePanels.push(c), () => {}),
-    addComposerPillItem: (c) => (registrations.composerPills.push(c), () => {}),
-    addChatFooterItem: (c) => (registrations.chatFooters.push(c), () => {}),
-    addWorkspaceRowBadgeItem: (c) => (registrations.workspaceBadges.push(c), () => {}),
-    addAction: (c) => (registrations.actions.push(c), () => {}),
-    addKeybinding: (c) => (registrations.keybindings.push(c), () => {}),
-    addSlashCommand: (c) => (registrations.slashCommands.push(c), () => {}),
-    addCommandCenterItem: (c) => (registrations.commandCenter.push(c), () => {}),
+    addScreen: (c) => (assertKebabId(c.id, 'screen id'), registrations.screens.push(c), () => {}),
+    addSettingsScreen: (c) => (
+      assertKebabId(c.id, 'settings screen id'),
+      registrations.settings.push(c),
+      () => {}
+    ),
+    addAgentPanel: (c) => (
+      assertKebabId(c.id, 'agent panel id'),
+      registrations.agentPanels.push(c),
+      () => {}
+    ),
+    addWorkspacePanel: (c) => (
+      assertKebabId(c.id, 'workspace panel id'),
+      registrations.workspacePanels.push(c),
+      () => {}
+    ),
+    addComposerPillItem: (c) => (
+      assertKebabId(c.id, 'composer pill item id'),
+      registrations.composerPills.push(c),
+      () => {}
+    ),
+    addChatFooterItem: (c) => (
+      assertKebabId(c.id, 'chat footer item id'),
+      registrations.chatFooters.push(c),
+      () => {}
+    ),
+    addWorkspaceRowBadgeItem: (c) => (
+      assertKebabId(c.id, 'workspace row badge id'),
+      registrations.workspaceBadges.push(c),
+      () => {}
+    ),
+    addAction: (c) => (
+      assertBareId(c.id, 'action id'),
+      registeredActionIds.add(c.id),
+      registrations.actions.push(c),
+      () => {}
+    ),
+    addKeybinding: (c) => {
+      assert.ok(
+        registeredActionIds.has(c.action),
+        `keybinding references registered action ${c.action}`,
+      );
+      if (c.id !== undefined) assertBareId(c.id, 'keybinding id');
+      if (c.when?.scope !== undefined) assertBareId(c.when.scope, 'keybinding scope');
+      registrations.keybindings.push(c);
+      return () => {};
+    },
+    addSlashCommand: (c) => (
+      assertKebabId(c.name, 'slash command name'),
+      registrations.slashCommands.push(c),
+      () => {}
+    ),
+    addCommandCenterItem: (c) => {
+      assertKebabId(c.id, 'command center item id');
+      if ('action' in c) {
+        assert.ok(
+          registeredActionIds.has(c.action),
+          `command center item references action ${c.action}`,
+        );
+      }
+      registrations.commandCenter.push(c);
+      return () => {};
+    },
     onNotificationOpen: () => () => {},
   });
 
