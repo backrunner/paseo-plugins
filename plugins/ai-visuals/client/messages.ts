@@ -1,0 +1,52 @@
+import { defineTranslations, useTranslation } from '@getpaseo/plugin/client';
+
+export const messages = defineTranslations({
+  resources: {
+    en: {
+      formatMermaid: 'Mermaid',
+      formatLatex: 'LaTeX',
+      formatSvg: 'SVG',
+      formatInfographic: 'Infographic',
+      loading: 'Loading visual…',
+      rendering: 'Rendering…',
+      notFound: 'This visual is no longer available on the daemon.',
+      renderError: 'Could not render visual',
+      noHtmlFrame: 'Inline visual rendering requires a newer Paseo client with HtmlFrame support.',
+      source: 'Source',
+      preview: 'Preview',
+      copySource: 'Copy source',
+      copySvg: 'Copy SVG',
+      copiedSource: 'Source copied',
+      copiedSvg: 'SVG copied',
+      copyFailed: 'Could not copy to clipboard',
+      expand: 'Expand',
+      zoomIn: 'Zoom in',
+      zoomOut: 'Zoom out',
+      zoomReset: 'Reset zoom',
+    },
+    'zh-CN': {
+      formatMermaid: 'Mermaid',
+      formatLatex: 'LaTeX',
+      formatSvg: 'SVG',
+      formatInfographic: '信息图',
+      loading: '正在加载内容…',
+      rendering: '正在渲染…',
+      notFound: '该可视化内容已从服务端缓存中过期。',
+      renderError: '无法渲染该可视化内容',
+      noHtmlFrame: '当前 Paseo 客户端版本不支持 HtmlFrame，暂无法内嵌渲染。',
+      source: '源码',
+      preview: '预览',
+      copySource: '复制源码',
+      copySvg: '复制 SVG',
+      copiedSource: '已复制源码',
+      copiedSvg: '已复制 SVG',
+      copyFailed: '复制失败',
+      expand: '放大查看',
+      zoomIn: '放大',
+      zoomOut: '缩小',
+      zoomReset: '重置缩放',
+    },
+  },
+});
+
+export const useCopy = () => useTranslation(messages).t;
