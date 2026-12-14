@@ -351,7 +351,7 @@ export function GoalWorkbench({
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: 8,
-          minHeight: 28,
+          minHeight: compact ? 36 : 28,
         }}
       >
         <View
@@ -388,7 +388,7 @@ export function GoalWorkbench({
             </View>
           ) : null}
 
-          {engine === 'plugin-managed' && (
+          {!compact && engine === 'plugin-managed' && (
             <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm }}>
               · {t(engineLabelKey(engine))}
             </Text>
@@ -400,7 +400,7 @@ export function GoalWorkbench({
             </Text>
           )}
 
-          {snapshot?.pendingDelivery && (
+          {!compact && snapshot?.pendingDelivery && (
             <Text style={{ color: c.statusWarning, fontSize: sm }}>
               · {t('pendingDeliveryNotice')}
             </Text>
@@ -446,7 +446,7 @@ export function GoalWorkbench({
 
           {variant === 'popover' && onOpenInspectorPanel && (
             <IconOnlyAction
-              icon="PanelRight"
+              icon={compact ? 'ArrowUpRight' : 'PanelRight'}
               label={t('openSidePanel')}
               compact={compact}
               colors={c}
@@ -600,6 +600,7 @@ export function GoalWorkbench({
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
+              flexWrap: 'wrap',
               gap: 8,
             }}
           >
@@ -650,6 +651,7 @@ export function GoalWorkbench({
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
+              flexWrap: 'wrap',
               gap: 8,
             }}
           >
@@ -935,6 +937,7 @@ export function GoalWorkbench({
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'space-between',
+                flexWrap: 'wrap',
                 gap: 8,
               }}
             >
@@ -1291,9 +1294,8 @@ function ChecklistRow({
         flexDirection: 'row',
         alignItems: 'center',
         gap: 6,
-        paddingVertical: compact ? 6 : 4,
-        paddingHorizontal: 6,
-        marginHorizontal: -6,
+        paddingVertical: compact ? 7 : 4,
+        paddingHorizontal: 4,
         borderRadius: 6,
         backgroundColor: hovered ? colors.surface2 : 'transparent',
       }}
@@ -1308,7 +1310,7 @@ function ChecklistRow({
         style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8, flex: 1, minWidth: 0 }}
       >
         <View style={{ paddingTop: 2 }}>
-          <Icon name={iconName} size={14} color={iconColor} />
+          <Icon name={iconName} size={compact ? 15 : 14} color={iconColor} />
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
           <Text
@@ -1337,11 +1339,15 @@ function ChecklistRow({
         onHoverIn={() => setHovered(true)}
         onHoverOut={() => setHovered(false)}
         style={{
-          padding: 4,
+          width: compact ? 32 : 24,
+          height: compact ? 32 : 24,
+          alignItems: 'center',
+          justifyContent: 'center',
+          borderRadius: 5,
           opacity: compact || hovered ? 0.85 : 0.35,
         }}
       >
-        <Icon name="X" size={12} color={colors.foregroundMuted} />
+        <Icon name="X" size={compact ? 13 : 12} color={colors.foregroundMuted} />
       </Pressable>
     </View>
   );

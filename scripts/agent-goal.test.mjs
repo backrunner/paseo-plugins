@@ -632,7 +632,7 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
   );
   assert.equal(popoverScroll.props.keyboardShouldPersistTaps, 'handled');
 
-  // 2. Live Chat Footer Strip
+  // 2. Live Chat Footer Strip (Desktop alignment/spacing + Mobile compact two-row layout)
   const FooterComp = registrations.chatFooters[0].Component;
   let footerTree;
   await act(async () => {
@@ -644,9 +644,76 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
       }),
     );
   });
-  const footerJson = JSON.stringify(footerTree.toJSON());
+  const footerRoot = footerTree.toJSON();
+  assert.equal(
+    footerRoot.props.style?.paddingHorizontal,
+    8,
+    'Chat footer matches Paseo streamItemWrapper 8px horizontal gutter',
+  );
+  assert.equal(
+    footerRoot.props.style?.paddingTop,
+    18,
+    'Chat footer provides proper top gap below assistant message',
+  );
+  const footerJson = JSON.stringify(footerRoot);
   assert.match(footerJson, /Confirm target host in Paseo/);
-  assert.match(footerJson, /12:34/);
+  assert.match(footerJson, /1\/3 · 12:34/);
+
+  const mobileHostProps = {
+    theme: mockTheme,
+    host: { id: 'host1', label: 'Local' },
+    layout: { compact: true, platform: 'ios' },
+  };
+  let mobileOpenedScreens = [];
+  let mobileFooterTree;
+  await act(async () => {
+    mobileFooterTree = TestRenderer.create(
+      React.createElement(FooterComp, {
+        ...mobileHostProps,
+        agentId: 'agent_1',
+        openScreen(req) {
+          mobileOpenedScreens.push(req);
+        },
+      }),
+    );
+  });
+  const mobileFooterRoot = mobileFooterTree.toJSON();
+  assert.equal(mobileFooterRoot.props.style?.paddingHorizontal, 8);
+  assert.equal(mobileFooterRoot.props.style?.paddingTop, 14);
+  const mobileHeadlineBtn = mobileFooterTree.root
+    .findAllByType('Pressable')
+    .find((p) => p.props.accessibilityLabel === 'Confirm target host in Paseo');
+  assert.ok(mobileHeadlineBtn, 'Mobile chat footer headline is directly tappable');
+  mobileHeadlineBtn.props.onPress();
+  assert.equal(mobileOpenedScreens.length, 1);
+  assert.equal(mobileOpenedScreens[0].screenId, 'goal-detail');
+
+  let mobileSheetScreens = [];
+  let mobilePopoverTree;
+  await act(async () => {
+    mobilePopoverTree = TestRenderer.create(
+      React.createElement(capturedPopoverComp, {
+        ...mobileHostProps,
+        workspaceId: 'ws_1',
+        agentId: 'agent_1',
+        close() {},
+        openScreen(req) {
+          mobileSheetScreens.push(req);
+        },
+      }),
+    );
+  });
+  assert.ok(
+    !JSON.stringify(mobilePopoverTree.toJSON()).includes('"marginHorizontal":-6'),
+    'Mobile checklist rows must not use negative horizontal margins',
+  );
+  const mobileExpandBtn = mobilePopoverTree.root
+    .findAllByType('Pressable')
+    .find((p) => p.props.accessibilityLabel === 'Open panel');
+  assert.ok(mobileExpandBtn);
+  mobileExpandBtn.props.onPress();
+  assert.equal(mobileSheetScreens.length, 1);
+  assert.equal(mobileSheetScreens[0].screenId, 'goal-detail');
 
   // 3. Agent Goal Inspector Panel
   const InspectorComp = registrations.agentPanels[0].Component;

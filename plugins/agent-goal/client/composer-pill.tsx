@@ -14,6 +14,7 @@ import {
   formatElapsedDuration,
   goalPluginSettings,
   summarizeChecklist,
+  truncateGraphemes,
 } from '../shared/contracts';
 import { GoalWorkbench } from './goal-workbench';
 import { useGoalController, useLiveTimerSeconds } from './hooks';
@@ -41,15 +42,18 @@ function PopoverBodyWithLayout({
   const workspaceLayout: PluginWorkspaceLayout = useWorkspaceLayout(workspaceId);
   const handleOpenInspector = () => {
     close();
-    try {
-      workspaceLayout.open(
-        { panelId: 'goal-inspector', params: { agentId } },
-        { placement: { type: 'beside' } },
-      );
-      return;
-    } catch {
-      openScreen({ screenId: 'goal-detail', params: { agentId } });
+    if (!layout.compact) {
+      try {
+        workspaceLayout.open(
+          { panelId: 'goal-inspector', params: { agentId } },
+          { placement: { type: 'beside' } },
+        );
+        return;
+      } catch {
+        // Fall back to standalone screen route
+      }
     }
+    openScreen({ screenId: 'goal-detail', params: { agentId } });
   };
   return (
     <GoalWorkbench
@@ -82,8 +86,8 @@ function GoalPopoverContent({
         style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}
         contentContainerStyle={{
           paddingHorizontal: padH,
-          paddingTop: 12,
-          paddingBottom: layout.compact ? 20 : 12,
+          paddingTop: layout.compact ? 6 : 12,
+          paddingBottom: layout.compact ? 24 : 12,
         }}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
@@ -118,6 +122,7 @@ function GoalPopoverContent({
 
 export function GoalComposerPillItem({
   theme,
+  layout,
   workspaceId,
   agentId,
   openPopover,
@@ -128,6 +133,10 @@ export function GoalComposerPillItem({
     settings.status === 'ready'
       ? settings.values.showComposerPill
       : DEFAULT_GOAL_PLUGIN_CONFIG.showComposerPill;
+  const showFooter =
+    settings.status === 'ready'
+      ? settings.values.showChatFooter
+      : DEFAULT_GOAL_PLUGIN_CONFIG.showChatFooter;
 
   const { meta, snapshot, dataUpdatedAt, fault } = useGoalController(agentId, {
     enabled: Boolean(agentId) && showPill,
@@ -182,11 +191,28 @@ export function GoalComposerPillItem({
           : t('pillHandoff');
     }
   } else {
-    // Keep the pill label compact & non-jumping; the distinct status icon conveys state,
-    // while tooltip/accessibilityLabel carries the full state text.
-    pillLabel = checklistCounts
+    // Keep the pill label compact & non-jumping; when the inline chat footer is turned off on wide layouts,
+    // surface a concise current-step preview directly in this pill row (which sits right below Paseo's turn loader).
+    const baseMetrics = checklistCounts
       ? `${checklistCounts.done}/${checklistCounts.total} · ${timeText}`
       : timeText;
+    const inlineHeadline =
+      !showFooter && !layout.compact
+        ? truncateGraphemes(
+            (
+              snapshot?.note?.requiredUserAction ??
+              snapshot?.note?.blockerReason ??
+              snapshot?.note?.currentStep ??
+              summary?.blockerReason ??
+              summary?.currentStep ??
+              ''
+            )
+              .replace(/\s+/g, ' ')
+              .trim(),
+            22,
+          )
+        : '';
+    pillLabel = inlineHeadline ? `${inlineHeadline} · ${baseMetrics}` : baseMetrics;
   }
 
   const accessibleTitle = effectiveState

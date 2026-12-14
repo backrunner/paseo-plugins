@@ -430,12 +430,23 @@ function WorkspaceAgentGoalRowView({
           </Text>
         </View>
 
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: compact ? 6 : 8,
+            flexShrink: 0,
+          }}
+        >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
             <Icon icon={GOAL_STATUS_ICONS[tone]} size={14} color={toneColor} />
-            <Text style={{ color: summary.hasGoal ? toneColor : c.foregroundMuted, fontSize: sm }}>
-              {t(stateLabelKey(tone) as never)}
-            </Text>
+            {(!compact || !summary.hasGoal) && (
+              <Text
+                style={{ color: summary.hasGoal ? toneColor : c.foregroundMuted, fontSize: sm }}
+              >
+                {t(stateLabelKey(tone) as never)}
+              </Text>
+            )}
           </View>
 
           {summary.hasGoal && (
