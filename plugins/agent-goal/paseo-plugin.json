@@ -1,0 +1,14 @@
+{
+  "id": "agent-goal",
+  "name": "Agent Goal",
+  "description": "Track, manage, and hand off long-running agent goals across Codex, Claude Code, Antigravity, OpenCode, and any Paseo provider.",
+  "translations": {
+    "zh-CN": {
+      "name": "Agent Goal",
+      "description": "跨 Codex、Claude Code、Antigravity、OpenCode 等任意 Paseo 提供方追踪、管理并交接长期目标与任务进度。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.21.1"
+  }
+}

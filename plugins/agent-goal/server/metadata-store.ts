@@ -1,0 +1,528 @@
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import {
+  GoalFaultError,
+  HANDOFF_METADATA_KEY,
+  SUMMARY_METADATA_KEY,
+  TIMER_METADATA_KEY,
+  buildMetadataSummary,
+  goalActivityNoteSchema,
+  goalChecklistItemSchema,
+  goalEngineKindSchema,
+  goalLifecycleStateSchema,
+  handoffStateSchema,
+  type ChecklistItemStatus,
+  type GoalActivityNote,
+  type GoalChecklistItem,
+  type GoalEngineKind,
+  type GoalHandoffCandidate,
+  type GoalLifecycleState,
+  type GoalRecord,
+  type GoalTimerView,
+  type GoalViewSnapshot,
+} from '../shared/contracts';
+
+export const storedPluginGoalSchema = z.object({
+  id: z.string().min(1),
+  objective: z.string().min(1),
+  state: goalLifecycleStateSchema,
+  autoContinueEnabled: z.boolean().optional(),
+  autoContinueCount: z.number().int().nonnegative().default(0),
+  lastProgressHash: z.string().optional(),
+  stalledAutoTurns: z.number().int().nonnegative().default(0),
+  updatedAtMs: z.number().int().nonnegative(),
+});
+export type StoredPluginGoal = z.output<typeof storedPluginGoalSchema>;
+
+export const storedTimerStateSchema = z.object({
+  goalId: z.string().min(1),
+  objective: z.string().min(1),
+  sessionKey: z.string().min(1),
+  engine: goalEngineKindSchema,
+  accumulatedSeconds: z.number().int().nonnegative(),
+  priorCarrySeconds: z.number().int().nonnegative().default(0),
+  activeTurnAnchorMs: z.number().int().nonnegative().nullable(),
+  updatedAtMs: z.number().int().nonnegative(),
+});
+export type StoredTimerState = z.output<typeof storedTimerStateSchema>;
+
+export const storedHandoffStateSchema = z.object({
+  provider: z.string().min(1),
+  engine: goalEngineKindSchema,
+  sessionId: z.string().nullable(),
+  goalId: z.string().min(1),
+  objective: z.string().min(1),
+  state: handoffStateSchema,
+  accumulatedSeconds: z.number().int().nonnegative(),
+  checklist: z.array(goalChecklistItemSchema),
+  updatedAtMs: z.number().int().nonnegative(),
+});
+export type StoredHandoffState = z.output<typeof storedHandoffStateSchema>;
+
+const storedChecklistEnvelopeSchema = z.object({
+  goalId: z.string().min(1),
+  items: z.array(goalChecklistItemSchema),
+});
+
+const storedNoteEnvelopeSchema = z.object({
+  goalId: z.string().min(1),
+  note: goalActivityNoteSchema,
+});
+
+export function buildSessionScopeKey(
+  provider: string,
+  sessionId: string | null,
+  agentId: string,
+): string {
+  const cleanProvider = provider.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const cleanSession = (sessionId ?? `agent_${agentId}`).replace(/[^a-zA-Z0-9_:-]/g, '_');
+  return `${cleanProvider}.${cleanSession}`;
+}
+
+export function pluginGoalKey(scopeKey: string): string {
+  return `agent-goal.plugin.${scopeKey}`;
+}
+
+export function checklistKey(scopeKey: string): string {
+  return `agent-goal.checklist.${scopeKey}`;
+}
+
+export function activityNoteKey(scopeKey: string): string {
+  return `agent-goal.note.${scopeKey}`;
+}
+
+export function readStoredPluginGoal(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+  scopeKey: string,
+): StoredPluginGoal | null {
+  const parsed = storedPluginGoalSchema.safeParse(metadata?.[pluginGoalKey(scopeKey)]);
+  return parsed.success ? parsed.data : null;
+}
+
+export function toPluginGoalRecord(stored: StoredPluginGoal): GoalRecord {
+  return {
+    id: stored.id,
+    objective: stored.objective,
+    state: stored.state,
+    engine: 'plugin-managed',
+    autoContinueEnabled: stored.autoContinueEnabled,
+    autoContinueCount: stored.autoContinueCount,
+    updatedAtMs: stored.updatedAtMs,
+  };
+}
+
+export function readStoredChecklist(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+  scopeKey: string,
+  goalId: string | null,
+): GoalChecklistItem[] {
+  if (!goalId) return [];
+  const parsed = storedChecklistEnvelopeSchema.safeParse(metadata?.[checklistKey(scopeKey)]);
+  if (!parsed.success || parsed.data.goalId !== goalId) return [];
+  return parsed.data.items;
+}
+
+export function buildChecklistPatch(
+  scopeKey: string,
+  goalId: string | null,
+  items: GoalChecklistItem[],
+): Record<string, unknown> {
+  if (!goalId || items.length === 0) {
+    return { [checklistKey(scopeKey)]: null };
+  }
+  return {
+    [checklistKey(scopeKey)]: {
+      goalId,
+      items,
+    },
+  };
+}
+
+export function readStoredActivityNote(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+  scopeKey: string,
+  goalId: string | null,
+  goalState: GoalLifecycleState | null,
+): GoalActivityNote | null {
+  if (!goalId || !goalState) return null;
+  const parsed = storedNoteEnvelopeSchema.safeParse(metadata?.[activityNoteKey(scopeKey)]);
+  if (!parsed.success || parsed.data.goalId !== goalId) return null;
+  const { note } = parsed.data;
+  const isBlockedLike =
+    goalState === 'blocked' || goalState === 'usage_limited' || goalState === 'budget_limited';
+  if (!isBlockedLike && (note.blockerReason || note.requiredUserAction)) {
+    if (!note.currentStep) return null;
+    return {
+      currentStep: note.currentStep,
+      updatedAtMs: note.updatedAtMs,
+    };
+  }
+  return note;
+}
+
+export function buildActivityNotePatch(
+  scopeKey: string,
+  goalId: string | null,
+  note: GoalActivityNote | null,
+): Record<string, unknown> {
+  if (!goalId || !note || (!note.currentStep && !note.blockerReason && !note.requiredUserAction)) {
+    return { [activityNoteKey(scopeKey)]: null };
+  }
+  return {
+    [activityNoteKey(scopeKey)]: {
+      goalId,
+      note,
+    },
+  };
+}
+
+export function createChecklistFromTitles(titles: readonly string[]): GoalChecklistItem[] {
+  const seen = new Set<string>();
+  const items: GoalChecklistItem[] = [];
+  for (const raw of titles) {
+    const title = raw.trim();
+    if (!title || seen.has(title)) continue;
+    seen.add(title);
+    items.push({
+      id: `item-${randomUUID().slice(0, 8)}`,
+      title,
+      status: 'pending',
+    });
+  }
+  return items;
+}
+
+export function applyChecklistToggle(
+  items: readonly GoalChecklistItem[],
+  itemId: string,
+  done: boolean,
+): GoalChecklistItem[] {
+  let matched = false;
+  const next = items.map((item) => {
+    if (item.id !== itemId) return item;
+    matched = true;
+    const status: ChecklistItemStatus = done ? 'done' : 'pending';
+    return { ...item, status };
+  });
+  if (!matched)
+    throw new GoalFaultError('goal_conflict', `Checklist item ${itemId} was not found.`);
+  return next;
+}
+
+export function readStoredTimer(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+): StoredTimerState | null {
+  const parsed = storedTimerStateSchema.safeParse(metadata?.[TIMER_METADATA_KEY]);
+  return parsed.success ? parsed.data : null;
+}
+
+export type TimerSyncIntent =
+  | { kind: 'observe'; turnEnded?: boolean }
+  | { kind: 'reset' }
+  | { kind: 'carry'; carrySeconds?: number; preEditTurnStartMs?: number | null }
+  | { kind: 'clear' };
+
+export function reconcileTimerState(params: {
+  previous: StoredTimerState | null;
+  goal: GoalRecord | null;
+  codexNativeSeconds?: number | null;
+  codexUpdatedAtMs?: number | null;
+  sessionKey: string;
+  turnStartedAtMs: number | null;
+  nowMs: number;
+  intent: TimerSyncIntent;
+}): { nextStored: StoredTimerState | null; view: GoalTimerView } {
+  const {
+    previous,
+    goal,
+    codexNativeSeconds,
+    codexUpdatedAtMs,
+    sessionKey,
+    turnStartedAtMs,
+    nowMs,
+    intent,
+  } = params;
+
+  if (!goal || intent.kind === 'clear') {
+    return {
+      nextStored: null,
+      view: {
+        accumulatedSeconds: 0,
+        liveSeconds: 0,
+        turnStartedAtMs: null,
+        serverNowMs: nowMs,
+        isTicking: false,
+      },
+    };
+  }
+
+  // Codex native goals store authoritative elapsed turn seconds in SQLite, plus any cross-provider carry-over.
+  if (goal.engine === 'codex-native' && typeof codexNativeSeconds === 'number') {
+    let priorCarry = 0;
+    if (intent.kind === 'carry' && typeof intent.carrySeconds === 'number') {
+      priorCarry = intent.carrySeconds;
+    } else if (
+      intent.kind !== 'reset' &&
+      previous &&
+      (previous.goalId === goal.id ||
+        (intent.kind === 'carry' && previous.sessionKey === sessionKey) ||
+        previous.objective === goal.objective)
+    ) {
+      priorCarry = previous.priorCarrySeconds;
+    }
+
+    const baseAccumulated = priorCarry + Math.max(0, Math.floor(codexNativeSeconds));
+    const isTicking = goal.state === 'active' && turnStartedAtMs !== null;
+    const effectiveTurnAnchor =
+      isTicking && turnStartedAtMs !== null
+        ? Math.max(turnStartedAtMs, codexUpdatedAtMs ?? 0)
+        : null;
+    const unrecordedTurnSec =
+      effectiveTurnAnchor !== null
+        ? Math.max(0, Math.floor((nowMs - effectiveTurnAnchor) / 1000))
+        : 0;
+
+    const nextStored: StoredTimerState = {
+      goalId: goal.id,
+      objective: goal.objective,
+      sessionKey,
+      engine: goal.engine,
+      accumulatedSeconds: baseAccumulated,
+      priorCarrySeconds: priorCarry,
+      activeTurnAnchorMs: effectiveTurnAnchor,
+      updatedAtMs: nowMs,
+    };
+
+    return {
+      nextStored,
+      view: {
+        accumulatedSeconds: baseAccumulated,
+        liveSeconds: baseAccumulated + unrecordedTurnSec,
+        turnStartedAtMs: effectiveTurnAnchor,
+        serverNowMs: nowMs,
+        isTicking,
+      },
+    };
+  }
+
+  // Plugin-timed engines (Claude Code, Antigravity, OpenCode, and Plugin-Managed goals).
+  let accumulated = 0;
+  let existingAnchor: number | null = null;
+
+  const sameTrackedGoal =
+    previous !== null && previous.sessionKey === sessionKey && previous.goalId === goal.id;
+
+  const carriedFromEditOrHandoff =
+    intent.kind === 'carry' && (typeof intent.carrySeconds === 'number' || previous !== null);
+
+  const sameObjectiveResume =
+    previous !== null &&
+    previous.sessionKey === sessionKey &&
+    previous.objective === goal.objective &&
+    intent.kind !== 'reset';
+
+  if (intent.kind === 'reset') {
+    accumulated = 0;
+    existingAnchor = null;
+  } else if (intent.kind === 'carry' && typeof intent.carrySeconds === 'number') {
+    accumulated = Math.max(0, Math.floor(intent.carrySeconds));
+    existingAnchor = null;
+  } else if (sameTrackedGoal || carriedFromEditOrHandoff || sameObjectiveResume) {
+    accumulated = previous?.accumulatedSeconds ?? 0;
+    existingAnchor = previous?.activeTurnAnchorMs ?? null;
+  }
+
+  // If a mid-turn edit (such as pause or replace) interrupted a running turn before `agent.turn.after` fired,
+  // commit the elapsed seconds from that pre-edit turn before adopting the post-edit turn state.
+  const preEditTurn =
+    intent.kind === 'carry' && intent.preEditTurnStartMs !== undefined
+      ? intent.preEditTurnStartMs
+      : null;
+  if (
+    existingAnchor === null &&
+    preEditTurn !== null &&
+    preEditTurn !== turnStartedAtMs &&
+    previous !== null &&
+    previous.sessionKey === sessionKey
+  ) {
+    existingAnchor = preEditTurn;
+  }
+
+  const turnEnding = intent.kind === 'observe' && intent.turnEnded === true;
+  const turnReplaced =
+    existingAnchor !== null && turnStartedAtMs !== null && turnStartedAtMs > existingAnchor + 500;
+
+  if (
+    existingAnchor !== null &&
+    (turnEnding || goal.state !== 'active' || turnStartedAtMs === null || turnReplaced)
+  ) {
+    const commitUntil = turnReplaced && turnStartedAtMs !== null ? turnStartedAtMs : nowMs;
+    const delta = Math.max(0, Math.floor((commitUntil - existingAnchor) / 1000));
+    accumulated += delta;
+    existingAnchor = null;
+  }
+
+  let nextAnchor: number | null = existingAnchor;
+  if (goal.state === 'active' && turnStartedAtMs !== null && !turnEnding) {
+    if (nextAnchor === null) {
+      nextAnchor =
+        sameTrackedGoal || intent.kind === 'reset' || intent.kind === 'carry'
+          ? turnStartedAtMs
+          : Math.max(turnStartedAtMs, nowMs);
+    }
+  } else {
+    nextAnchor = null;
+  }
+
+  const liveDelta = nextAnchor !== null ? Math.max(0, Math.floor((nowMs - nextAnchor) / 1000)) : 0;
+
+  const nextStored: StoredTimerState = {
+    goalId: goal.id,
+    objective: goal.objective,
+    sessionKey,
+    engine: goal.engine,
+    accumulatedSeconds: accumulated,
+    priorCarrySeconds: 0,
+    activeTurnAnchorMs: nextAnchor,
+    updatedAtMs: nowMs,
+  };
+
+  return {
+    nextStored,
+    view: {
+      accumulatedSeconds: accumulated,
+      liveSeconds: accumulated + liveDelta,
+      turnStartedAtMs: nextAnchor,
+      serverNowMs: nowMs,
+      isTicking: nextAnchor !== null,
+    },
+  };
+}
+
+export function timersEqual(a: StoredTimerState | null, b: StoredTimerState | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.goalId === b.goalId &&
+    a.objective === b.objective &&
+    a.sessionKey === b.sessionKey &&
+    a.engine === b.engine &&
+    a.accumulatedSeconds === b.accumulatedSeconds &&
+    a.priorCarrySeconds === b.priorCarrySeconds &&
+    a.activeTurnAnchorMs === b.activeTurnAnchorMs
+  );
+}
+
+export function readStoredHandoff(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+): StoredHandoffState | null {
+  const parsed = storedHandoffStateSchema.safeParse(metadata?.[HANDOFF_METADATA_KEY]);
+  return parsed.success ? parsed.data : null;
+}
+
+export function computeHandoffCandidate(params: {
+  stored: StoredHandoffState | null;
+  currentProvider: string;
+  currentSessionId: string | null;
+  currentGoal: GoalRecord | null;
+  destinationIsCodexNative: boolean;
+}): GoalHandoffCandidate | null {
+  const { stored, currentProvider, currentSessionId, currentGoal, destinationIsCodexNative } =
+    params;
+  if (currentGoal || !stored) return null;
+  const sameSession = stored.provider === currentProvider && stored.sessionId === currentSessionId;
+  if (sameSession) return null;
+
+  const canPreserveStoppedCodexState =
+    destinationIsCodexNative &&
+    (stored.state === 'paused' || stored.state === 'blocked') &&
+    (stored.provider === 'claude' ||
+      stored.provider === 'antigravity' ||
+      stored.engine === 'plugin-managed');
+
+  return {
+    fromProvider: stored.provider,
+    fromEngine: stored.engine,
+    fromSessionId: stored.sessionId,
+    objective: stored.objective,
+    state: stored.state,
+    accumulatedSeconds: stored.accumulatedSeconds,
+    checklist: stored.checklist,
+    canPreserveStoppedCodexState,
+  };
+}
+
+export function buildHandoffAndSummaryPatch(params: {
+  snapshot: GoalViewSnapshot;
+  existingMetadata: Readonly<Record<string, unknown>> | undefined;
+  nowMs: number;
+}): Record<string, unknown> {
+  const { snapshot, existingMetadata, nowMs } = params;
+  const patch: Record<string, unknown> = {};
+
+  const nextSummary = buildMetadataSummary(snapshot, nowMs);
+  const currentSummaryRaw = existingMetadata?.[SUMMARY_METADATA_KEY] as
+    | Record<string, unknown>
+    | undefined;
+  // Ignore transient `updatedAtMs` and in-turn `liveSecondsAtWrite` ticks when comparing persisted summaries
+  // so passive `goal.inspect` polling never spams daemon metadata writes during a running turn.
+  const sameSummary =
+    typeof currentSummaryRaw === 'object' &&
+    currentSummaryRaw !== null &&
+    JSON.stringify({
+      ...currentSummaryRaw,
+      liveSecondsAtWrite: 0,
+      updatedAtMs: 0,
+    }) ===
+      JSON.stringify({
+        ...nextSummary,
+        liveSecondsAtWrite: 0,
+        updatedAtMs: 0,
+      });
+  if (!sameSummary) {
+    patch[SUMMARY_METADATA_KEY] = nextSummary;
+  }
+
+  const prevHandoff = readStoredHandoff(existingMetadata);
+  if (snapshot.goal && snapshot.goal.state !== 'complete') {
+    const nextHandoff: StoredHandoffState = {
+      provider: snapshot.provider,
+      engine: snapshot.goal.engine,
+      sessionId: snapshot.sessionId,
+      goalId: snapshot.goal.id,
+      objective: snapshot.goal.objective,
+      state: snapshot.goal.state,
+      accumulatedSeconds: snapshot.timer.accumulatedSeconds,
+      checklist: snapshot.checklist,
+      updatedAtMs: nowMs,
+    };
+    const unchanged =
+      prevHandoff !== null &&
+      prevHandoff.provider === nextHandoff.provider &&
+      prevHandoff.sessionId === nextHandoff.sessionId &&
+      prevHandoff.goalId === nextHandoff.goalId &&
+      prevHandoff.objective === nextHandoff.objective &&
+      prevHandoff.state === nextHandoff.state &&
+      prevHandoff.accumulatedSeconds === nextHandoff.accumulatedSeconds &&
+      JSON.stringify(prevHandoff.checklist) === JSON.stringify(nextHandoff.checklist);
+    if (!unchanged) {
+      patch[HANDOFF_METADATA_KEY] = nextHandoff;
+    }
+  } else if (
+    !snapshot.goal &&
+    prevHandoff &&
+    prevHandoff.provider === snapshot.provider &&
+    prevHandoff.sessionId === snapshot.sessionId
+  ) {
+    patch[HANDOFF_METADATA_KEY] = null;
+  } else if (
+    snapshot.goal?.state === 'complete' &&
+    prevHandoff &&
+    prevHandoff.provider === snapshot.provider &&
+    prevHandoff.sessionId === snapshot.sessionId
+  ) {
+    patch[HANDOFF_METADATA_KEY] = null;
+  }
+
+  return patch;
+}
