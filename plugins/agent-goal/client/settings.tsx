@@ -3,7 +3,6 @@ import {
   SettingsCard,
   SettingsRow,
   SettingsSection,
-  SettingsSelect,
   SettingsSwitch,
 } from '@getpaseo/plugin/client/ui';
 import { Text, View } from 'react-native';
@@ -82,26 +81,6 @@ export function GoalSettingsScreen({ theme }: PluginSurfaceProps) {
             value={values.autoFallbackToPluginGoal}
             disabled={saving}
             onValueChange={(next) => updateField('autoFallbackToPluginGoal', next)}
-          />
-          <SettingsSwitch
-            label={t('settingsAutoContinueLabel')}
-            hint={t('settingsAutoContinueHint')}
-            value={values.pluginAutoContinue}
-            disabled={saving}
-            onValueChange={(next) => updateField('pluginAutoContinue', next)}
-          />
-          <SettingsSelect
-            label={t('settingsMaxTurnsLabel')}
-            hint={t('settingsMaxTurnsHint')}
-            value={values.maxAutoContinueTurns}
-            disabled={saving}
-            options={[
-              { label: '3 turns', value: '3' },
-              { label: '5 turns', value: '5' },
-              { label: '8 turns', value: '8' },
-              { label: '15 turns', value: '15' },
-            ]}
-            onValueChange={(next) => updateField('maxAutoContinueTurns', next)}
           />
           <SettingsSwitch
             label={t('settingsNotifyLabel')}

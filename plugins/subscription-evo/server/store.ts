@@ -2,7 +2,7 @@ import { mkdir, readFile, open, rename, unlink, lstat, chmod } from 'node:fs/pro
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import lockfile from 'proper-lockfile';
-import { State, freshState, type State as Data } from '../shared/model';
+import { State, freshState, migrateLegacyStateInput, type State as Data } from '../shared/model';
 import { SubmissionRejected } from './rejection';
 
 export class Store {
@@ -34,7 +34,7 @@ export class Store {
         const info = await lstat(path);
         if (!info.isFile() || info.isSymbolicLink() || info.size > 8_000_000)
           throw new Error('Invalid state file');
-        this.state = State.parse(JSON.parse(await readFile(path, 'utf8')));
+        this.state = State.parse(migrateLegacyStateInput(JSON.parse(await readFile(path, 'utf8'))));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }

@@ -226,7 +226,6 @@ type QueueProps = {
   now: number;
   editingId?: string;
   editDisabled: boolean;
-  goalObjective?: string;
   onEdit(job: Job): void;
   onAction(job: Job, action: ActionName): void;
   onCopy(text: string): void;
@@ -411,12 +410,7 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
         numberOfLines={full ? undefined : 3}
         style={{ color: theme.colors.foreground, fontSize: 14, lineHeight: 21 }}
       >
-        {job.source === 'goal'
-          ? c(
-              `继续目标：${props.goalObjective ?? ''}`,
-              `Continue goal: ${props.goalObjective ?? ''}`,
-            )
-          : job.text}
+        {job.text}
       </Text>
       {status ? (
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>

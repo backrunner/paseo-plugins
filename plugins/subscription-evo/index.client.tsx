@@ -7,7 +7,7 @@ import {
   type PluginWorkspaceRowBadgeItemProps,
 } from '@getpaseo/plugin/client';
 import { WorkspaceRowBadge } from '@getpaseo/plugin/client/ui';
-import { QueuePanel, GoalPanel } from './client/panel';
+import { QueuePanel } from './client/panel';
 import { AutomationSettings } from './client/settings';
 import { useOnHostOnline } from './client/connection';
 import { registerEntries } from './client/entries';
@@ -68,12 +68,6 @@ export default function contribute(client: PluginClientContext) {
     Component: AutomationSettings,
   });
   client.addAgentPanel({
-    id: 'goal',
-    title: messages.message('goal'),
-    icon: 'Flag',
-    Component: GoalPanel,
-  });
-  client.addAgentPanel({
     id: 'queue',
     title: messages.message('queue'),
     icon: 'ListOrdered',
@@ -128,19 +122,6 @@ export default function contribute(client: PluginClientContext) {
     onSubmit({ agent, paseo, openSettings }) {
       settingsTargets.set(paseo.agents.ref(agent.id).address.serverId, agent.id);
       openSettings('automation');
-    },
-  });
-  client.addSlashCommand({
-    name: 'evo-goal',
-    description: messages.message('goal'),
-    argumentHint: '[objective]',
-    context: 'agent',
-    onSubmit({ args, agent, paseo, openPanel }) {
-      focus(`${paseo.agents.ref(agent.id).address.serverId}:${agent.id}`, {
-        section: 'goal',
-        objective: args,
-      });
-      openPanel('goal');
     },
   });
   const removeBadge =

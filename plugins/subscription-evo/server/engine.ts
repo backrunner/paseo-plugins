@@ -6,11 +6,8 @@ import {
   freshPolicy,
   queued,
   timedMessage,
-  goalPrompt,
-  parseReport,
   type Job,
   type State,
-  type Policy,
   type Trigger,
 } from '../shared/model';
 import { classifyError, retryDelay, retryAfter } from '../shared/policy';
@@ -32,7 +29,6 @@ import { UsageMonitor, USAGE_INTERVAL, type Notifier } from './usage';
 type Add = z.output<typeof rpc.add.input>;
 type Edit = z.output<typeof rpc.edit.input>;
 type Save = z.output<typeof rpc.policy.input>;
-type GoalChange = z.output<typeof rpc.goal.input>;
 type End = PluginHookPayload<'agent.turn.after'>;
 const DAY = 86_400_000;
 
@@ -195,7 +191,7 @@ export class Engine {
     }
     return state.policies[agent.id];
   }
-  private newJob(state: State, input: Add, source: Job['source'], goalId: string | null = null) {
+  private newJob(state: State, input: Add, source: Job['source']) {
     if (state.jobs.length >= 500)
       throw new SubmissionRejected(
         'Queue history is full. Export and reset the plugin store before adding more.',
@@ -206,7 +202,6 @@ export class Engine {
       ...message,
       id: randomUUID(),
       source,
-      goalId,
       createdAt: now,
       expiresAt: Math.max(now + 7 * DAY, input.trigger.kind === 'at' ? input.trigger.at + DAY : 0),
       dueAt:
@@ -392,48 +387,6 @@ export class Engine {
       return { ok: true };
     });
   }
-  goal(input: GoalChange) {
-    this.fence(input.agentId);
-    return this.serial(async () => {
-      const agent = await this.bridge.snapshot(input.agentId);
-      await this.store.change((s) => {
-        if (s.revision !== input.revision) throw new Error('Goal changed. Refresh before saving.');
-        const p = this.policy(s, agent);
-        this.cancelAuto(s, agent.id);
-        if (input.action === 'clear') {
-          p.goal = null;
-          return;
-        }
-        if (input.action === 'create') {
-          if (!input.objective) throw new Error('Enter an objective');
-          if (agent.provider === 'codex' && !input.nativeGoalOff)
-            throw new Error('Turn off native /goal before starting an Evo goal');
-          p.retryCount = 0;
-          p.goal = {
-            id: randomUUID(),
-            objective: input.objective,
-            status: 'active',
-            turns: 0,
-            maxTurns: input.maxTurns,
-            expiresAt: this.now() + input.hours * 3_600_000,
-            nonce: randomUUID(),
-            progress: '',
-            evidence: [],
-            noProgress: 0,
-            nativeGoalOff: input.nativeGoalOff,
-          };
-        } else {
-          if (!p.goal || ['completed', 'budget'].includes(p.goal.status))
-            throw new Error('Create a new goal to continue');
-          p.goal.status = input.action === 'pause' ? 'paused' : 'active';
-        }
-        p.observedUserAt = agent.lastUserMessageAt;
-        p.notice = '';
-        if (p.goal?.status === 'active') this.enqueueGoal(s, agent.id, p);
-      });
-      return { ok: true };
-    });
-  }
   private cancelAuto(s: State, agentId: string, source?: Job['source']) {
     for (const j of s.jobs)
       if (
@@ -451,7 +404,6 @@ export class Engine {
     if (!p) return;
     p.paused = true;
     p.notice = reason;
-    if (p.goal?.status === 'active') p.goal.status = 'paused';
     this.cancelAuto(s, agentId);
     this.stable.delete(agentId);
   }
@@ -477,31 +429,6 @@ export class Engine {
     }
     // Stop unapproved continuation without revoking a user's deadline or quota schedule.
     if (!held.length || held.length < pending.length) this.pause(s, id, 'error-quota');
-  }
-  private enqueueGoal(s: State, agentId: string, p: Policy) {
-    const g = p.goal;
-    if (!g || g.status !== 'active') return;
-    if (g.turns >= g.maxTurns || this.now() >= g.expiresAt) {
-      g.status = 'budget';
-      return 'budget';
-    }
-    if (s.jobs.some((j) => j.agentId === agentId && queued(j))) {
-      g.status = 'paused';
-      p.notice = 'goal-queue-conflict';
-      return;
-    }
-    g.nonce = randomUUID();
-    this.newJob(
-      s,
-      {
-        agentId,
-        requestId: `goal:${g.nonce}`,
-        text: goalPrompt(g, p.continueText),
-        trigger: { kind: 'idle' },
-      },
-      'goal',
-      g.id,
-    );
   }
   private async observe(agent: Agent) {
     const p = this.store.state.policies[agent.id];
@@ -614,22 +541,6 @@ export class Engine {
         return;
       }
       if (p.paused && !userQuotaFailure) return;
-      const last = this.store.state.jobs
-        .filter((j) => j.agentId === id && j.status === 'sent')
-        .at(-1);
-      const ownsGoal =
-        p.goal?.status === 'active' &&
-        last?.goalId === p.goal.id &&
-        (await this.bridge.latestUserMessageIds(id)).includes(last.messageId);
-      let report: ReturnType<typeof parseReport> = null;
-      if (event.outcome.kind === 'completed' && ownsGoal) {
-        const text = await this.bridge.turnText(id, event.turnId);
-        report = text ? parseReport(text, p.goal!.nonce) : null;
-      }
-      let goalNotification: {
-        id: string;
-        status: 'completed' | 'blocked' | 'budget';
-      } | null = null;
       await this.store.change((s) => {
         this.remember(s, key);
         const policy = s.policies[id];
@@ -657,7 +568,6 @@ export class Engine {
                 },
               },
               'quota',
-              ownsGoal ? policy.goal!.id : null,
             );
             j.sawExhausted = true;
           } else if (
@@ -679,7 +589,6 @@ export class Engine {
                 },
               },
               'retry',
-              ownsGoal ? policy.goal!.id : null,
             );
           } else {
             this.pause(
@@ -692,46 +601,8 @@ export class Engine {
           }
         } else if (event.outcome.kind === 'completed') {
           policy.retryCount = 0;
-          const g = policy.goal;
-          if (!ownsGoal || !g) return;
-          if (!report) {
-            g.status = 'paused';
-            policy.notice = 'goal-report-missing';
-            return;
-          }
-          g.noProgress = report.progress === g.progress ? g.noProgress + 1 : 0;
-          g.progress = report.progress;
-          g.evidence = report.evidence;
-          if (report.status === 'completed' && report.evidence.length) {
-            g.status = 'completed';
-            goalNotification = { id: g.id, status: 'completed' };
-          } else if (report.status !== 'continue' || g.noProgress >= 2) {
-            g.status = 'blocked';
-            policy.notice = 'goal-needs-review';
-            goalNotification = { id: g.id, status: 'blocked' };
-          } else if (this.enqueueGoal(s, id, policy) === 'budget') {
-            goalNotification = { id: g.id, status: 'budget' };
-          }
         }
       });
-      if (goalNotification) this.notifyGoal(id, goalNotification);
-    });
-  }
-  private notifyGoal(
-    agentId: string,
-    goal: { id: string; status: 'completed' | 'blocked' | 'budget' },
-  ) {
-    this.notifier?.notify({
-      title:
-        goal.status === 'completed'
-          ? 'Goal reported completed'
-          : goal.status === 'budget'
-            ? 'Goal reached its limit'
-            : 'Goal needs attention',
-      body: 'Open the conversation to review the result.',
-      key: `evo-goal:${goal.id}:${goal.status}`,
-      open: { type: 'agent', agentId },
-      data: { agentId, goalId: goal.id, status: goal.status },
     });
   }
   private remember(s: State, key: string) {
@@ -869,14 +740,11 @@ export class Engine {
       }
       // Give the next global usage request to a session that has waited longest.
       const ids = [
-        ...new Set([
-          ...this.store.state.jobs
+        ...new Set(
+          this.store.state.jobs
             .filter((j) => needsSchedulerCheck(j, now) && (this.nextCheckAt.get(j.id) ?? 0) <= now)
             .map((j) => j.agentId),
-          ...Object.entries(this.store.state.policies)
-            .filter(([, p]) => p.goal?.status === 'active')
-            .map(([id]) => id),
-        ]),
+        ),
       ].sort((a, b) => (this.usageMonitor.get(a)?.at ?? -1) - (this.usageMonitor.get(b)?.at ?? -1));
       if (this.reconnecting && !ids.length && !this.bridge.probe) {
         this.onReconnected();
@@ -1001,8 +869,6 @@ export class Engine {
           j.status = 'queued';
           j.wait = 'connection-retry';
           j.revision++;
-          if (j.goalId && s.policies[id]?.goal && s.policies[id].goal!.turns > 0)
-            s.policies[id].goal!.turns--;
         });
         this.nextCheckAt.delete(unknown.id);
         return;
@@ -1023,14 +889,6 @@ export class Engine {
     const agent = await this.bridge.snapshot(id);
     if (!current()) return;
     const observed = await this.observe(agent);
-    const goal = this.store.state.policies[id]?.goal;
-    if (goal?.status === 'active' && goal.expiresAt <= this.now()) {
-      await this.store.change((s) => {
-        s.policies[id].goal!.status = 'budget';
-        this.cancelAuto(s, id);
-      });
-      this.notifyGoal(id, { id: goal.id, status: 'budget' });
-    }
     const p = this.store.state.policies[id];
     if (!p || agent.archivedAt || agent.internal) return;
     const first = this.store.state.jobs.find((j) => j.agentId === id && queued(j) && !j.paused);
@@ -1056,27 +914,6 @@ export class Engine {
     if (p.paused && !authorized) {
       await this.wait(job.id, p.notice || 'paused');
       return;
-    }
-    if (job.goalId) {
-      const g = p.goal;
-      if (
-        !g ||
-        g.id !== job.goalId ||
-        g.status !== 'active' ||
-        g.turns >= g.maxTurns ||
-        g.expiresAt <= this.now()
-      ) {
-        let hitBudget = false;
-        await this.store.change((s) => {
-          this.cancelAuto(s, id);
-          if (s.policies[id].goal?.status === 'active') {
-            s.policies[id].goal!.status = 'budget';
-            hitBudget = true;
-          }
-        });
-        if (hitBudget && g) this.notifyGoal(id, { id: g.id, status: 'budget' });
-        return;
-      }
     }
     const checksQuota = job.trigger.kind === 'quota' || job.quotaHold;
     const previousUsage = this.usageMonitor.get(id);
@@ -1132,21 +969,16 @@ export class Engine {
       )
         return;
     }
-    const expiresAt =
-      job.goalId && p.goal ? Math.min(job.expiresAt, p.goal.expiresAt) : job.expiresAt;
+    const expiresAt = job.expiresAt;
     const allowed = () => !this.stopped && !this.store.fault && current() && this.now() < expiresAt;
     if (!allowed()) return;
     const jobId = job.id;
     await this.store.change((s) => {
       const j = s.jobs.find((j) => j.id === jobId)!;
-      const goal = j.goalId ? s.policies[id].goal : null;
       // The exact payload and stable message ID are durable before any send is attempted.
-      if (goal && j.source !== 'goal') goal.nonce = randomUUID();
-      j.frozenText = goal && j.source !== 'goal' ? goalPrompt(goal, j.text) : j.text;
+      j.frozenText = j.text;
       j.status = 'dispatching';
       j.wait = 'sending';
-      // A concurrent withdrawal still owns this revision if it stops the RPC before submission.
-      if (goal) goal.turns++;
     });
     job = this.store.state.jobs.find((j) => j.id === jobId)!;
     try {
@@ -1217,7 +1049,6 @@ export class Engine {
             this.nextCheckAt.set(jobId, this.now() + 30_000);
             j.wait = 'connection-retry';
           } else j.wait = timed ? 'queued' : 'idle-check';
-          if (j.goalId && s.policies[id].goal) s.policies[id].goal!.turns--;
         } else if (error instanceof SendRejected) {
           j.status = 'unknown';
           j.wait = 'outcome-unknown';

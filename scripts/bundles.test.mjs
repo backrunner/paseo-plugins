@@ -431,11 +431,9 @@ async function clientFixture({
               ? workspaceRowBadges.get('workspace-badge')
               : target === 'settings'
                 ? settingsScreens.get('automation')
-                : target === 'goal'
-                  ? panels.get('goal')
-                  : target === 'panel'
-                    ? panel
-                    : pills.find((p) => p.id === target).button.behavior.Content;
+                : target === 'panel'
+                  ? panel
+                  : pills.find((p) => p.id === target).button.behavior.Content;
     return React.createElement(
       query.QueryClientProvider,
       { client: queryClient },
@@ -630,7 +628,7 @@ test('client bundle uses native themed controls in wide/compact and light/dark s
         assert.equal(f.pills.find((p) => p.id === 'queue').button.visible, false);
         assert.ok(f.pills.every((p) => p.button.behavior.kind === 'popover'));
         assert.equal(f.openCount(), 0);
-        assert.deepEqual([...f.slash.keys()], ['evo-queue', 'evo-send', 'evo-retry', 'evo-goal']);
+        assert.deepEqual([...f.slash.keys()], ['evo-queue', 'evo-send', 'evo-retry']);
         for (const text of f.renderer.root.findAllByType('Text'))
           assert.ok(text.props.style?.color, 'Every text uses theme color');
         const popScrollViews = f.renderer.root.findAllByType('ScrollView');
@@ -939,9 +937,10 @@ test('retargeting a mounted popup cannot carry a draft into another conversation
   }
 });
 
-test('continuation is configured only in plugin settings; evo-goal opens its own guarded form', async () => {
+test('continuation is configured only in plugin settings and opening settings never creates work', async () => {
   const f = await clientFixture();
   try {
+    assert.equal(f.slash.has('evo-goal'), false);
     assert.equal(f.renderer.root.findAllByType('SettingsSwitch').length, 0);
     await f.reopen('settings');
     assert.equal(
@@ -962,22 +961,7 @@ test('continuation is configured only in plugin settings; evo-goal opens its own
         .some((n) => n.props.accessibilityLabel === 'Message'),
       false,
     );
-    await f.invokeSlash('evo-goal', 'finish the reviewed task');
-    await f.reopen('goal');
-    assert.equal(f.renderer.root.findAllByType('SettingsSwitch').length, 1);
-    assert.equal(
-      f.renderer.root
-        .findAllByType('TextInput')
-        .find((n) => n.props.accessibilityLabel === 'Objective').props.value,
-      'finish the reviewed task',
-    );
-    assert.equal(
-      f.renderer.root
-        .findAllByType('Pressable')
-        .find((n) => n.props.accessibilityLabel === 'Create goal').props.disabled,
-      true,
-    );
-    assert.equal(f.state.jobs.length, 0, 'Opening settings or a goal form never creates work');
+    assert.equal(f.state.jobs.length, 0, 'Opening settings never creates work');
   } finally {
     await f.dispose();
   }

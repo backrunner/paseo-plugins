@@ -252,7 +252,6 @@ test('adapter normalizes quota, verifies history and uses an isolated writer wit
   });
   const bridge = new LocalBridge(home, 'simulation', mock.factory);
   assert.equal((await bridge.usage('a'))[0].windows[0].remaining, 25);
-  assert.equal(await bridge.turnText('a', 't'), 'done');
   assert.deepEqual(await bridge.latestUserMessageIds('a'), ['m']);
   const snapshot = await bridge.snapshot('a');
   await bridge.send('a', 'hello', 'stable-id', snapshot, () => true);

@@ -195,16 +195,6 @@ export function QueuePanel(props: PluginAgentPanelProps) {
     </Boundary>
   );
 }
-export function GoalPanel(props: PluginAgentPanelProps) {
-  return (
-    <Boundary
-      key={`${props.host.id}:${props.params.agentId}`}
-      color={props.theme.colors.foreground}
-    >
-      <Panel {...props} agentId={props.params.agentId} initialSection="goal" fixedSection="goal" />
-    </Boundary>
-  );
-}
 export function AutomationEditor(props: PluginSurfaceProps & { agentId: string }) {
   return (
     <Boundary key={`${props.host.id}:${props.agentId}`} color={props.theme.colors.foreground}>
@@ -217,7 +207,7 @@ type PanelProps = Pick<PluginAgentPanelProps, 'theme' | 'layout' | 'host'> & {
   agentId: string;
   surface?: PanelSurface;
   initialSection?: Section;
-  fixedSection?: 'rules' | 'goal';
+  fixedSection?: 'rules';
 };
 function Popover(props: PluginButtonContentProps & { initialSection: Section }) {
   if (props.context !== 'agent') return null;
@@ -266,7 +256,6 @@ function Panel({
     edit = useRpc(api.edit),
     revise = useRpc(api.revise),
     save = useRpc(api.policy),
-    changeGoal = useRpc(api.goal),
     inspect = useRpc(api.inspectConnection);
   const query = useQuery({
     queryKey: ['evo-queue', host.id, agentId],
@@ -292,10 +281,6 @@ function Panel({
   const [rules, setRules] = useState<Policy | null>(null);
   const [rulesRevision, setRulesRevision] = useState(0);
   const [rulesReload, setRulesReload] = useState(0);
-  const [objective, setObjective] = useState(''),
-    [turns, setTurns] = useState('10'),
-    [hours, setHours] = useState('24');
-  const [nativeOff, setNativeOff] = useState(false);
   const focused = useSyncExternalStore(
     subscribeFocus,
     () => getFocus(draftKey),
@@ -304,7 +289,6 @@ function Panel({
   useEffect(() => {
     if (focused && surface === 'panel') {
       if (!fixedSection) setSection(focused.section);
-      if (focused.objective) setObjective(focused.objective);
     }
   }, [focused, surface, fixedSection]);
   const pendingRequest = useRef<{ payload: string; id: string } | null>(
@@ -408,7 +392,6 @@ function Panel({
   const editChanged = Boolean(
     editing && jobs.find((j) => j.id === editing.id)?.revision !== editing.revision,
   );
-  const g = policy.goal;
   const fg = theme.colors.foreground,
     muted = theme.colors.foregroundMuted;
   const row = {
@@ -573,18 +556,6 @@ function Panel({
       if (name === 'withdraw')
         toast.show(c('已撤回消息', 'Message withdrawn'), { variant: 'info' });
     });
-  const goalAction = (actionName: 'pause' | 'resume' | 'clear') =>
-    run(async () => {
-      await changeGoal({ agentId, revision: state!.revision, action: actionName });
-      toast.show(
-        actionName === 'pause'
-          ? c('已暂停目标', 'Goal paused')
-          : actionName === 'resume'
-            ? c('已恢复目标', 'Goal resumed')
-            : c('已清除目标', 'Goal cleared'),
-        { variant: 'info' },
-      );
-    });
 
   const atParts = at.split(' ');
   const atDate = atParts[0] ?? '';
@@ -645,8 +616,7 @@ function Panel({
         ? c('正在连接主机…', 'Connecting to host…')
         : c('主机连接已断开，正在重连…', 'Host disconnected, reconnecting…')
       : '';
-  const showContinuationStatus =
-    section === 'rules' || section === 'goal' || policy.automatic || Boolean(policy.goal);
+  const showContinuationStatus = section === 'rules' || policy.automatic;
 
   const header =
     !fixedSection && (section === 'queue' || section === 'compose') ? (
@@ -1112,7 +1082,6 @@ function Panel({
                 now={query.data?.now ?? Date.now()}
                 editingId={editing?.id}
                 editDisabled={Boolean(pendingRequest.current)}
-                goalObjective={g?.objective}
                 onEdit={(j) => {
                   if (editing?.id === j.id) setSection('compose');
                   else beginEdit(j);
@@ -1226,169 +1195,6 @@ function Panel({
                 </View>
               </SettingsSection>
             </View>
-          ) : null}
-          {section === 'goal' ? (
-            <SettingsSection title={c('目标', 'Goal')}>
-              <HostCard>
-                {g ? (
-                  <View style={{ padding: 12, gap: 10 }}>
-                    <Text style={{ ...label, fontWeight: '500' }}>{g.objective}</Text>
-                    <View style={{ gap: 5 }}>
-                      <View style={{ ...row, justifyContent: 'space-between' }}>
-                        <Text
-                          style={{
-                            ...hint,
-                            color:
-                              g.status === 'completed'
-                                ? colors.success
-                                : g.status === 'blocked' || g.status === 'budget'
-                                  ? colors.danger
-                                  : g.status === 'active'
-                                    ? theme.colors.accent
-                                    : colors.warning,
-                            fontWeight: '500',
-                          }}
-                        >
-                          {
-                            {
-                              active: c('进行中', 'Active'),
-                              paused: c('已暂停', 'Paused'),
-                              blocked: c('需要处理', 'Needs attention'),
-                              completed: c('模型报告已完成', 'Model reported completion'),
-                              budget: c('已达到预算或期限', 'Budget or deadline reached'),
-                            }[g.status]
-                          }
-                        </Text>
-                        <Text style={hint}>
-                          {c(`第 ${g.turns} / ${g.maxTurns} 轮`, `Turn ${g.turns} / ${g.maxTurns}`)}
-                        </Text>
-                      </View>
-                      <View
-                        style={{
-                          height: 4,
-                          borderRadius: 2,
-                          backgroundColor: theme.colors.surface2,
-                          overflow: 'hidden',
-                        }}
-                      >
-                        <View
-                          style={{
-                            height: 4,
-                            borderRadius: 2,
-                            width: `${Math.min(100, Math.round((g.turns / Math.max(1, g.maxTurns)) * 100))}%`,
-                            backgroundColor:
-                              g.status === 'completed'
-                                ? colors.success
-                                : g.status === 'blocked' || g.status === 'budget'
-                                  ? colors.danger
-                                  : theme.colors.accent,
-                          }}
-                        />
-                      </View>
-                    </View>
-                    {g.progress ? (
-                      <Text selectable style={label}>
-                        {g.progress}
-                      </Text>
-                    ) : null}
-                    {g.evidence.map((e, i) => (
-                      <Text key={i} selectable style={hint}>
-                        • {e}
-                      </Text>
-                    ))}
-                    <View style={row}>
-                      {g.status === 'active' ? (
-                        <Button
-                          {...buttonProps}
-                          title={c('暂停目标', 'Pause goal')}
-                          action={() => {
-                            void goalAction('pause');
-                          }}
-                        />
-                      ) : !['completed', 'budget'].includes(g.status) ? (
-                        <Button
-                          {...buttonProps}
-                          primary
-                          title={c('恢复目标', 'Resume goal')}
-                          action={() => {
-                            void goalAction('resume');
-                          }}
-                        />
-                      ) : null}
-                      <Button
-                        {...buttonProps}
-                        quiet
-                        title={c('清除目标', 'Clear goal')}
-                        action={() => {
-                          void goalAction('clear');
-                        }}
-                      />
-                    </View>
-                  </View>
-                ) : (
-                  <>
-                    <View style={{ padding: layout.compact ? 12 : 14 }}>
-                      <TextInput
-                        accessibilityLabel={c('目标描述', 'Objective')}
-                        value={objective}
-                        onChangeText={setObjective}
-                        maxLength={8000}
-                        multiline
-                        placeholder={c(
-                          '描述目标与完成条件',
-                          'Describe the objective and completion criteria',
-                        )}
-                        placeholderTextColor={muted}
-                        style={{ ...input, minHeight: 88, textAlignVertical: 'top' }}
-                      />
-                    </View>
-                    <SettingsInput
-                      label={c('最多回合', 'Maximum turns')}
-                      initialValue={turns}
-                      onChangeText={setTurns}
-                    />
-                    <SettingsInput
-                      label={c('有效小时数', 'Expires after hours')}
-                      initialValue={hours}
-                      onChangeText={setHours}
-                    />
-                    {provider === 'codex' ? (
-                      <SettingsSwitch
-                        label={c('已关闭本会话的原生 /goal', 'Native /goal is off in this session')}
-                        value={nativeOff}
-                        onValueChange={setNativeOff}
-                      />
-                    ) : null}
-                  </>
-                )}
-              </HostCard>
-              {!g ? (
-                <View style={{ ...row, justifyContent: 'flex-end' }}>
-                  <Button
-                    {...buttonProps}
-                    primary
-                    fullWidth={layout.compact}
-                    title={c('建立目标', 'Create goal')}
-                    disabled={!objective.trim() || (provider === 'codex' && !nativeOff)}
-                    action={() => {
-                      void run(async () => {
-                        await changeGoal({
-                          agentId,
-                          revision: state!.revision,
-                          action: 'create',
-                          objective,
-                          maxTurns: Number(turns),
-                          hours: Number(hours),
-                          nativeGoalOff: nativeOff,
-                        });
-                        setObjective('');
-                        toast.show(c('已建立目标', 'Goal created'), { variant: 'success' });
-                      });
-                    }}
-                  />
-                </View>
-              ) : null}
-            </SettingsSection>
           ) : null}
         </>
       ) : null}

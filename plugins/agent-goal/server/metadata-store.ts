@@ -26,10 +26,6 @@ export const storedPluginGoalSchema = z.object({
   id: z.string().min(1),
   objective: z.string().min(1),
   state: goalLifecycleStateSchema,
-  autoContinueEnabled: z.boolean().optional(),
-  autoContinueCount: z.number().int().nonnegative().default(0),
-  lastProgressHash: z.string().optional(),
-  stalledAutoTurns: z.number().int().nonnegative().default(0),
   updatedAtMs: z.number().int().nonnegative(),
 });
 export type StoredPluginGoal = z.output<typeof storedPluginGoalSchema>;
@@ -105,8 +101,6 @@ export function toPluginGoalRecord(stored: StoredPluginGoal): GoalRecord {
     objective: stored.objective,
     state: stored.state,
     engine: 'plugin-managed',
-    autoContinueEnabled: stored.autoContinueEnabled,
-    autoContinueCount: stored.autoContinueCount,
     updatedAtMs: stored.updatedAtMs,
   };
 }
@@ -349,6 +343,15 @@ export function reconcileTimerState(params: {
   }
 
   const turnEnding = intent.kind === 'observe' && intent.turnEnded === true;
+  if (
+    existingAnchor === null &&
+    turnEnding &&
+    goal.state === 'active' &&
+    turnStartedAtMs !== null &&
+    sameTrackedGoal
+  ) {
+    existingAnchor = turnStartedAtMs;
+  }
   const turnReplaced =
     existingAnchor !== null && turnStartedAtMs !== null && turnStartedAtMs > existingAnchor + 500;
 

@@ -419,13 +419,33 @@ test('GoalCoordinator manages Codex, Claude Code, and Antigravity native goals p
       assert.equal(agResumed.snapshot.goal?.state, 'active');
     }
 
+    // Antigravity agent reports a blocker during its active /goal turn -> settles as blocked on turn end
+    const agBlocked = await coordinator.mutateRpc(harness.paseo, {
+      agentId: 'agent_1',
+      operation: {
+        type: 'block',
+        reason: 'Need staging confirmation',
+        requiredUserAction: 'Confirm staging deployment',
+      },
+    });
+    assert.equal(agBlocked.ok, true);
+    harness.setTurnState('idle');
+    await coordinator.handleTurnEnded(harness.paseo, 'agent_1');
+    const agAfterBlock = await coordinator.inspectRpc(harness.paseo, 'agent_1');
+    assert.equal(agAfterBlock.ok, true);
+    if (agAfterBlock.ok) {
+      assert.equal(agAfterBlock.snapshot.goal?.state, 'blocked');
+      assert.equal(agAfterBlock.snapshot.note?.blockerReason, 'Need staging confirmation');
+      assert.equal(agAfterBlock.snapshot.note?.requiredUserAction, 'Confirm staging deployment');
+    }
+
     coordinator.dispose();
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('GoalCoordinator falls back to plugin-managed mode when native /goal is unavailable and supports auto-continue + notifications', async () => {
+test('GoalCoordinator falls back to passive tracked mode when native /goal is unavailable and sends notifications without injecting prompts', async () => {
   const tmpDir = await mkdtemp(join(os.tmpdir(), 'agent-goal-fallback-'));
   try {
     const harness = createFakePaseoHarness({
@@ -439,8 +459,6 @@ test('GoalCoordinator falls back to plugin-managed mode when native /goal is una
     const config: GoalPluginConfig = {
       ...DEFAULT_GOAL_PLUGIN_CONFIG,
       autoFallbackToPluginGoal: true,
-      pluginAutoContinue: true,
-      maxAutoContinueTurns: '3',
       notifyOnGoalBlockedOrDone: true,
     };
 
@@ -467,11 +485,15 @@ test('GoalCoordinator falls back to plugin-managed mode when native /goal is una
     assert.equal(started.snapshot.goal?.engine, 'plugin-managed');
     assert.equal(started.snapshot.nativeAvailable, false);
 
-    // Simulate turn start -> turn end -> auto-continue prompt queued!
+    // Simulate turn start -> turn end -> timer updates passively without injecting any continuation prompt!
     coordinator.recordTurnStarted('agent_1', Date.now() - 5_000);
     await coordinator.handleTurnEnded(harness.paseo, 'agent_1');
-    assert.equal(harness.sentPrompts.length, 1);
-    assert.match(harness.sentPrompts[0].text, /Agent Goal Auto-Continue \(1\/3\)/);
+    assert.equal(harness.sentPrompts.length, 0);
+    const inspectedAfterTurn = await coordinator.inspectRpc(harness.paseo, 'agent_1');
+    assert.equal(inspectedAfterTurn.ok, true);
+    if (inspectedAfterTurn.ok) {
+      assert.ok(inspectedAfterTurn.snapshot.timer.accumulatedSeconds >= 4);
+    }
 
     // Block goal -> notification sent and auto-continue stops
     const blocked = await coordinator.mutateRpc(harness.paseo, {

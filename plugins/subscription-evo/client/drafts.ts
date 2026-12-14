@@ -3,8 +3,8 @@ import type { Job } from '../shared/model';
 /** Retain slash input when Paseo has already cleared the composer and RPC fails. */
 export const drafts = new Map<string, string>();
 export const commandRequests = new Map<string, { payload: string; id: string }>();
-export type Section = 'compose' | 'queue' | 'rules' | 'goal';
-type Focus = { section: Section; objective?: string };
+export type Section = 'compose' | 'queue' | 'rules';
+type Focus = { section: Section };
 const focuses = new Map<string, Focus>();
 const listeners = new Set<() => void>();
 const queueListeners = new Set<() => void>();

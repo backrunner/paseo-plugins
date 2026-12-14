@@ -140,5 +140,5 @@ test('canResumeGoalState handles paused, blocked, usage_limited, and budget_limi
   assert.equal(defaults.showChatFooter, true);
   assert.equal(defaults.showWorkspaceBadge, true);
   assert.equal(defaults.autoFallbackToPluginGoal, true);
-  assert.equal(defaults.pluginAutoContinue, false);
+  assert.equal(defaults.notifyOnGoalBlockedOrDone, true);
 });

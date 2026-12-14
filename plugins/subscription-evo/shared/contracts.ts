@@ -160,16 +160,3 @@ export const policy = defineRpc({
   }),
   output: z.object({ ok: z.boolean() }),
 });
-export const goal = defineRpc({
-  name: 'goal.change',
-  input: z.object({
-    agentId: id,
-    revision: z.number().int(),
-    action: z.enum(['create', 'pause', 'resume', 'clear']),
-    objective: z.string().trim().min(1).max(8000).optional(),
-    maxTurns: z.number().int().min(1).max(100).default(10),
-    hours: z.number().min(0.1).max(168).default(24),
-    nativeGoalOff: z.boolean().default(false),
-  }),
-  output: z.object({ ok: z.boolean() }),
-});

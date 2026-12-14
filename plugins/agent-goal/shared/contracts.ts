@@ -101,8 +101,6 @@ export const goalRecordSchema = z.object({
   interrupted: z.boolean().optional(),
   nativeRounds: z.number().int().nonnegative().optional(),
   nativeReason: z.string().optional(),
-  autoContinueEnabled: z.boolean().optional(),
-  autoContinueCount: z.number().int().nonnegative().optional(),
   updatedAtMs: z.number().int().nonnegative().optional(),
 });
 export type GoalRecord = z.output<typeof goalRecordSchema>;
@@ -176,7 +174,6 @@ export const goalMutationOperationSchema = z.discriminatedUnion('type', [
     type: z.literal('start'),
     objective: goalObjectiveSchema,
     checklistTitles: z.array(z.string().trim().min(1).max(280)).max(24).optional(),
-    autoContinue: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('replace'),
@@ -214,10 +211,6 @@ export const goalMutationOperationSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('checklist_remove'),
     itemId: z.string().min(1).max(64),
-  }),
-  z.object({
-    type: z.literal('toggle_auto_continue'),
-    enabled: z.boolean(),
   }),
 ]);
 export type GoalMutationOperation = z.output<typeof goalMutationOperationSchema>;
@@ -278,8 +271,6 @@ export const goalPluginConfigSchema = z.object({
   showChatFooter: z.boolean().default(true),
   showWorkspaceBadge: z.boolean().default(true),
   autoFallbackToPluginGoal: z.boolean().default(true),
-  pluginAutoContinue: z.boolean().default(false),
-  maxAutoContinueTurns: z.enum(['3', '5', '8', '15']).default('8'),
   notifyOnGoalBlockedOrDone: z.boolean().default(true),
 });
 export type GoalPluginConfig = z.output<typeof goalPluginConfigSchema>;

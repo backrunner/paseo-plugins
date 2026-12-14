@@ -11,7 +11,7 @@ export function antigravityControlMetadataKey(sessionId: string): string {
 
 export const antigravityControlStateSchema = z.object({
   turnId: z.string().min(1),
-  pausedGoal: goalRecordSchema.extend({ state: z.literal('paused') }).nullable(),
+  pausedGoal: goalRecordSchema.extend({ state: z.enum(['paused', 'blocked']) }).nullable(),
 });
 export type AntigravityControlState = z.output<typeof antigravityControlStateSchema>;
 

@@ -17,7 +17,6 @@ export interface Bridge {
   probe?(): Promise<void>;
   snapshot(id: string): Promise<Agent>;
   usage(id: string): Promise<QuotaReport[]>;
-  turnText(id: string, turnId: string): Promise<string | null>;
   hasMessage(id: string, messageId: string): Promise<boolean>;
   latestUserMessageIds(id: string): Promise<string[]>;
   send(
@@ -309,11 +308,6 @@ export class LocalBridge implements Bridge, LaunchBridge {
     );
     if (page.error || page.gap || page.staleCursor) throw new Error('History is incomplete');
     return page.entries;
-  }
-  async turnText(id: string, turnId: string) {
-    const entries = (await this.history(id)).filter((e) => e.turnId === turnId);
-    const text = entries.flatMap((e) => (e.item.type === 'assistant_message' ? [e.item.text] : []));
-    return text.length ? text.join('\n') : null;
   }
   async hasMessage(id: string, messageId: string) {
     return (await this.history(id)).some(

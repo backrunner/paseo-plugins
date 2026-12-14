@@ -2,7 +2,6 @@ import {
   useActionHandler,
   useActionScope,
   useComposers,
-  useSettings,
   useTranslation,
   type PluginComposer,
   type PluginHostProps,
@@ -19,10 +18,8 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, Text, View } from 'react-native';
 import {
-  DEFAULT_GOAL_PLUGIN_CONFIG,
   canResumeGoalState,
   formatElapsedDuration,
-  goalPluginSettings,
   summarizeChecklist,
   type GoalChecklistItem,
   type GoalEngineKind,
@@ -59,9 +56,6 @@ export function GoalWorkbench({
 }: GoalWorkbenchProps) {
   const { t, locale } = useTranslation(messages);
   const toast = useSafeToast();
-  const settingsState = useSettings(goalPluginSettings);
-  const config =
-    settingsState.status === 'ready' ? settingsState.values : DEFAULT_GOAL_PLUGIN_CONFIG;
 
   const {
     meta,
@@ -99,7 +93,6 @@ export function GoalWorkbench({
   const [draftText, setDraftText] = useState('');
   const [showStepsInput, setShowStepsInput] = useState(false);
   const [draftMilestones, setDraftMilestones] = useState('');
-  const [draftAutoContinue, setDraftAutoContinue] = useState(config.pluginAutoContinue);
 
   const [handoffDraft, setHandoffDraft] = useState('');
   const seededHandoffKeyRef = useRef<string | null>(null);
@@ -138,10 +131,6 @@ export function GoalWorkbench({
       setEditorMode((current) => (current === 'start' ? 'closed' : current));
     }
   }, [hasSnapshot, hasGoal, hasHandoff]);
-
-  useEffect(() => {
-    setDraftAutoContinue(config.pluginAutoContinue);
-  }, [config.pluginAutoContinue]);
 
   const effectiveState = goal?.state ?? meta?.summary?.state ?? null;
   const effectiveInterrupted = goal?.interrupted ?? meta?.summary?.interrupted;
@@ -200,7 +189,6 @@ export function GoalWorkbench({
         type: 'start',
         objective: trimmed,
         ...(checklistTitles.length > 0 ? { checklistTitles } : {}),
-        ...(engine === 'plugin-managed' ? { autoContinue: draftAutoContinue } : {}),
       });
       if (res.ok) {
         setDraftText('');
@@ -411,13 +399,6 @@ export function GoalWorkbench({
               · {t('roundsCount', { count: goal.nativeRounds })}
             </Text>
           )}
-
-          {goal?.engine === 'plugin-managed' &&
-            (goal.autoContinueEnabled ?? config.pluginAutoContinue) && (
-              <Text style={{ color: c.accent, fontSize: sm }}>
-                · {t('autoContinueShort', { count: goal.autoContinueCount ?? 0 })}
-              </Text>
-            )}
 
           {snapshot?.pendingDelivery && (
             <Text style={{ color: c.statusWarning, fontSize: sm }}>
@@ -889,30 +870,6 @@ export function GoalWorkbench({
             />
           )}
 
-          {editorMode === 'start' && engine === 'plugin-managed' && (
-            <Pressable
-              accessibilityRole="switch"
-              accessibilityState={{ checked: draftAutoContinue }}
-              onPress={() => setDraftAutoContinue((v) => !v)}
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                paddingVertical: 2,
-              }}
-            >
-              <Text style={{ color: c.foregroundMuted, fontSize: sm }}>
-                {t('autoContinueToggle')}
-              </Text>
-              <Icon
-                name={draftAutoContinue ? 'ToggleRight' : 'ToggleLeft'}
-                size={20}
-                color={draftAutoContinue ? c.accent : c.foregroundMuted}
-              />
-            </Pressable>
-          )}
-
           <View
             style={{
               flexDirection: 'row',
@@ -1095,23 +1052,6 @@ export function GoalWorkbench({
                     colors={c}
                     sm={sm}
                     onPress={() => void mutate({ type: 'complete' })}
-                  />
-                )}
-
-                {goal.engine === 'plugin-managed' && goal.state !== 'complete' && (
-                  <IconOnlyAction
-                    icon="Repeat"
-                    label={t('autoContinueToggle')}
-                    active={Boolean(goal.autoContinueEnabled ?? config.pluginAutoContinue)}
-                    disabled={isMutating}
-                    compact={compact}
-                    colors={c}
-                    onPress={() =>
-                      void mutate({
-                        type: 'toggle_auto_continue',
-                        enabled: !(goal.autoContinueEnabled ?? config.pluginAutoContinue),
-                      })
-                    }
                   />
                 )}
               </View>

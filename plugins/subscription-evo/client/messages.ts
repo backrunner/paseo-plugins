@@ -5,7 +5,6 @@ export const messages = defineTranslations({
     en: {
       queue: 'Evo queue',
       send: 'Queue a message',
-      goal: 'Manage a goal',
       retry: 'Manage retries',
       later: 'Send later',
       pending: 'Queue · {{count}}',
@@ -18,7 +17,6 @@ export const messages = defineTranslations({
     'zh-CN': {
       queue: 'Evo 队列',
       send: '将消息加入队列',
-      goal: '管理目标',
       retry: '管理重试',
       later: '稍后发送',
       pending: '队列 · {{count}}',
@@ -128,9 +126,6 @@ export const reasons: Record<string, [string, string]> = {
   'error-unknown': ['发生未知错误', 'Unrecognized error'],
   'error-quota': ['额度已耗尽', 'Quota exhausted'],
   'queue-already-pending': ['已有排队消息', 'Queued message pending'],
-  'goal-report-missing': ['缺少进展报告', 'Missing progress report'],
-  'goal-needs-review': ['目标需要处理', 'Goal needs attention'],
-  'goal-queue-conflict': ['请先处理排队消息', 'Resolve queued messages first'],
   'delivery-review': ['等待同步状态', 'Syncing status'],
   'post-send-sync': ['已发送', 'Sent'],
   archived: ['会话已归档', 'Session archived'],

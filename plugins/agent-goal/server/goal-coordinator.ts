@@ -157,7 +157,6 @@ export class GoalCoordinator {
       });
 
       await this.maybeSendTransitionNotification(raw.agent, snapshot);
-      await this.maybeRunPluginAutoContinue(paseo, raw, snapshot);
     } catch (err) {
       if (!(err instanceof GoalFaultError)) {
         console.warn(
@@ -545,6 +544,9 @@ export class GoalCoordinator {
 
     const prevTimer = readStoredTimer(agent.metadata);
     const intent: TimerSyncIntent = options.intent ?? { kind: 'observe' };
+    if (intent.kind === 'reset' && this.turnStartTimes.has(agent.id)) {
+      this.turnStartTimes.set(agent.id, nowMs);
+    }
     const { nextStored: nextTimer, view: timerView } = reconcileTimerState({
       previous: prevTimer,
       goal,
@@ -753,23 +755,6 @@ export class GoalCoordinator {
         });
       }
 
-      if (operation.type === 'toggle_auto_continue') {
-        const storedPlugin = readStoredPluginGoal(before.agent.metadata, before.scopeKey);
-        if (!storedPlugin) throw new GoalFaultError('no_active_goal');
-        const updated: StoredPluginGoal = {
-          ...storedPlugin,
-          autoContinueEnabled: operation.enabled,
-          autoContinueCount: operation.enabled ? 0 : storedPlugin.autoContinueCount,
-          stalledAutoTurns: 0,
-          updatedAtMs: Date.now(),
-        };
-        await paseo.agents
-          .ref(agentId)
-          .setMetadata({ [pluginGoalKey(before.scopeKey)]: updated } as Record<string, never>);
-        const refreshed = await this.inspectRaw(paseo, agentId, signal, false);
-        return this.finalizeSnapshot(paseo, refreshed);
-      }
-
       // Cross-provider handoff adoption
       if (operation.type === 'handoff') {
         return this.executeHandoff(paseo, before, operation.objectiveOverride, signal);
@@ -858,9 +843,6 @@ export class GoalCoordinator {
           id: randomUUID(),
           objective: operation.objective,
           state: 'active',
-          autoContinueEnabled: operation.autoContinue,
-          autoContinueCount: 0,
-          stalledAutoTurns: 0,
           updatedAtMs: nowMs,
         };
         nextChecklist = operation.checklistTitles
@@ -875,9 +857,6 @@ export class GoalCoordinator {
           id: existing?.id ?? randomUUID(),
           objective: operation.objective,
           state: 'active',
-          autoContinueEnabled: existing?.autoContinueEnabled,
-          autoContinueCount: 0,
-          stalledAutoTurns: 0,
           updatedAtMs: nowMs,
         };
         nextNote = prevNote?.currentStep
@@ -896,7 +875,6 @@ export class GoalCoordinator {
           ...existing,
           objective: combined,
           state: 'active',
-          stalledAutoTurns: 0,
           updatedAtMs: nowMs,
         };
         break;
@@ -920,8 +898,6 @@ export class GoalCoordinator {
         nextGoal = {
           ...existing,
           state: 'active',
-          autoContinueCount: 0,
-          stalledAutoTurns: 0,
           updatedAtMs: nowMs,
         };
         nextNote = prevNote?.currentStep
@@ -1489,6 +1465,31 @@ export class GoalCoordinator {
       });
     }
 
+    if (operation.type === 'block') {
+      if (!before.goal || !before.antigravityTurnId) {
+        throw new GoalFaultError('no_active_goal');
+      }
+      const { interrupted: _ignored, ...cleanGoal } = before.goal;
+      await handle.setMetadata({
+        [antigravityControlMetadataKey(sessionId)]: {
+          turnId: before.antigravityTurnId,
+          pausedGoal: { ...cleanGoal, state: 'blocked' as const },
+        },
+      } as Record<string, never>);
+      const after = await this.inspectRaw(paseo, agentId, signal, false);
+      const snapshot = await this.finalizeSnapshot(paseo, after, {
+        migratedNote: {
+          blockerReason: operation.reason,
+          ...(operation.requiredUserAction
+            ? { requiredUserAction: operation.requiredUserAction }
+            : {}),
+          updatedAtMs: Date.now(),
+        },
+      });
+      await this.maybeSendTransitionNotification(after.agent, snapshot);
+      return snapshot;
+    }
+
     throw new GoalFaultError('native_unsupported');
   }
 
@@ -1503,6 +1504,19 @@ export class GoalCoordinator {
     if (!before.sessionId) throw new GoalFaultError('agent_unavailable');
     const { env } = await this.getProviderEnv(paseo, 'opencode');
     const endpoint = resolveOpenCodeEndpoint(env);
+
+    if (operation.type === 'block') {
+      if (!before.goal) throw new GoalFaultError('no_active_goal');
+      return this.finalizeSnapshot(paseo, before, {
+        migratedNote: {
+          blockerReason: operation.reason,
+          ...(operation.requiredUserAction
+            ? { requiredUserAction: operation.requiredUserAction }
+            : {}),
+          updatedAtMs: Date.now(),
+        },
+      });
+    }
 
     let cmd: 'set' | 'pause' | 'resume' | 'clear';
     let targetObjective: string | undefined;
@@ -1642,8 +1656,6 @@ export class GoalCoordinator {
         id: randomUUID(),
         objective,
         state: candidate.state,
-        autoContinueCount: 0,
-        stalledAutoTurns: 0,
         updatedAtMs: nowMs,
       };
       await paseo.agents.ref(before.agent.id).setMetadata({
@@ -1790,30 +1802,9 @@ export class GoalCoordinator {
         }));
       }
 
-      // Reset stall counter on plugin-managed goal whenever meaningful progress is reported
-      const storedPlugin = readStoredPluginGoal(before.agent.metadata, before.scopeKey);
-      let extraMetadataPatch: Record<string, unknown> | undefined;
-      if (storedPlugin && storedPlugin.id === goalId) {
-        const progressHash = JSON.stringify({
-          step: nextNote.currentStep,
-          checklist: nextChecklist,
-        });
-        if (progressHash !== storedPlugin.lastProgressHash) {
-          extraMetadataPatch = {
-            [pluginGoalKey(before.scopeKey)]: {
-              ...storedPlugin,
-              lastProgressHash: progressHash,
-              stalledAutoTurns: 0,
-              updatedAtMs: nowMs,
-            },
-          };
-        }
-      }
-
       return this.finalizeSnapshot(paseo, before, {
         migratedNote: nextNote,
         ...(nextChecklist ? { migratedChecklist: nextChecklist } : {}),
-        ...(extraMetadataPatch ? { extraMetadataPatch } : {}),
       });
     });
   }
@@ -1921,76 +1912,6 @@ export class GoalCoordinator {
       })
       .catch(() => {});
   }
-
-  private async maybeRunPluginAutoContinue(
-    paseo: PaseoClient,
-    raw: RawInspection,
-    snapshot: GoalViewSnapshot,
-  ): Promise<void> {
-    const goal = snapshot.goal;
-    if (!goal || goal.engine !== 'plugin-managed' || goal.state !== 'active') return;
-
-    const config = this.getConfig();
-    const autoEnabled = goal.autoContinueEnabled ?? config.pluginAutoContinue;
-    if (!autoEnabled) return;
-
-    const stored = readStoredPluginGoal(raw.agent.metadata, raw.scopeKey);
-    if (!stored || stored.state !== 'active') return;
-
-    // Never auto-continue if the agent is waiting on permission or errored.
-    if (
-      raw.agent.status === 'error' ||
-      raw.agent.attentionReason === 'permission' ||
-      raw.agent.attentionReason === 'error'
-    ) {
-      return;
-    }
-
-    const maxTurns = Number.parseInt(config.maxAutoContinueTurns, 10) || 8;
-    const nextCount = stored.autoContinueCount + 1;
-    const nextStalled = stored.stalledAutoTurns + 1;
-
-    if (nextCount > maxTurns || nextStalled > 3) {
-      const pausedGoal: StoredPluginGoal = {
-        ...stored,
-        state: 'paused',
-        updatedAtMs: Date.now(),
-      };
-      await paseo.agents
-        .ref(raw.agent.id)
-        .setMetadata({ [pluginGoalKey(raw.scopeKey)]: pausedGoal } as Record<string, never>)
-        .catch(() => {});
-      return;
-    }
-
-    const updatedGoal: StoredPluginGoal = {
-      ...stored,
-      autoContinueCount: nextCount,
-      stalledAutoTurns: nextStalled,
-      updatedAtMs: Date.now(),
-    };
-    await paseo.agents
-      .ref(raw.agent.id)
-      .setMetadata({ [pluginGoalKey(raw.scopeKey)]: updatedGoal } as Record<string, never>)
-      .catch(() => {});
-
-    const pendingItems = snapshot.checklist
-      .filter((item) => item.status !== 'done' && item.status !== 'skipped')
-      .map((item) => `- [${item.status}] ${item.title}`)
-      .join('\n');
-
-    const promptLines = [
-      `[Agent Goal Auto-Continue (${nextCount}/${maxTurns})]`,
-      `Active Goal (ID: ${goal.id}): ${goal.objective}`,
-      ...(pendingItems ? [`Remaining checklist:\n${pendingItems}`] : []),
-      `Continue working toward the objective. Update progress/checklist with \`${GOAL_TOOL_NAME}\` as you complete milestones. When all acceptance criteria are verified, call \`${GOAL_TOOL_NAME}\` with \`{"operation":{"type":"complete"}}\`. If you need user input or hit an external blocker, call \`${GOAL_TOOL_NAME}\` with \`{"operation":{"type":"block","reason":"..."}}\` instead of guessing.`,
-    ];
-
-    await paseo.agents
-      .ref(raw.agent.id)
-      .send(promptLines.join('\n\n'), { activeTurnBehavior: 'queue' })
-      .catch(() => {});
-  }
 }
 
 const toolChecklistEntrySchema = z.object({
@@ -2074,7 +1995,7 @@ const agentGoalToolInputSchema = z.object({
         .trim()
         .max(400)
         .optional()
-        .describe('Short completion summary (used for plugin-managed goals).'),
+        .describe('Short completion summary (used when native /goal is unavailable).'),
     }),
     z.object({
       type: z.literal('block'),
@@ -2212,11 +2133,11 @@ export function buildProviderGoalPromptGuidance(provider: string): string {
     );
   } else if (provider === 'antigravity') {
     sharedGuidance.push(
-      `In Antigravity, if \`read\` shows a paused Goal with \`interrupted: true\` (stopped early when a user message interrupted the /goal turn), answer the user's message first and then call \`resume\` unless the user asked to stop or pause.`,
+      `In Antigravity, if \`read\` shows a paused Goal with \`interrupted: true\` (stopped early when a user message interrupted the /goal turn), answer the user's message first and then call \`resume\` unless the user asked to stop or pause. If blocked on user input, call \`block\` with \`reason\` and \`requiredUserAction\`.`,
     );
   } else {
     sharedGuidance.push(
-      `When using Paseo's plugin-managed Goal engine, call \`complete\` once all acceptance criteria are verified, or \`block\` with a concrete \`reason\` and \`requiredUserAction\` if blocked on user input.`,
+      `When tracking a Goal without native /goal (\`engine: "plugin-managed"\`), call \`complete\` once all acceptance criteria are verified, or \`block\` with a concrete \`reason\` and \`requiredUserAction\` if blocked on user input.`,
     );
   }
 

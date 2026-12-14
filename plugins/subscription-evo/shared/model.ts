@@ -8,19 +8,6 @@ export const Trigger = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('at'), at: z.number().finite().nonnegative() }),
   z.object({ kind: z.literal('quota'), delay: Delay }),
 ]);
-export const Goal = z.object({
-  id: z.string(),
-  objective: z.string().min(1).max(8000),
-  status: z.enum(['active', 'paused', 'blocked', 'completed', 'budget']),
-  turns: z.number().int().nonnegative(),
-  maxTurns: z.number().int().min(1).max(100),
-  expiresAt: z.number(),
-  nonce: z.string(),
-  progress: z.string(),
-  evidence: z.array(z.string()).max(20),
-  noProgress: z.number().int().nonnegative(),
-  nativeGoalOff: z.boolean(),
-});
 export const Policy = z.object({
   automatic: z.boolean().default(false),
   paused: z.boolean().default(false),
@@ -33,7 +20,6 @@ export const Policy = z.object({
   retryCount: z.number().int().nonnegative().default(0),
   observedUserAt: z.string().nullable().default(null),
   providerKey: z.string().default(''),
-  goal: Goal.nullable().default(null),
   notice: z.string().default(''),
 });
 export const Job = z.object({
@@ -42,8 +28,7 @@ export const Job = z.object({
   agentId: z.string(),
   text: z.string().min(1).max(16000),
   trigger: Trigger,
-  source: z.enum(['user', 'retry', 'quota', 'goal']),
-  goalId: z.string().nullable(),
+  source: z.enum(['user', 'retry', 'quota']),
   createdAt: z.number(),
   expiresAt: z.number(),
   dueAt: z.number().nullable(),
@@ -125,7 +110,6 @@ export type Launch = z.infer<typeof Launch>;
 export type LaunchSummary = z.infer<typeof LaunchSummary>;
 export type Policy = z.infer<typeof Policy>;
 export type Trigger = z.infer<typeof Trigger>;
-export type Goal = z.infer<typeof Goal>;
 export const freshState = (): State => ({
   version: 1,
   revision: 0,
@@ -138,22 +122,18 @@ export const freshPolicy = (): Policy => Policy.parse({});
 export const queued = (job: Job) => job.status === 'queued';
 export const timedMessage = (job: Job) => job.source === 'user' && job.trigger.kind === 'at';
 
-export const GoalReport = z.object({
-  nonce: z.string(),
-  status: z.enum(['continue', 'completed', 'blocked', 'waiting-user']),
-  progress: z.string().min(1).max(2000),
-  evidence: z.array(z.string().min(1).max(1000)).max(20),
-});
-export function parseReport(text: string, nonce: string) {
-  const match = /<evo-report>\s*(\{[\s\S]*?\})\s*<\/evo-report>\s*$/.exec(text);
-  if (!match) return null;
-  try {
-    const result = GoalReport.parse(JSON.parse(match[1]));
-    return result.nonce === nonce ? result : null;
-  } catch {
-    return null;
-  }
-}
-export function goalPrompt(goal: Goal, prefix: string) {
-  return `${prefix}\n\nObjective: ${goal.objective}\nPrevious progress: ${goal.progress || 'None recorded'}\nWork within the existing user instructions and permissions. Stop for questions, permissions, or blockers. Verify completion with concrete evidence. End this turn with exactly one report:\n<evo-report>{"nonce":"${goal.nonce}","status":"continue|completed|blocked|waiting-user","progress":"What changed and what remains","evidence":["Specific test result or artifact"]}</evo-report>\nUse one status value. Use completed only if the objective is achieved with evidence. Do not start another native goal loop.`;
+export function migrateLegacyStateInput(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const record = raw as Record<string, unknown>;
+  if (!Array.isArray(record.jobs)) return raw;
+  const hasLegacyGoalJobs = record.jobs.some((job) =>
+    Boolean(job && typeof job === 'object' && (job as { source?: unknown }).source === 'goal'),
+  );
+  if (!hasLegacyGoalJobs) return raw;
+  return {
+    ...record,
+    jobs: record.jobs.filter(
+      (job) => !(job && typeof job === 'object' && (job as { source?: unknown }).source === 'goal'),
+    ),
+  };
 }

@@ -66,7 +66,6 @@ class SimulatedDaemon implements Bridge {
   sent: { id: string; text: string }[] = [];
   reports: QuotaReport[] = [];
   latest = '';
-  text = '';
   sendError = false;
   sendQueued = false;
   snapshotError = false;
@@ -84,9 +83,6 @@ class SimulatedDaemon implements Bridge {
   async usage() {
     this.usageCalls++;
     return structuredClone(this.reports);
-  }
-  async turnText() {
-    return this.text;
   }
   async hasMessage(_agentId: string, id: string) {
     return this.sent.some((s) => s.id === id);
@@ -239,7 +235,6 @@ test('scheduling queues one message atomically, keeps automation off and dedupli
   assert.equal(f.store.state.policies[f.id]!.automatic, false);
   assert.equal(f.store.state.policies[f.id]!.retry, false);
   assert.equal(f.store.state.policies[f.id]!.quotaResume, false);
-  assert.equal(f.store.state.policies[f.id]!.goal, null);
   await f.ready();
   assert.equal(f.daemon.sent.length, 0);
   assert.deepEqual(await f.engine.add(input), created);
@@ -776,7 +771,6 @@ test('all automation defaults off and events from existing unmanaged sessions re
   assert.equal(defaults.automatic, false);
   assert.equal(defaults.retry, false);
   assert.equal(defaults.quotaResume, false);
-  assert.equal(defaults.goal, null);
   for (const message of ['503 overloaded', 'usage limit reached']) {
     await f.end('failed', message);
     await f.ready();
@@ -1538,7 +1532,7 @@ test('a healthy session cannot mask another session losing its host connection',
   );
 });
 
-for (const action of ['save', 'goal', 'add'] as const)
+for (const action of ['save', 'add'] as const)
   test(`a model change before ${action} pauses continuation and resets user quota bindings`, async (t) => {
     const f = await fixture(t);
     await f.engine.add({
@@ -1554,16 +1548,6 @@ for (const action of ['save', 'goal', 'add'] as const)
     });
     f.daemon.agent.model = 'replacement-model';
     if (action === 'save') await f.policy({ automatic: true });
-    if (action === 'goal')
-      await f.engine.goal({
-        agentId: f.id,
-        revision: f.store.state.revision,
-        action: 'create',
-        objective: 'New goal',
-        maxTurns: 1,
-        hours: 1,
-        nativeGoalOff: true,
-      });
     if (action === 'add') await f.schedule('scheduled for replacement model');
     const original = f.store.state.jobs[0];
     assert.deepEqual(original.quotaIds, []);
@@ -1844,111 +1828,53 @@ test('a clean reload preserves every queued task, its order, conditions and poli
   assert.equal(next.state.jobs[2].status, 'queued');
 });
 
-test('a clean reload retains a goal budget and progress without creating another continuation', async (t) => {
+test('legacy 0.2.0 state.json containing removed evo-goal fields migrates cleanly on Store.open', async (t) => {
   const f = await fixture(t);
-  await f.policy({ automatic: true, retry: true, quotaResume: true });
-  await f.engine.goal({
-    agentId: f.id,
-    revision: f.store.state.revision,
-    action: 'create',
-    objective: 'Finish the existing task',
-    maxTurns: 8,
-    hours: 2,
+  await f.schedule('keep user scheduled message', f.now() + 60_000);
+  await f.policy({ automatic: true, retry: true });
+  const statePath = join(f.directory, 'state.json');
+  const raw = JSON.parse(await readFile(statePath, 'utf8'));
+  raw.policies[f.id].goal = {
+    id: 'legacy-goal-1',
+    objective: 'Old evo-goal entry',
+    status: 'paused',
+    turns: 2,
+    maxTurns: 10,
+    expiresAt: f.now() + 3_600_000,
+    nonce: 'nonce-1',
+    progress: 'Old progress',
+    evidence: [],
+    noProgress: 0,
     nativeGoalOff: true,
-  });
-  await f.store.change((s) => {
-    Object.assign(s.policies[f.id].goal!, {
-      turns: 3,
-      progress: 'Existing progress',
-      evidence: ['Saved evidence'],
-    });
-    s.jobs[0].dueAt = f.now() + 300_000;
-  });
-  const before = structuredClone(f.store.state);
-  const next = await f.restart();
-  assert.deepEqual(next.state, before);
-  await f.ready();
-  assert.equal(f.daemon.sent.length, 0);
-  assert.equal(next.state.jobs.length, before.jobs.length);
-  assert.deepEqual(next.state.policies[f.id].goal, before.policies[f.id].goal);
-});
-
-test('goal report nonce, progress, completion evidence and turn budget', async (t) => {
-  const f = await fixture(t);
-  await f.policy({ automatic: true });
-  await assert.rejects(
-    f.engine.goal({
-      agentId: f.id,
-      revision: f.store.state.revision,
-      action: 'create',
-      objective: 'Build',
-      maxTurns: 2,
-      hours: 1,
-      nativeGoalOff: false,
-    }),
-    /native/,
-  );
-  await f.engine.goal({
-    agentId: f.id,
-    revision: f.store.state.revision,
-    action: 'create',
-    objective: 'Build',
-    maxTurns: 2,
-    hours: 1,
-    nativeGoalOff: true,
-  });
-  await f.ready();
-  const report = (status: string, evidence: string[] = []) => {
-    f.daemon.text = `<evo-report>${JSON.stringify({ nonce: f.store.state.policies[f.id].goal!.nonce, status, progress: 'Tests added', evidence })}</evo-report>`;
   };
-  report('continue');
-  await f.end('completed');
-  await f.ready();
-  assert.equal(f.daemon.sent.length, 2);
-  report('completed', ['Tests passed']);
-  await f.end('completed');
-  assert.equal(f.store.state.policies[f.id].goal?.status, 'completed');
-  await f.ready();
-  assert.equal(f.daemon.sent.length, 2);
-});
-
-test('missing goal reports and exhausted budgets stop the loop', async (t) => {
-  for (const withReport of [true, false]) {
-    const f = await fixture(t);
-    await f.policy({ automatic: true });
-    await f.engine.goal({
-      agentId: f.id,
-      revision: f.store.state.revision,
-      action: 'create',
-      objective: 'Build',
-      maxTurns: 1,
-      hours: 1,
-      nativeGoalOff: true,
-    });
-    await f.ready();
-    if (withReport)
-      f.daemon.text = `<evo-report>${JSON.stringify({ nonce: f.store.state.policies[f.id].goal!.nonce, status: 'continue', progress: 'More work', evidence: [] })}</evo-report>`;
-    await f.end('completed');
-    await f.ready();
-    assert.equal(f.daemon.sent.length, 1);
-    assert.equal(f.store.state.policies[f.id].goal?.status, withReport ? 'budget' : 'paused');
+  raw.jobs[0].goalId = null;
+  raw.jobs.push({
+    ...raw.jobs[0],
+    id: randomUUID(),
+    requestId: 'goal:nonce-1',
+    source: 'goal',
+    goalId: 'legacy-goal-1',
+    text: 'continue\n\nObjective: Old evo-goal entry',
+  });
+  await f.engine.stop();
+  await writeFile(statePath, JSON.stringify(raw));
+  const reopened = new Store(f.directory);
+  await reopened.open();
+  try {
+    assert.equal(reopened.state.jobs.length, 1);
+    assert.equal(reopened.state.jobs[0]!.text, 'keep user scheduled message');
+    assert.equal('goalId' in reopened.state.jobs[0]!, false);
+    assert.equal('goal' in reopened.state.policies[f.id]!, false);
+    assert.equal(reopened.state.policies[f.id]!.retry, true);
+  } finally {
+    await reopened.close();
   }
 });
 
-test('custom providers use the same goal loop and repeated pre-send failures do not duplicate instructions', async (t) => {
+test('custom providers use retry continuation and repeated pre-send failures keep exact continueText', async (t) => {
   const f = await fixture(t);
   f.daemon.agent.provider = 'custom-provider';
   await f.policy({ automatic: true, retry: true, nativeGoalOff: false });
-  await f.engine.goal({
-    agentId: f.id,
-    revision: f.store.state.revision,
-    action: 'create',
-    objective: 'Build',
-    maxTurns: 5,
-    hours: 1,
-    nativeGoalOff: false,
-  });
-  await f.ready();
   await f.end('failed');
   f.advance(40_000);
   f.daemon.beforeSend = () => f.engine.fence();
@@ -1957,8 +1883,7 @@ test('custom providers use the same goal loop and repeated pre-send failures do 
   assert.equal(f.store.state.jobs.at(-1)?.text, 'continue');
   f.daemon.beforeSend = null;
   await f.ready();
-  assert.equal(f.daemon.sent.at(-1)?.text.match(/Objective:/g)?.length, 1);
-  assert.equal(f.store.state.policies[f.id].goal?.turns, 2);
+  assert.equal(f.daemon.sent.at(-1)?.text, 'continue');
 });
 
 test('teardown fences a pending idle check before it can deliver', async (t) => {

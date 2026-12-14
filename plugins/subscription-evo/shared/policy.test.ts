@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyError, quotaState, retryAfter, retryDelay } from './policy';
-import { parseReport } from './model';
 import { parseSend } from './commands';
 
 test('classification never treats bare 429, auth, context or tool errors as a transient failure', () => {
@@ -110,12 +109,4 @@ test('commands retain message separators, require timezones and validate delays'
   assert.throws(() => parseSend('at 2026-02-30T09:30Z -- continue'));
   assert.equal(parseSend('at 2026-11-16T09:30:00.000Z -- continue').trigger.kind, 'at');
   assert.throws(() => parseSend('idle -- '));
-});
-test('goal reports must be valid, end the reply and match this goal turn', () => {
-  const good =
-    '<evo-report>{"nonce":"n","status":"continue","progress":"a","evidence":[]}</evo-report>';
-  assert.equal(parseReport(good, 'n')?.status, 'continue');
-  assert.equal(parseReport(good, 'wrong'), null);
-  assert.equal(parseReport(`${good} more text`, 'n'), null);
-  assert.equal(parseReport('<evo-report>not json</evo-report>', 'n'), null);
 });

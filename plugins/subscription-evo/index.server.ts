@@ -456,9 +456,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(rpc.policy, async (input, context) =>
     (await requireEngine(context?.paseo, input.agentId)).save(input),
   );
-  server.handle(rpc.goal, async (input, context) =>
-    (await requireEngine(context?.paseo, input.agentId)).goal(input),
-  );
   const guard = async (operation: () => Promise<unknown> | undefined) => {
     try {
       await operation();
