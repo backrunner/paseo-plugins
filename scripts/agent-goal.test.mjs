@@ -241,7 +241,41 @@ test('agent-goal server bundle registers RPCs, settings, hooks, and injects goal
     assert.ok(modified, `hook modifies interactive ${provider} open request`);
     assert.equal(modified.tools.length, 1);
     assert.equal(modified.tools[0].name, 'goal_manager');
+    assert.equal(modified.tools[0].title, 'Manage Session Goal');
+    assert.doesNotMatch(modified.tools[0].description, /[\u4e00-\u9fff]/);
     assert.equal(modified.appendSystemPrompt.length, 1);
+    assert.ok(
+      modified.appendSystemPrompt[0].length <= 450,
+      `system prompt guidance stays compact (${modified.appendSystemPrompt[0].length} chars)`,
+    );
+    assert.doesNotMatch(modified.appendSystemPrompt[0], /[\u4e00-\u9fff]/);
+
+    // Repeated open (refresh/resume) never duplicates tools or prompt guidance
+    const reopened = await openHook({
+      request: {
+        ...modified,
+        agentId: `ag_${provider}`,
+        workspaceId: 'ws_1',
+        provider,
+        cwd: '/tmp',
+        reason: 'refresh',
+        purpose: 'interactive',
+        title: null,
+        background: false,
+        labels: {},
+        metadata: {},
+        capabilities: {
+          tools: true,
+          disabledTools: [],
+          appendSystemPrompt: true,
+          mcpServers: true,
+        },
+        env: {},
+        mcpServers: {},
+      },
+    });
+    assert.equal(reopened.tools.length, 1);
+    assert.equal(reopened.appendSystemPrompt.length, 1);
   }
 
   cleanup();

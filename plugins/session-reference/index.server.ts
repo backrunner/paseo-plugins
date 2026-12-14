@@ -50,15 +50,17 @@ export default function contribute(server: PluginServerContext) {
   const lifetime = new AbortController();
   const read = defineAgentTool({
     name: 'session_reference_read',
+    title: 'Read Session Reference',
     description:
-      'Read a Session Reference attachment on demand. Start with overview (verbatim initial request and recent excerpts, not a summary). Use page + nextBeforeSeq for older history; entry + entrySeq + offset for complete long messages. Only the referenced cutoff is readable. Check actual files and current user requirements before continuing.',
+      'Read a Session Reference attachment on demand. Start with `overview` (verbatim initial request and recent excerpts, not a summary). Use `page` with `beforeSeq` (`nextBeforeSeq` from a prior call) for older history, and `entry` with `entrySeq` and `offset` for chunked full text of long items. Only history up to the referenced cutoff is readable. Verify current workspace files and user requirements before acting.',
     input: readInput,
     execute: (input, { paseo, signal }) => result(() => new History(paseo, signal).read(input)),
   });
   const search = defineAgentTool({
     name: 'session_reference_search',
+    title: 'Search Session Reference',
     description:
-      'Search a referenced conversation for literal text. Each call scans at most 300 timeline items and returns at most 10 excerpts. Continue with nextBeforeSeq when non-null; zero matches in a partial scan is not proof of absence. Tool results are opt-in. Use session_reference_read entry for surrounding text.',
+      'Search a referenced conversation for literal case-insensitive text. Each call scans at most 300 timeline items and returns at most 10 excerpts. Continue scanning older items with `beforeSeq` set to the returned `nextBeforeSeq` when non-null; zero matches in a partial scan does not prove absence. Tool calls and results are opt-in via `includeTools`. Use `session_reference_read` (`view: "entry"`) for surrounding context.',
     input: searchInput,
     execute: (input, { paseo, signal }) => result(() => new History(paseo, signal).search(input)),
   });
@@ -78,7 +80,21 @@ export default function contribute(server: PluginServerContext) {
 
   const remove = server.addHook('agent.open.before', async ({ request }) => {
     if (request.purpose === 'history') return;
-    return { ...request, tools: [...request.tools, read, search] };
+    const capabilities = (
+      request as {
+        capabilities?: {
+          tools?: boolean;
+          disabledTools?: readonly string[];
+        };
+      }
+    ).capabilities;
+    if (capabilities?.tools === false) return;
+    const disabled = capabilities?.disabledTools ?? [];
+    const toAdd = [read, search].filter(
+      (tool) => !disabled.includes(tool.name) && !request.tools.some((t) => t.name === tool.name),
+    );
+    if (toAdd.length === 0) return;
+    return { ...request, tools: [...request.tools, ...toAdd] };
   });
   return () => {
     lifetime.abort();

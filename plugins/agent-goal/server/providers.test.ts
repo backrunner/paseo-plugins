@@ -7,7 +7,11 @@ import test from 'node:test';
 import { inspectAntigravityTimelineGoal } from './antigravity-adapter';
 import { inspectClaudeTranscriptGoal } from './claude-adapter';
 import { readCodexSqliteGoal, resolveCodexSqliteDir } from './codex-adapter';
-import { buildHandoffAndSummaryPatch, reconcileTimerState } from './metadata-store';
+import {
+  buildHandoffAndSummaryPatch,
+  buildStaleMetadataCleanupPatch,
+  reconcileTimerState,
+} from './metadata-store';
 import { readTopLevelTomlString } from './toml-lite';
 
 test('readTopLevelTomlString parses top-level keys and ignores table sections', () => {
@@ -361,4 +365,38 @@ test('reconcileTimerState commits pre-edit turn seconds, ticks immediately on ne
     nowMs: 58_500,
   });
   assert.deepEqual(secondPatch, {});
+
+  // Storage efficiency: timer stores only 16-char hash (never full objective), empty sessions write 0 bytes,
+  // clearing a goal deletes summary key, and stale session keys are pruned automatically.
+  assert.equal(step3.nextStored?.objective, undefined);
+  assert.equal(step3.nextStored?.objectiveHash?.length, 16);
+
+  const emptySessionPatch = buildHandoffAndSummaryPatch({
+    snapshot: { ...snapshot1, goal: null },
+    existingMetadata: {},
+    nowMs: 60_000,
+  });
+  assert.deepEqual(emptySessionPatch, {});
+
+  const clearedSessionPatch = buildHandoffAndSummaryPatch({
+    snapshot: { ...snapshot1, goal: null },
+    existingMetadata: firstPatch,
+    nowMs: 60_000,
+  });
+  assert.equal(clearedSessionPatch['agent-goal.summary'], null);
+
+  const staleCleanup = buildStaleMetadataCleanupPatch({
+    existingMetadata: {
+      'agent-goal.checklist.antigravity.old_sess': { goalId: 'old', items: [] },
+      'agent-goal.checklist.antigravity.s1': { goalId: 'g2', items: [] },
+      'agent-goal.claude.paused.old_uuid': { id: 'old' },
+      'unrelated.plugin.key': 'keep',
+    },
+    activeScopeKey: 'antigravity.s1',
+    activeSessionId: 's1',
+  });
+  assert.deepEqual(staleCleanup, {
+    'agent-goal.checklist.antigravity.old_sess': null,
+    'agent-goal.claude.paused.old_uuid': null,
+  });
 });

@@ -58,6 +58,7 @@ export function useGoalController(
   const meta = useAgentGoalMeta(agentId);
 
   const isRunning = meta?.status === 'running';
+  const hasActiveGoal = (meta?.summary?.hasGoal && meta.summary.state === 'active') || false;
 
   const query = useQuery({
     queryKey: agentId ? goalQueryKey(agentId) : ['agent-goal', 'disabled'],
@@ -67,8 +68,23 @@ export function useGoalController(
       if (!agentId) throw new Error('Missing agentId');
       return inspectGoal({ agentId });
     },
-    refetchInterval: pollWhileRunning && isRunning ? 4_000 : false,
+    refetchInterval: (q) => {
+      if (!pollWhileRunning || !isRunning) return false;
+      const snap = q.state.data && q.state.data.ok ? q.state.data.snapshot : null;
+      const active = (snap?.goal?.state ?? (hasActiveGoal ? 'active' : null)) === 'active';
+      return active ? 4_000 : false;
+    },
   });
+
+  // Perform a single lightweight check 1.5s after a turn starts when no goal is active yet,
+  // catching native `/goal` commands typed directly in chat without polling non-goal turns every 4s.
+  useEffect(() => {
+    if (!agentId || !enabled || !pollWhileRunning || !isRunning || hasActiveGoal) return;
+    const timer = setTimeout(() => {
+      void queryClient.invalidateQueries({ queryKey: goalQueryKey(agentId) });
+    }, 1_500);
+    return () => clearTimeout(timer);
+  }, [agentId, enabled, pollWhileRunning, isRunning, hasActiveGoal, queryClient]);
 
   // Invalidate only on actual semantic transitions (never on initial mount or timestamp-only writes).
   const watchToken = `${agentId ?? ''}|${meta?.status ?? ''}|${meta?.provider ?? ''}|${meta?.fingerprint ?? ''}`;

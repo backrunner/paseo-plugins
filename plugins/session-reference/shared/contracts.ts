@@ -129,7 +129,12 @@ const seq = z
   .max(Number.MAX_SAFE_INTEGER - 1);
 export const readInput = z.object({
   reference,
-  view: z.enum(['overview', 'page', 'entry']).default('overview'),
+  view: z
+    .enum(['overview', 'page', 'entry'])
+    .default('overview')
+    .describe(
+      'Read mode: `overview` (initial request and recent excerpts), `page` (older entries before `beforeSeq`), or `entry` (chunked full text of `entrySeq`)',
+    ),
   beforeSeq: seq.optional().describe('Exclusive older-page boundary returned by this tool'),
   entrySeq: seq.optional().describe('Required for entry: sequence of one item to read in chunks'),
   offset: z.number().int().nonnegative().default(0).describe('Character offset for entry chunks'),
@@ -148,6 +153,9 @@ export const searchInput = z.object({
     .max(200)
     .describe('Literal case-insensitive text, not a regular expression'),
   beforeSeq: seq.optional().describe('Continue the bounded scan with the returned nextBeforeSeq'),
-  includeTools: z.boolean().default(false),
+  includeTools: z
+    .boolean()
+    .default(false)
+    .describe('Include tool calls and results; reasoning is always excluded'),
 });
 export type SearchInput = z.infer<typeof searchInput>;

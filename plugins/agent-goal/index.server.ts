@@ -54,15 +54,18 @@ export default function contribute(server: PluginServerContext) {
 
     const canAppendPrompt = request.capabilities?.appendSystemPrompt !== false;
     const guidance = buildProviderGoalPromptGuidance(request.provider);
+    const existingTools = request.tools.some((t) => t.name === GOAL_TOOL_NAME)
+      ? request.tools
+      : [...request.tools, goalTool];
+    const existingPrompts = request.appendSystemPrompt ?? [];
+    const nextPrompts = existingPrompts.includes(guidance)
+      ? existingPrompts
+      : [...existingPrompts, guidance];
 
     return {
       ...request,
-      tools: [...request.tools, goalTool],
-      ...(canAppendPrompt
-        ? {
-            appendSystemPrompt: [...(request.appendSystemPrompt ?? []), guidance],
-          }
-        : {}),
+      tools: existingTools,
+      ...(canAppendPrompt ? { appendSystemPrompt: nextPrompts } : {}),
     };
   });
 

@@ -130,10 +130,32 @@ export default function contribute(server: PluginServerContext) {
     lastPaseo = paseo;
     if (request.purpose === 'history') return;
     if (request.background && !currentConfig.allowBackgroundAgents) return;
+    const capabilities = (
+      request as {
+        capabilities?: {
+          tools?: boolean;
+          disabledTools?: readonly string[];
+          appendSystemPrompt?: boolean;
+        };
+      }
+    ).capabilities;
+    const canAttachTool =
+      capabilities?.tools !== false && !capabilities?.disabledTools?.includes('secure_write_file');
+    if (!canAttachTool) return;
+
+    const canAppendPrompt = capabilities?.appendSystemPrompt !== false;
+    const existingTools = request.tools.some((t) => t.name === 'secure_write_file')
+      ? request.tools
+      : [...request.tools, secureWriteTool];
+    const existingPrompts = request.appendSystemPrompt ?? [];
+    const nextPrompts = existingPrompts.includes(AGENT_PROMPT_GUIDANCE)
+      ? existingPrompts
+      : [...existingPrompts, AGENT_PROMPT_GUIDANCE];
+
     return {
       ...request,
-      tools: [...request.tools, secureWriteTool],
-      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), AGENT_PROMPT_GUIDANCE],
+      tools: existingTools,
+      ...(canAppendPrompt ? { appendSystemPrompt: nextPrompts } : {}),
     };
   });
 

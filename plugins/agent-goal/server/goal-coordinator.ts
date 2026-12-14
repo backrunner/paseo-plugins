@@ -28,6 +28,7 @@ import {
   type WorkspaceAgentGoalRow,
   buildMetadataSummary,
   parseMetadataSummary,
+  summarizeChecklist,
 } from '../shared/contracts';
 import {
   antigravityControlMetadataKey,
@@ -52,6 +53,7 @@ import {
   buildCompletedGoalMetaPatch,
   buildHandoffAndSummaryPatch,
   buildSessionScopeKey,
+  buildStaleMetadataCleanupPatch,
   completedGoalMetaKey,
   computeHandoffCandidate,
   createChecklistFromTitles,
@@ -703,6 +705,11 @@ export class GoalCoordinator {
     };
 
     const metadataPatch: Record<string, unknown> = {
+      ...buildStaleMetadataCleanupPatch({
+        existingMetadata: agent.metadata,
+        activeScopeKey: scopeKey,
+        activeSessionId: sessionId,
+      }),
       ...(options.extraMetadataPatch ?? {}),
     };
     // Clear stale Claude pause record if a new native Claude goal took over in chat
@@ -2212,110 +2219,137 @@ export class GoalCoordinator {
 }
 
 const toolChecklistEntrySchema = z.object({
-  id: z.string().min(1).max(64).optional(),
-  title: z.string().trim().min(1).max(280),
-  status: checklistStatusSchema,
-  detail: z.string().trim().max(400).optional(),
+  id: z.string().min(1).max(64).optional().describe('Optional stable milestone ID.'),
+  title: z.string().trim().min(1).max(280).describe('Short milestone title.'),
+  status: checklistStatusSchema.describe('Milestone status.'),
+  detail: z.string().trim().max(400).optional().describe('Optional brief note.'),
 });
 
+/**
+ * Flat single-object tool schema to keep serialized JSON Schema token overhead minimal on every turn,
+ * paired with strict per-operation validation inside `execute`.
+ */
 const agentGoalToolInputSchema = z.object({
-  operation: z.discriminatedUnion('type', [
-    z.object({
-      type: z.literal('read'),
-    }),
-    z.object({
-      type: z.literal('start'),
-      objective: goalObjectiveSchema.describe(
-        'Concise goal objective and acceptance criteria. Resets the elapsed timer.',
-      ),
+  operation: z
+    .object({
+      type: z
+        .enum([
+          'read',
+          'start',
+          'replace',
+          'append',
+          'progress',
+          'pause',
+          'resume',
+          'complete',
+          'block',
+          'clear',
+          'handoff',
+        ])
+        .describe('Action to perform on the session Goal.'),
+      objective: z
+        .string()
+        .optional()
+        .describe('Required for `start` and `replace`: full objective and acceptance criteria.'),
+      addition: z
+        .string()
+        .optional()
+        .describe('Required for `append`: follow-up scope appended to the current objective.'),
       checklistTitles: z
         .array(z.string().trim().min(1).max(280))
         .max(24)
         .optional()
-        .describe('Optional ordered milestone checklist items for visual GUI progress tracking.'),
-    }),
-    z.object({
-      type: z.literal('replace'),
-      objective: goalObjectiveSchema.describe(
-        'Revised full objective brief, keeping elapsed timer and existing checklist.',
-      ),
-    }),
-    z.object({
-      type: z.literal('append'),
-      addition: z
+        .describe('Optional for `start`: 3-8 ordered milestone titles.'),
+      goalId: z
         .string()
-        .trim()
-        .min(1)
-        .max(2000)
-        .describe('Small independent addition appended to the current objective.'),
-    }),
-    z.object({
-      type: z.literal('progress'),
-      goalId: z.string().min(1).describe('Current goal.id returned by read or start.'),
+        .optional()
+        .describe('Required for `progress`: current `goal.id` from `read` or `start`.'),
       currentStep: z
         .string()
-        .trim()
-        .min(1)
-        .max(400)
         .optional()
-        .describe('One-sentence description of the task currently in progress.'),
-      blockerReason: z
-        .string()
-        .trim()
-        .min(1)
-        .max(600)
-        .optional()
-        .describe('Concrete reason blocking progress when the goal is blocked.'),
-      requiredUserAction: z
-        .string()
-        .trim()
-        .min(1)
-        .max(600)
-        .optional()
-        .describe('Exact user action required to unblock progress, if applicable.'),
+        .describe('Optional for `progress`: concise description of the step now in progress.'),
       checklist: z
         .array(toolChecklistEntrySchema)
         .max(24)
         .optional()
-        .describe('Full updated milestone checklist shown in the Paseo Goal GUI.'),
-    }),
-    z.object({
-      type: z.literal('pause'),
-    }),
-    z.object({
-      type: z.literal('resume'),
-    }),
-    z.object({
-      type: z.literal('complete'),
-      summary: z
+        .describe('Optional for `progress`: full updated milestone checklist.'),
+      reason: z
         .string()
-        .trim()
-        .max(400)
         .optional()
-        .describe('Short completion summary (used when native /goal is unavailable).'),
-    }),
-    z.object({
-      type: z.literal('block'),
-      reason: z.string().trim().min(1).max(600),
-      requiredUserAction: z.string().trim().min(1).max(600).optional(),
-    }),
-    z.object({
-      type: z.literal('clear'),
-    }),
-    z.object({
-      type: z.literal('handoff'),
-    }),
-  ]),
+        .describe('Required for `block`: concrete reason progress is blocked.'),
+      blockerReason: z
+        .string()
+        .optional()
+        .describe('Optional for `progress`: blocker note when reporting a blocked milestone.'),
+      requiredUserAction: z
+        .string()
+        .optional()
+        .describe('Optional for `block` or `progress`: exact user action needed to unblock.'),
+      summary: z.string().optional().describe('Optional for `complete`: brief completion summary.'),
+    })
+    .describe('Goal read or mutation payload.'),
 });
+
+const strictAgentGoalOperationSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('read') }),
+  z.object({
+    type: z.literal('start'),
+    objective: goalObjectiveSchema,
+    checklistTitles: z.array(z.string().trim().min(1).max(280)).max(24).optional(),
+  }),
+  z.object({
+    type: z.literal('replace'),
+    objective: goalObjectiveSchema,
+  }),
+  z.object({
+    type: z.literal('append'),
+    addition: z.string().trim().min(1).max(2000),
+  }),
+  z.object({
+    type: z.literal('progress'),
+    goalId: z.string().min(1),
+    currentStep: z.string().trim().min(1).max(400).optional(),
+    blockerReason: z.string().trim().min(1).max(600).optional(),
+    requiredUserAction: z.string().trim().min(1).max(600).optional(),
+    checklist: z.array(toolChecklistEntrySchema).max(24).optional(),
+  }),
+  z.object({ type: z.literal('pause') }),
+  z.object({ type: z.literal('resume') }),
+  z.object({
+    type: z.literal('complete'),
+    summary: z.string().trim().max(400).optional(),
+  }),
+  z.object({
+    type: z.literal('block'),
+    reason: z.string().trim().min(1).max(600),
+    requiredUserAction: z.string().trim().min(1).max(600).optional(),
+  }),
+  z.object({ type: z.literal('clear') }),
+  z.object({ type: z.literal('handoff') }),
+]);
 
 export function buildGoalManagerTool(coordinator: GoalCoordinator) {
   return defineAgentTool({
     name: GOAL_TOOL_NAME,
-    title: 'Goal Manager',
+    title: 'Manage Session Goal',
     description:
-      'Inspect and manage the current Paseo Agent Goal, structured milestone checklist, live task status note, and cross-provider goal handoff. Call `read` first when starting multi-step work or checking for an existing goal. Report milestone transitions and current task updates via `progress` so the Paseo Goal GUI stays accurate in real time.',
+      'Read or update the Paseo session Goal, milestone checklist, and blocker or completion state. Use `read` to inspect state; `start`, `replace`, or `append` to set or extend an objective; `progress` to update `checklist` milestones and `currentStep`; `block` when waiting on user input; `complete` to finish a tracked (`plugin-managed`) goal; and `pause`, `resume`, `clear`, or `handoff` for lifecycle transitions. Do not call during ordinary tasks without a Goal, and never include secrets.',
     input: agentGoalToolInputSchema,
-    async execute({ operation }, { agent, paseo, signal }) {
+    async execute({ operation: rawOperation }, { agent, paseo, signal }) {
+      const parsedOp = strictAgentGoalOperationSchema.safeParse({
+        ...rawOperation,
+        ...(rawOperation.type === 'block' && !rawOperation.reason && rawOperation.blockerReason
+          ? { reason: rawOperation.blockerReason }
+          : {}),
+      });
+      if (!parsedOp.success) {
+        return {
+          isError: true,
+          text: `Invalid "${rawOperation.type}" arguments: ${parsedOp.error.issues[0]?.message ?? 'schema mismatch'}.`,
+        };
+      }
+      const operation = parsedOp.data;
+
       const derived = createDerivedSignal([signal, coordinator.signal]);
       const combinedSignal = derived.signal;
 
@@ -2339,7 +2373,7 @@ export function buildGoalManagerTool(coordinator: GoalCoordinator) {
             signal: combinedSignal,
           });
           return {
-            structuredContent: formatSnapshotForAgent(snapshot),
+            structuredContent: formatMutationAckForAgent(snapshot),
           };
         }
 
@@ -2371,10 +2405,11 @@ export function buildGoalManagerTool(coordinator: GoalCoordinator) {
               signal: combinedSignal,
             });
             return {
-              text: 'Native Goal command scheduled for immediate delivery. It may replace the remainder of this turn. Read again or check the Paseo Goal GUI to confirm.',
+              text: 'Native Goal command scheduled; it may replace the remainder of this turn.',
               structuredContent: {
+                ok: true,
                 delivery: 'scheduled',
-                ...(scheduled.snapshot ? formatSnapshotForAgent(scheduled.snapshot) : {}),
+                ...(scheduled.snapshot?.goal ? { goalId: scheduled.snapshot.goal.id } : {}),
               },
             };
           }
@@ -2389,8 +2424,15 @@ export function buildGoalManagerTool(coordinator: GoalCoordinator) {
           },
           combinedSignal,
         );
+        const returnCompactAck =
+          operation.type === 'complete' ||
+          operation.type === 'block' ||
+          operation.type === 'pause' ||
+          operation.type === 'clear';
         return {
-          structuredContent: formatSnapshotForAgent(snapshot),
+          structuredContent: returnCompactAck
+            ? formatMutationAckForAgent(snapshot)
+            : formatSnapshotForAgent(snapshot),
         };
       } catch (err) {
         if (err instanceof GoalFaultError) {
@@ -2407,46 +2449,59 @@ export function buildGoalManagerTool(coordinator: GoalCoordinator) {
   });
 }
 
-function formatSnapshotForAgent(snapshot: GoalViewSnapshot) {
+function formatMutationAckForAgent(snapshot: GoalViewSnapshot) {
+  if (!snapshot.goal) {
+    return { ok: true, goal: null };
+  }
+  const counts = summarizeChecklist(snapshot.checklist);
   return {
-    provider: snapshot.provider,
+    ok: true,
+    goalId: snapshot.goal.id,
+    state: snapshot.goal.state,
+    engine: snapshot.goal.engine,
+    ...(counts.total > 0 ? { progress: `${counts.done}/${counts.total}` } : {}),
+  };
+}
+
+function formatSnapshotForAgent(snapshot: GoalViewSnapshot) {
+  const cleanNote = snapshot.note
+    ? {
+        ...(snapshot.note.currentStep ? { currentStep: snapshot.note.currentStep } : {}),
+        ...(snapshot.note.blockerReason ? { blockerReason: snapshot.note.blockerReason } : {}),
+        ...(snapshot.note.requiredUserAction
+          ? { requiredUserAction: snapshot.note.requiredUserAction }
+          : {}),
+      }
+    : null;
+  const cleanGoal = snapshot.goal
+    ? {
+        id: snapshot.goal.id,
+        state: snapshot.goal.state,
+        engine: snapshot.goal.engine,
+        objective: snapshot.goal.objective,
+        ...(snapshot.goal.interrupted ? { interrupted: true } : {}),
+        ...(snapshot.goal.nativeReason ? { nativeReason: snapshot.goal.nativeReason } : {}),
+      }
+    : null;
+  return {
     engine: snapshot.goal?.engine ?? snapshot.preferredEngine,
-    nativeAvailable: snapshot.nativeAvailable,
-    goal: snapshot.goal,
-    checklist: snapshot.checklist,
-    note: snapshot.note,
-    elapsedSeconds: snapshot.timer.liveSeconds,
+    goal: cleanGoal,
+    ...(snapshot.checklist.length > 0 ? { checklist: snapshot.checklist } : {}),
+    ...(cleanNote && Object.keys(cleanNote).length > 0 ? { note: cleanNote } : {}),
+    ...(snapshot.goal ? { elapsedSeconds: snapshot.timer.liveSeconds } : {}),
     ...(snapshot.handoff ? { handoff: snapshot.handoff } : {}),
     ...(snapshot.pendingDelivery ? { pendingDelivery: true } : {}),
   };
 }
 
 export function buildProviderGoalPromptGuidance(provider: string): string {
-  const sharedGuidance = [
-    `Use the \`${GOAL_TOOL_NAME}\` tool to inspect and optionally track multi-step objectives, milestone checklists, and live task status in Paseo's Goal GUI.`,
-    `Creating a Goal is optional: do not create or write a Goal for ordinary Q&A, quick edits, or simple follow-up messages unless the session already has an active Goal, the user invoked /goal, or the task is a substantial multi-step objective worth tracking.`,
-    `Before starting substantial multi-step work, call \`${GOAL_TOOL_NAME}\` with \`{"operation":{"type":"read"}}\` to check for an active Goal, a completed Goal, or a cross-provider handoff.`,
-    `If \`read\` shows a \`complete\` Goal during a follow-up turn: for simple follow-ups, answer directly without creating a new Goal; if the user clearly moves on to a new unrelated topic, you may proactively call \`clear\` to dismiss the completed Goal; if the follow-up extends, reopens, or replaces the objective (or starts a new multi-step task), you may proactively call \`append\`, \`replace\`, or \`start\`, report \`progress\`, and call \`complete\` when finished.`,
-    `When tracking an active Goal, provide 3-8 clear milestone items in \`checklistTitles\` (or update \`checklist\` and \`currentStep\` via \`progress\`) as you advance. Wait for user confirmation before adopting a cross-provider \`handoff\`, or before pausing or clearing an unfinished (\`active\`, \`paused\`, or \`blocked\`) Goal that the user did not ask to stop. Do not include secrets in objectives or progress notes.`,
-  ];
+  const base = `Call \`${GOAL_TOOL_NAME}\` only when \`/goal\` is active, a Goal exists in this session, or the user asks to track, hand off, or clear a goal; skip it on ordinary tasks. After a completed Goal, leave normal follow-ups untracked, or call \`clear\`, \`append\`, \`replace\`, or \`start\` only when scope changes.`;
 
   if (provider === 'codex') {
-    sharedGuidance.push(
-      `Prefer \`${GOAL_TOOL_NAME}\` over built-in get_goal/create_goal for Goal reads, checklist progress, and follow-up updates. For native Codex /goal runs, use Codex's native update_goal to mark native completion or native blocker status; for tracked follow-up Goals (\`engine: "plugin-managed"\`), call \`complete\` when done. When a user reply resolves a blocker on a blocked Goal, call \`resume\` via \`${GOAL_TOOL_NAME}\` before continuing.`,
-    );
-  } else if (provider === 'claude') {
-    sharedGuidance.push(
-      `In Claude Code, mutations on an unfinished native /goal dispatched via \`${GOAL_TOOL_NAME}\` may replace the remainder of the current turn; follow-up updates after completion (\`engine: "plugin-managed"\`) run inline without interrupting the turn, and should call \`complete\` when finished.`,
-    );
-  } else if (provider === 'antigravity') {
-    sharedGuidance.push(
-      `In Antigravity, if \`read\` shows a paused Goal with \`interrupted: true\` (stopped early when a user message interrupted the /goal turn), answer the user's message first and then call \`resume\` unless the user asked to stop or pause. If blocked on user input, call \`block\` with \`reason\` and \`requiredUserAction\`; for tracked follow-up Goals (\`engine: "plugin-managed"\`), call \`complete\` when finished.`,
-    );
-  } else {
-    sharedGuidance.push(
-      `When tracking a Goal (\`engine: "plugin-managed"\`), call \`complete\` once all acceptance criteria are verified, or \`block\` with a concrete \`reason\` and \`requiredUserAction\` if blocked on user input.`,
-    );
+    return `${base} In Codex \`/goal\` runs, use native \`update_goal\` for completion/blockers and \`${GOAL_TOOL_NAME}\` for checklist progress or \`resume\`.`;
   }
-
-  return sharedGuidance.join(' ');
+  if (provider === 'antigravity') {
+    return `${base} If an Antigravity \`/goal\` turn was interrupted by a user message, answer first and call \`resume\` unless asked to stop.`;
+  }
+  return base;
 }

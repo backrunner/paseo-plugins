@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   GoalFaultError,
@@ -32,7 +32,8 @@ export type StoredPluginGoal = z.output<typeof storedPluginGoalSchema>;
 
 export const storedTimerStateSchema = z.object({
   goalId: z.string().min(1),
-  objective: z.string().min(1),
+  objectiveHash: z.string().min(1).optional(),
+  objective: z.string().min(1).optional(),
   sessionKey: z.string().min(1),
   engine: goalEngineKindSchema,
   accumulatedSeconds: z.number().int().nonnegative(),
@@ -41,6 +42,16 @@ export const storedTimerStateSchema = z.object({
   updatedAtMs: z.number().int().nonnegative(),
 });
 export type StoredTimerState = z.output<typeof storedTimerStateSchema>;
+
+export function hashGoalObjective(objective: string): string {
+  return createHash('sha256').update(objective).digest('hex').slice(0, 16);
+}
+
+function resolveStoredTimerObjectiveHash(timer: StoredTimerState): string {
+  if (timer.objectiveHash) return timer.objectiveHash;
+  if (timer.objective) return hashGoalObjective(timer.objective);
+  return '';
+}
 
 export const storedHandoffStateSchema = z.object({
   provider: z.string().min(1),
@@ -313,6 +324,7 @@ export function reconcileTimerState(params: {
   }
 
   // Codex native goals store authoritative elapsed turn seconds in SQLite, plus any cross-provider carry-over.
+  const currentObjectiveHash = hashGoalObjective(goal.objective);
   if (goal.engine === 'codex-native' && typeof codexNativeSeconds === 'number') {
     let priorCarry = 0;
     if (intent.kind === 'carry' && typeof intent.carrySeconds === 'number') {
@@ -322,7 +334,7 @@ export function reconcileTimerState(params: {
       previous &&
       (previous.goalId === goal.id ||
         (intent.kind === 'carry' && previous.sessionKey === sessionKey) ||
-        previous.objective === goal.objective)
+        resolveStoredTimerObjectiveHash(previous) === currentObjectiveHash)
     ) {
       priorCarry = previous.priorCarrySeconds;
     }
@@ -340,7 +352,7 @@ export function reconcileTimerState(params: {
 
     const nextStored: StoredTimerState = {
       goalId: goal.id,
-      objective: goal.objective,
+      objectiveHash: currentObjectiveHash,
       sessionKey,
       engine: goal.engine,
       accumulatedSeconds: baseAccumulated,
@@ -374,7 +386,7 @@ export function reconcileTimerState(params: {
   const sameObjectiveResume =
     previous !== null &&
     previous.sessionKey === sessionKey &&
-    previous.objective === goal.objective &&
+    resolveStoredTimerObjectiveHash(previous) === currentObjectiveHash &&
     intent.kind !== 'reset';
 
   if (intent.kind === 'reset') {
@@ -443,7 +455,7 @@ export function reconcileTimerState(params: {
 
   const nextStored: StoredTimerState = {
     goalId: goal.id,
-    objective: goal.objective,
+    objectiveHash: currentObjectiveHash,
     sessionKey,
     engine: goal.engine,
     accumulatedSeconds: accumulated,
@@ -469,7 +481,9 @@ export function timersEqual(a: StoredTimerState | null, b: StoredTimerState | nu
   if (!a || !b) return false;
   return (
     a.goalId === b.goalId &&
-    a.objective === b.objective &&
+    a.objective === undefined &&
+    b.objective === undefined &&
+    a.objectiveHash === b.objectiveHash &&
     a.sessionKey === b.sessionKey &&
     a.engine === b.engine &&
     a.accumulatedSeconds === b.accumulatedSeconds &&
@@ -517,6 +531,47 @@ export function computeHandoffCandidate(params: {
   };
 }
 
+const SCOPED_METADATA_PREFIXES = [
+  'agent-goal.plugin.',
+  'agent-goal.checklist.',
+  'agent-goal.note.',
+  'agent-goal.completed.',
+] as const;
+
+const SESSION_METADATA_PREFIXES = [
+  'agent-goal.claude.paused.',
+  'agent-goal.antigravity.ctrl.',
+] as const;
+
+/**
+ * Prunes orphaned per-session `agent-goal.*` keys from prior session IDs so long-lived agents
+ * never accumulate stale goal, checklist, note, or pause records across session resets.
+ */
+export function buildStaleMetadataCleanupPatch(params: {
+  existingMetadata: Readonly<Record<string, unknown>> | undefined;
+  activeScopeKey: string;
+  activeSessionId: string | null;
+}): Record<string, unknown> {
+  const { existingMetadata, activeScopeKey, activeSessionId } = params;
+  const patch: Record<string, unknown> = {};
+  if (!existingMetadata) return patch;
+
+  for (const key of Object.keys(existingMetadata)) {
+    if (!key.startsWith('agent-goal.')) continue;
+    for (const prefix of SCOPED_METADATA_PREFIXES) {
+      if (key.startsWith(prefix) && key.slice(prefix.length) !== activeScopeKey) {
+        patch[key] = null;
+      }
+    }
+    for (const prefix of SESSION_METADATA_PREFIXES) {
+      if (key.startsWith(prefix) && key.slice(prefix.length) !== (activeSessionId ?? '')) {
+        patch[key] = null;
+      }
+    }
+  }
+  return patch;
+}
+
 export function buildHandoffAndSummaryPatch(params: {
   snapshot: GoalViewSnapshot;
   existingMetadata: Readonly<Record<string, unknown>> | undefined;
@@ -525,27 +580,35 @@ export function buildHandoffAndSummaryPatch(params: {
   const { snapshot, existingMetadata, nowMs } = params;
   const patch: Record<string, unknown> = {};
 
-  const nextSummary = buildMetadataSummary(snapshot, nowMs);
   const currentSummaryRaw = existingMetadata?.[SUMMARY_METADATA_KEY] as
     | Record<string, unknown>
     | undefined;
-  // Ignore transient `updatedAtMs` and in-turn `liveSecondsAtWrite` ticks when comparing persisted summaries
-  // so passive `goal.inspect` polling never spams daemon metadata writes during a running turn.
-  const sameSummary =
-    typeof currentSummaryRaw === 'object' &&
-    currentSummaryRaw !== null &&
-    JSON.stringify({
-      ...currentSummaryRaw,
-      liveSecondsAtWrite: 0,
-      updatedAtMs: 0,
-    }) ===
+
+  // Store zero summary bytes on agents that have no goal; delete any prior summary when cleared.
+  if (!snapshot.goal) {
+    if (currentSummaryRaw !== undefined) {
+      patch[SUMMARY_METADATA_KEY] = null;
+    }
+  } else {
+    const nextSummary = buildMetadataSummary(snapshot, nowMs);
+    // Ignore transient `updatedAtMs` and in-turn `liveSecondsAtWrite` ticks when comparing persisted summaries
+    // so passive `goal.inspect` polling never spams daemon metadata writes during a running turn.
+    const sameSummary =
+      typeof currentSummaryRaw === 'object' &&
+      currentSummaryRaw !== null &&
       JSON.stringify({
-        ...nextSummary,
+        ...currentSummaryRaw,
         liveSecondsAtWrite: 0,
         updatedAtMs: 0,
-      });
-  if (!sameSummary) {
-    patch[SUMMARY_METADATA_KEY] = nextSummary;
+      }) ===
+        JSON.stringify({
+          ...nextSummary,
+          liveSecondsAtWrite: 0,
+          updatedAtMs: 0,
+        });
+    if (!sameSummary) {
+      patch[SUMMARY_METADATA_KEY] = nextSummary;
+    }
   }
 
   const prevHandoff = readStoredHandoff(existingMetadata);
