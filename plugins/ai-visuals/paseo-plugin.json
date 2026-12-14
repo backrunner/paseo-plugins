@@ -1,0 +1,14 @@
+{
+  "id": "ai-visuals",
+  "name": "AI Visuals",
+  "description": "Render Mermaid diagrams, LaTeX/KaTeX math, SVG graphics, and AntV Infographics inline from a single AI tool.",
+  "translations": {
+    "zh-CN": {
+      "name": "AI 图表与公式渲染",
+      "description": "通过统一 AI 工具在对话中直接渲染 Mermaid 图表、LaTeX/KaTeX 公式、SVG 图形与 AntV Infographic 信息图。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.21.1"
+  }
+}
