@@ -341,6 +341,8 @@ test('reconcileTimerState commits pre-edit turn seconds, ticks immediately on ne
     note: null,
     timer: step3.view,
     handoff: null,
+    footerDismissed: false,
+    followUpAfterComplete: false,
     pendingDelivery: false,
   };
   const firstPatch = buildHandoffAndSummaryPatch({

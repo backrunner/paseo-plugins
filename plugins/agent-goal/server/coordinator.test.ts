@@ -260,6 +260,18 @@ function createFakePaseoHarness(options: {
       activeTurn =
         nextStatus === 'running' && turnId ? { turnId, startedAt: new Date().toISOString() } : null;
     },
+    completeLatestAntigravityTurn(replyText = 'All tasks done.\n<!-- GOAL_COMPLETE -->') {
+      const latest = antigravityEntries[antigravityEntries.length - 1];
+      if (!latest) return;
+      antigravityEntries.push({
+        provider: 'antigravity',
+        turnId: latest.turnId,
+        seqStart: antigravityEntries.length + 1,
+        item: { type: 'assistant_message', text: replyText },
+      });
+      status = 'idle';
+      activeTurn = null;
+    },
   };
 }
 
@@ -523,6 +535,156 @@ test('GoalCoordinator falls back to passive tracked mode when native /goal is un
     }
     assert.equal(notificationsSent.length, 2);
     assert.match(notificationsSent[1].title, /Goal complete/);
+
+    coordinator.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Completed goals auto-collapse on follow-up turns, support bar dismissal, and let agent clear or update inline without turn interruption', async () => {
+  const tmpDir = await mkdtemp(join(os.tmpdir(), 'agent-goal-followup-'));
+  try {
+    const harness = createFakePaseoHarness({
+      cwd: tmpDir,
+      initialProvider: 'antigravity',
+      initialSessionId: 'ag_followup_1',
+    });
+
+    const coordinator = new GoalCoordinator();
+    const tool = buildGoalManagerTool(coordinator);
+    const signal = new AbortController().signal;
+
+    // 1. Start native Antigravity goal with 2 steps and report active currentStep
+    const started = await coordinator.mutateRpc(harness.paseo, {
+      agentId: 'agent_1',
+      operation: {
+        type: 'start',
+        objective: 'Implement 5 synth preset packs',
+        checklistTitles: ['Design Sub & Bass', 'Measure 70 presets'],
+      },
+    });
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    assert.equal(harness.sentPrompts.length, 1);
+
+    await tool.execute(
+      {
+        operation: {
+          type: 'progress',
+          goalId: started.snapshot.goal!.id,
+          currentStep: 'Currently designing and measuring 70 presets',
+          checklist: [
+            { id: '1', title: 'Design Sub & Bass', status: 'done' },
+            { id: '2', title: 'Measure 70 presets', status: 'in_progress' },
+          ],
+        },
+      },
+      {
+        agent: { id: 'agent_1', provider: 'antigravity' } as never,
+        paseo: harness.paseo,
+        notifications: { send: async () => ({ status: 'sent' }) } as never,
+        signal,
+      },
+    );
+
+    // 2. Native /goal turn finishes with <!-- GOAL_COMPLETE -->:
+    // stale active currentStep is cleared & unfinished checklist items finalize to 'done'
+    harness.completeLatestAntigravityTurn();
+    await coordinator.handleTurnEnded(harness.paseo, 'agent_1');
+
+    const completedInspect = await coordinator.inspectRpc(harness.paseo, 'agent_1');
+    assert.equal(completedInspect.ok, true);
+    if (!completedInspect.ok) return;
+    assert.equal(completedInspect.snapshot.goal?.state, 'complete');
+    assert.equal(completedInspect.snapshot.note, null);
+    assert.ok(completedInspect.snapshot.checklist.every((i) => i.status === 'done'));
+    assert.equal(completedInspect.snapshot.footerDismissed, false);
+    assert.equal(completedInspect.snapshot.followUpAfterComplete, false);
+
+    // 3. User sends a normal follow-up message -> handleTurnStarted auto-collapses completed footer bar
+    harness.setTurnState('running', 'acp:followup-turn-2');
+    await coordinator.handleTurnStarted(harness.paseo, 'agent_1', harness.metadata);
+
+    const duringFollowUp = await coordinator.inspectRpc(harness.paseo, 'agent_1');
+    assert.equal(duringFollowUp.ok, true);
+    if (!duringFollowUp.ok) return;
+    assert.equal(duringFollowUp.snapshot.goal?.state, 'complete');
+    assert.equal(duringFollowUp.snapshot.footerDismissed, true);
+    assert.equal(duringFollowUp.snapshot.followUpAfterComplete, true);
+
+    // 4. Agent proactively appends follow-up scope via goal_manager WITHOUT interrupting turn or sending /goal
+    const appendRes = await tool.execute(
+      {
+        operation: {
+          type: 'append',
+          addition: 'Add 4 Acid Bass variations in follow-up',
+        },
+      },
+      {
+        agent: { id: 'agent_1', provider: 'antigravity' } as never,
+        paseo: harness.paseo,
+        notifications: { send: async () => ({ status: 'sent' }) } as never,
+        signal,
+      },
+    );
+    assert.ok(!appendRes.isError);
+    assert.equal(
+      harness.sentPrompts.length,
+      1,
+      'no extra /goal chat command injected during follow-up',
+    );
+
+    const reopenedInspect = await coordinator.inspectRpc(harness.paseo, 'agent_1');
+    assert.equal(reopenedInspect.ok, true);
+    if (!reopenedInspect.ok) return;
+    assert.equal(reopenedInspect.snapshot.goal?.state, 'active');
+    assert.equal(reopenedInspect.snapshot.goal?.engine, 'plugin-managed');
+    assert.equal(reopenedInspect.snapshot.footerDismissed, false);
+    assert.match(reopenedInspect.snapshot.goal?.objective ?? '', /Add 4 Acid Bass variations/);
+
+    // Complete follow-up goal with summary, then dismiss footer, then agent proactively clears it
+    await tool.execute(
+      {
+        operation: {
+          type: 'complete',
+          summary: 'Added and verified 4 Acid Bass presets',
+        },
+      },
+      {
+        agent: { id: 'agent_1', provider: 'antigravity' } as never,
+        paseo: harness.paseo,
+        notifications: { send: async () => ({ status: 'sent' }) } as never,
+        signal,
+      },
+    );
+    const dismissed = await coordinator.mutateRpc(harness.paseo, {
+      agentId: 'agent_1',
+      operation: { type: 'dismiss_footer' },
+    });
+    assert.equal(dismissed.ok, true);
+    if (dismissed.ok) {
+      assert.equal(dismissed.snapshot.footerDismissed, true);
+      assert.equal(dismissed.snapshot.note?.currentStep, 'Added and verified 4 Acid Bass presets');
+    }
+
+    const clearedByAgent = await tool.execute(
+      {
+        operation: { type: 'clear' },
+      },
+      {
+        agent: { id: 'agent_1', provider: 'antigravity' } as never,
+        paseo: harness.paseo,
+        notifications: { send: async () => ({ status: 'sent' }) } as never,
+        signal,
+      },
+    );
+    assert.ok(!clearedByAgent.isError);
+    const afterClear = await coordinator.inspectRpc(harness.paseo, 'agent_1');
+    assert.equal(afterClear.ok, true);
+    if (afterClear.ok) {
+      assert.equal(afterClear.snapshot.goal, null);
+    }
 
     coordinator.dispose();
   } finally {

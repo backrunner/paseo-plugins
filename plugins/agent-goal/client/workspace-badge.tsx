@@ -28,6 +28,12 @@ export function WorkspaceGoalRowBadge({ host, workspaceId }: PluginWorkspaceRowB
     groupBy: (agent) => {
       const summary = parseMetadataSummary(agent.metadata[SUMMARY_METADATA_KEY]);
       if (!summary || !summary.hasGoal || !summary.state) return 'none';
+      if (
+        summary.state === 'complete' &&
+        (summary.followUpAfterComplete || summary.footerDismissed || agent.status === 'running')
+      ) {
+        return 'none';
+      }
       const progressSuffix =
         summary.checklistTotal > 0 ? `${summary.checklistDone}/${summary.checklistTotal}` : '';
       return {

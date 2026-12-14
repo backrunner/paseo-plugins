@@ -66,9 +66,9 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  const removeTurnBefore = server.addHook('agent.turn.before', async ({ agent }) => {
+  const removeTurnBefore = server.addHook('agent.turn.before', async ({ agent }, { paseo }) => {
     if (agent.background) return;
-    coordinator.recordTurnStarted(agent.id);
+    await coordinator.handleTurnStarted(paseo, agent.id, agent.metadata);
   });
 
   const removeTurnAfter = server.addHook('agent.turn.after', async ({ agent }, { paseo }) => {

@@ -41,22 +41,19 @@ export function GoalChatFooterCard({
   const workspaceId = meta?.workspaceId ?? null;
   const isRunning = meta?.status === 'running';
   const liveSeconds = useLiveTimerSeconds(snapshot?.timer, meta?.summary, isRunning, dataUpdatedAt);
+  const [optimisticDismissedGoalId, setOptimisticDismissedGoalId] = useState<string | null>(null);
 
   const goal = snapshot?.goal ?? null;
   const summary = meta?.summary ?? null;
+  const currentGoalId = goal?.id ?? summary?.goalId ?? null;
   const effectiveState = goal?.state ?? summary?.state ?? null;
   const effectiveInterrupted = goal?.interrupted ?? summary?.interrupted;
   const engine = goal?.engine ?? summary?.engine ?? 'plugin-managed';
+  const footerDismissed = snapshot
+    ? snapshot.footerDismissed || snapshot.followUpAfterComplete
+    : Boolean(summary?.footerDismissed || summary?.followUpAfterComplete);
 
-  if (!showFooter || !effectiveState) return null;
-
-  const tone = resolveVisualGoalTone({
-    state: effectiveState,
-    interrupted: effectiveInterrupted,
-    hasWarning: Boolean(fault),
-  });
-  const toneColor = resolveToneColor(tone, theme);
-
+  // IMPORTANT: Keep every React hook unconditionally above early returns (prevents React error #310).
   const checklistInfo = useMemo(() => {
     if (snapshot?.checklist && snapshot.checklist.length > 0) {
       return summarizeChecklist(snapshot.checklist);
@@ -71,10 +68,32 @@ export function GoalChatFooterCard({
     return { done: 0, total: 0, inProgressTitle: null };
   }, [snapshot?.checklist, summary?.checklistDone, summary?.checklistTotal]);
 
+  const isCompletedHidden =
+    effectiveState === 'complete' &&
+    (footerDismissed || (currentGoalId !== null && optimisticDismissedGoalId === currentGoalId));
+
+  if (!showFooter || !effectiveState || isCompletedHidden) return null;
+
+  const tone = resolveVisualGoalTone({
+    state: effectiveState,
+    interrupted: effectiveInterrupted,
+    hasWarning: Boolean(fault),
+  });
+  const toneColor = resolveToneColor(tone, theme);
+
   const isStoppedAlert =
     effectiveState === 'blocked' ||
     effectiveState === 'usage_limited' ||
     effectiveState === 'budget_limited';
+
+  const objectivePreview = truncateGraphemes(
+    (goal?.objective ?? summary?.objectivePreview ?? '').replace(/\s+/g, ' ').trim(),
+    effectiveState === 'complete' ? 84 : 100,
+  );
+  const completionDetail =
+    (snapshot?.note?.isCompletionSummary ? snapshot.note.currentStep : null) ??
+    summary?.currentStep ??
+    objectivePreview;
 
   const headline = isStoppedAlert
     ? (snapshot?.note?.requiredUserAction ??
@@ -82,13 +101,14 @@ export function GoalChatFooterCard({
       goal?.nativeReason ??
       summary?.blockerReason ??
       t(stateLabelKey(tone)))
-    : (snapshot?.note?.currentStep ??
-      checklistInfo.inProgressTitle ??
-      summary?.currentStep ??
-      truncateGraphemes(
-        (goal?.objective ?? summary?.objectivePreview ?? '').replace(/\s+/g, ' ').trim(),
-        100,
-      ));
+    : effectiveState === 'complete'
+      ? completionDetail
+        ? `${t('stateComplete')} · ${completionDetail}`
+        : t('stateComplete')
+      : (snapshot?.note?.currentStep ??
+        checklistInfo.inProgressTitle ??
+        summary?.currentStep ??
+        objectivePreview);
 
   const c = theme.colors;
   const sm = theme.fontSize?.sm ?? 12;
@@ -102,6 +122,7 @@ export function GoalChatFooterCard({
 
   const canResume = canResumeGoalState(effectiveState, engine);
   const canToggle = effectiveState === 'active' || canResume;
+  const canDismiss = effectiveState === 'complete';
 
   return (
     <FooterStrip
@@ -116,10 +137,12 @@ export function GoalChatFooterCard({
       checklistTotal={checklistInfo.total}
       ratio={ratio}
       canToggle={canToggle}
+      canDismiss={canDismiss}
       isActive={effectiveState === 'active'}
       isMutating={isMutating}
       toggleA11yLabel={effectiveState === 'active' ? t('btnPause') : t('btnResume')}
       openPanelA11yLabel={t('openSidePanel')}
+      dismissA11yLabel={t('dismissFooterBar')}
       colors={c}
       sm={sm}
       codeSize={codeSize}
@@ -128,6 +151,13 @@ export function GoalChatFooterCard({
       onToggle={() => {
         if (isMutating || !canToggle) return;
         void mutate({ type: effectiveState === 'active' ? 'pause' : 'resume' });
+      }}
+      onDismiss={() => {
+        if (!canDismiss) return;
+        if (currentGoalId) {
+          setOptimisticDismissedGoalId(currentGoalId);
+        }
+        void mutate({ type: 'dismiss_footer' });
       }}
       openScreen={openScreen}
     />
@@ -205,16 +235,19 @@ function FooterStrip({
   checklistTotal,
   ratio,
   canToggle,
+  canDismiss,
   isActive,
   isMutating,
   toggleA11yLabel,
   openPanelA11yLabel,
+  dismissA11yLabel,
   colors,
   sm,
   codeSize,
   monoFont,
   compact,
   onToggle,
+  onDismiss,
   openScreen,
 }: {
   agentId: string;
@@ -228,20 +261,24 @@ function FooterStrip({
   checklistTotal: number;
   ratio: number;
   canToggle: boolean;
+  canDismiss: boolean;
   isActive: boolean;
   isMutating: boolean;
   toggleA11yLabel: string;
   openPanelA11yLabel: string;
+  dismissA11yLabel: string;
   colors: PluginChatFooterItemProps['theme']['colors'];
   sm: number;
   codeSize: number;
   monoFont: string;
   compact: boolean;
   onToggle: () => void;
+  onDismiss: () => void;
   openScreen: PluginChatFooterItemProps['openScreen'];
 }) {
   const [toggleHovered, setToggleHovered] = useState(false);
   const [fallbackHovered, setFallbackHovered] = useState(false);
+  const [dismissHovered, setDismissHovered] = useState(false);
 
   const progressFillColor =
     tone === 'blocked' || tone === 'budget_limited'
@@ -316,6 +353,31 @@ function FooterStrip({
     </Pressable>
   );
 
+  const dismissButton = canDismiss ? (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={dismissA11yLabel}
+      hitSlop={4}
+      onPress={onDismiss}
+      onHoverIn={() => setDismissHovered(true)}
+      onHoverOut={() => setDismissHovered(false)}
+      style={({ pressed }) => ({
+        width: compact ? 34 : 28,
+        height: compact ? 34 : 28,
+        borderRadius: 6,
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: pressed || dismissHovered ? colors.surface2 : 'transparent',
+      })}
+    >
+      <Icon
+        name="X"
+        size={compact ? 15 : 13}
+        color={dismissHovered ? colors.foreground : colors.foregroundMuted}
+      />
+    </Pressable>
+  ) : null;
+
   // Match Paseo's streamItemWrapper horizontal gutter (8px = spacing[2]) and turnFooterRow top spacing (16-20px)
   // because Paseo's PluginChatFooterItems gives a raw unpadded container directly above TurnFooter.
   return (
@@ -381,6 +443,7 @@ function FooterStrip({
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
                 {toggleButton}
                 {openButton}
+                {dismissButton}
               </View>
             </View>
 
@@ -474,6 +537,7 @@ function FooterStrip({
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
                   {toggleButton}
                   {openButton}
+                  {dismissButton}
                 </View>
               </View>
             </View>

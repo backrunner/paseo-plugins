@@ -10,6 +10,7 @@ import {
   DEFAULT_GOAL_PLUGIN_CONFIG,
   GOAL_TOOL_NAME,
   GoalFaultError,
+  SUMMARY_METADATA_KEY,
   TIMER_METADATA_KEY,
   isValidGoalObjectiveText,
   checklistStatusSchema,
@@ -48,19 +49,24 @@ import {
   applyChecklistToggle,
   buildActivityNotePatch,
   buildChecklistPatch,
+  buildCompletedGoalMetaPatch,
   buildHandoffAndSummaryPatch,
   buildSessionScopeKey,
+  completedGoalMetaKey,
   computeHandoffCandidate,
   createChecklistFromTitles,
   pluginGoalKey,
   readStoredActivityNote,
   readStoredChecklist,
+  readStoredCompletedGoalMeta,
   readStoredHandoff,
   readStoredPluginGoal,
   readStoredTimer,
   reconcileTimerState,
+  shouldSuppressClearedCompletedGoal,
   timersEqual,
   toPluginGoalRecord,
+  type StoredCompletedGoalMeta,
   type StoredPluginGoal,
   type TimerSyncIntent,
 } from './metadata-store';
@@ -94,6 +100,7 @@ interface RawInspection {
   goal: GoalRecord | null;
   codexNativeSeconds?: number | null;
   codexUpdatedAtMs?: number | null;
+  codexHasUnderlyingRow?: boolean;
   antigravityTurnId?: string;
   claudeClearedObjective?: string;
 }
@@ -133,6 +140,46 @@ export class GoalCoordinator {
 
   recordTurnStarted(agentId: string, nowMs = Date.now()): void {
     this.turnStartTimes.set(agentId, nowMs);
+  }
+
+  async handleTurnStarted(
+    paseo: PaseoClient,
+    agentId: string,
+    initialMetadata?: Readonly<Record<string, unknown>>,
+    nowMs = Date.now(),
+  ): Promise<void> {
+    this.recordTurnStarted(agentId, nowMs);
+    if (this.inFlightAgents.has(agentId)) return;
+
+    const existingSummary = parseMetadataSummary(initialMetadata?.[SUMMARY_METADATA_KEY]);
+    if (
+      !existingSummary ||
+      !existingSummary.hasGoal ||
+      existingSummary.state !== 'complete' ||
+      existingSummary.followUpAfterComplete
+    ) {
+      return;
+    }
+
+    try {
+      const raw = await this.inspectRaw(paseo, agentId, this.lifetime.signal, false);
+      if (!raw.goal || raw.goal.state !== 'complete') {
+        await this.finalizeSnapshot(paseo, raw);
+        return;
+      }
+      const nextCompletedMeta: StoredCompletedGoalMeta = {
+        goalId: raw.goal.id,
+        updatedAtMs: raw.goal.updatedAtMs ?? 0,
+        footerDismissed: true,
+        followUpAfterComplete: true,
+        cleared: false,
+      };
+      await this.finalizeSnapshot(paseo, raw, {
+        completedMetaOverride: nextCompletedMeta,
+      });
+    } catch {
+      // Best-effort follow-up transition check
+    }
   }
 
   recordAgentClosed(agentId: string): void {
@@ -383,6 +430,7 @@ export class GoalCoordinator {
     );
 
     const existingPluginGoal = readStoredPluginGoal(agent.metadata, scopeKey);
+    const completedMeta = readStoredCompletedGoalMeta(agent.metadata, scopeKey);
 
     try {
       if (preferredEngine === 'codex-native') {
@@ -399,6 +447,9 @@ export class GoalCoordinator {
         const { env } = await this.getProviderEnv(paseo, 'codex');
         const sqliteDir = await resolveCodexSqliteDir(env, agent.cwd);
         const codexRead = await readCodexSqliteGoal(sqliteDir, sessionId);
+        const visibleCodexGoal = shouldSuppressClearedCompletedGoal(codexRead.goal, completedMeta)
+          ? null
+          : codexRead.goal;
         return {
           agent,
           sessionId,
@@ -406,9 +457,11 @@ export class GoalCoordinator {
           preferredEngine,
           nativeAvailable,
           goal:
-            codexRead.goal ?? (existingPluginGoal ? toPluginGoalRecord(existingPluginGoal) : null),
-          codexNativeSeconds: codexRead.nativeSeconds,
-          codexUpdatedAtMs: codexRead.updatedAtMs,
+            visibleCodexGoal ??
+            (existingPluginGoal ? toPluginGoalRecord(existingPluginGoal) : null),
+          codexNativeSeconds: visibleCodexGoal ? codexRead.nativeSeconds : null,
+          codexUpdatedAtMs: visibleCodexGoal ? codexRead.updatedAtMs : null,
+          codexHasUnderlyingRow: Boolean(codexRead.goal),
         };
       }
 
@@ -434,6 +487,9 @@ export class GoalCoordinator {
           signal,
           pausedRecord,
         });
+        const visibleClaudeGoal = shouldSuppressClearedCompletedGoal(claudeRead.goal, completedMeta)
+          ? null
+          : claudeRead.goal;
         return {
           agent,
           sessionId,
@@ -441,7 +497,8 @@ export class GoalCoordinator {
           preferredEngine,
           nativeAvailable,
           goal:
-            claudeRead.goal ?? (existingPluginGoal ? toPluginGoalRecord(existingPluginGoal) : null),
+            visibleClaudeGoal ??
+            (existingPluginGoal ? toPluginGoalRecord(existingPluginGoal) : null),
           claudeClearedObjective: claudeRead.clearedObjective,
         };
       }
@@ -462,13 +519,17 @@ export class GoalCoordinator {
           sessionId,
           signal,
         });
+        const visibleAgGoal = shouldSuppressClearedCompletedGoal(agRead.goal, completedMeta)
+          ? null
+          : agRead.goal;
         return {
           agent,
           sessionId,
           scopeKey,
           preferredEngine,
           nativeAvailable,
-          goal: agRead.goal ?? (existingPluginGoal ? toPluginGoalRecord(existingPluginGoal) : null),
+          goal:
+            visibleAgGoal ?? (existingPluginGoal ? toPluginGoalRecord(existingPluginGoal) : null),
           antigravityTurnId: agRead.commandTurnId,
         };
       }
@@ -487,13 +548,17 @@ export class GoalCoordinator {
         const { env } = await this.getProviderEnv(paseo, 'opencode');
         const endpoint = resolveOpenCodeEndpoint(env);
         const ocGoal = await inspectOpenCodeGoal(endpoint, sessionId, signal);
+        const visibleOcGoal = shouldSuppressClearedCompletedGoal(ocGoal, completedMeta)
+          ? null
+          : ocGoal;
         return {
           agent,
           sessionId,
           scopeKey,
           preferredEngine,
           nativeAvailable,
-          goal: ocGoal ?? (existingPluginGoal ? toPluginGoalRecord(existingPluginGoal) : null),
+          goal:
+            visibleOcGoal ?? (existingPluginGoal ? toPluginGoalRecord(existingPluginGoal) : null),
         };
       }
 
@@ -532,6 +597,7 @@ export class GoalCoordinator {
       overrideTurnStartedAtMs?: number | null;
       migratedChecklist?: GoalChecklistItem[];
       migratedNote?: GoalActivityNote | null;
+      completedMetaOverride?: StoredCompletedGoalMeta | null;
       extraMetadataPatch?: Record<string, unknown>;
     } = {},
   ): Promise<GoalViewSnapshot> {
@@ -558,12 +624,46 @@ export class GoalCoordinator {
       intent,
     });
 
-    const checklist =
+    const rawChecklist =
       options.migratedChecklist ?? readStoredChecklist(agent.metadata, scopeKey, goal?.id ?? null);
+    const autoCompletedChecklist =
+      goal?.state === 'complete' &&
+      rawChecklist.some((item) => item.status === 'pending' || item.status === 'in_progress');
+    const checklist = autoCompletedChecklist
+      ? rawChecklist.map((item) =>
+          item.status === 'pending' || item.status === 'in_progress'
+            ? { ...item, status: 'done' as const }
+            : item,
+        )
+      : rawChecklist;
+
     const note =
       options.migratedNote !== undefined
-        ? options.migratedNote
+        ? goal?.state === 'complete'
+          ? options.migratedNote?.currentStep && options.migratedNote.isCompletionSummary
+            ? {
+                currentStep: options.migratedNote.currentStep,
+                isCompletionSummary: true,
+                updatedAtMs: options.migratedNote.updatedAtMs,
+              }
+            : null
+          : options.migratedNote
         : readStoredActivityNote(agent.metadata, scopeKey, goal?.id ?? null, goal?.state ?? null);
+
+    const storedCompletedMeta =
+      options.completedMetaOverride !== undefined
+        ? options.completedMetaOverride
+        : readStoredCompletedGoalMeta(agent.metadata, scopeKey);
+    const matchesCompletedGoal =
+      goal !== null &&
+      goal.state === 'complete' &&
+      storedCompletedMeta !== null &&
+      !storedCompletedMeta.cleared &&
+      storedCompletedMeta.goalId === goal.id;
+    const footerDismissed = matchesCompletedGoal ? storedCompletedMeta.footerDismissed : false;
+    const followUpAfterComplete = matchesCompletedGoal
+      ? storedCompletedMeta.followUpAfterComplete
+      : false;
 
     const storedHandoff = readStoredHandoff(agent.metadata);
     const handoff = computeHandoffCandidate({
@@ -596,6 +696,8 @@ export class GoalCoordinator {
       note,
       timer: timerView,
       handoff,
+      footerDismissed,
+      followUpAfterComplete,
       pendingDelivery,
       ...(warningCode ? { warningCode } : {}),
     };
@@ -613,17 +715,27 @@ export class GoalCoordinator {
     if (!timersEqual(prevTimer, nextTimer)) {
       metadataPatch[TIMER_METADATA_KEY] = nextTimer;
     }
-    if (options.migratedChecklist !== undefined) {
-      Object.assign(
-        metadataPatch,
-        buildChecklistPatch(scopeKey, goal?.id ?? null, options.migratedChecklist),
-      );
+    if (options.migratedChecklist !== undefined || autoCompletedChecklist) {
+      Object.assign(metadataPatch, buildChecklistPatch(scopeKey, goal?.id ?? null, checklist));
     }
     if (options.migratedNote !== undefined) {
       Object.assign(
         metadataPatch,
         buildActivityNotePatch(scopeKey, goal?.id ?? null, options.migratedNote),
       );
+    }
+    if (options.completedMetaOverride !== undefined) {
+      Object.assign(
+        metadataPatch,
+        buildCompletedGoalMetaPatch(scopeKey, options.completedMetaOverride),
+      );
+    } else if (
+      goal &&
+      goal.state !== 'complete' &&
+      storedCompletedMeta &&
+      !storedCompletedMeta.cleared
+    ) {
+      Object.assign(metadataPatch, buildCompletedGoalMetaPatch(scopeKey, null));
     }
 
     const handoffAndSummary = buildHandoffAndSummaryPatch({
@@ -689,11 +801,12 @@ export class GoalCoordinator {
       expectedSessionId?: string | null;
       expectedGoalId?: string | null;
       operation: GoalMutationOperation;
+      source?: 'user' | 'agent';
     },
     signal: AbortSignal,
     deferredContext?: DeferredNativeDispatch,
   ): Promise<GoalViewSnapshot> {
-    const { agentId, expectedSessionId, expectedGoalId, operation } = input;
+    const { agentId, expectedSessionId, expectedGoalId, operation, source = 'user' } = input;
     const existingDeferred = this.deferredDispatches.get(agentId);
     if (existingDeferred && !existingDeferred.fault && existingDeferred !== deferredContext) {
       throw new GoalFaultError('operation_busy');
@@ -725,7 +838,67 @@ export class GoalCoordinator {
         before.goal?.state ?? null,
       );
 
-      // Pure metadata mutations (checklist & auto-continue toggle) work identically across every engine!
+      if (operation.type === 'dismiss_footer') {
+        if (!before.goal) throw new GoalFaultError('no_active_goal');
+        if (before.goal.state !== 'complete') {
+          return this.finalizeSnapshot(paseo, before);
+        }
+        const prevCompletedMeta = readStoredCompletedGoalMeta(
+          before.agent.metadata,
+          before.scopeKey,
+        );
+        const completedMeta: StoredCompletedGoalMeta = {
+          goalId: before.goal.id,
+          updatedAtMs: before.goal.updatedAtMs ?? 0,
+          footerDismissed: true,
+          followUpAfterComplete:
+            prevCompletedMeta?.goalId === before.goal.id
+              ? prevCompletedMeta.followUpAfterComplete
+              : false,
+          cleared: false,
+        };
+        return this.finalizeSnapshot(paseo, before, {
+          completedMetaOverride: completedMeta,
+        });
+      }
+
+      // Clearing an already-completed goal archives it cleanly in metadata without interrupting any running
+      // follow-up turn or injecting noisy `/goal clear` slash commands into the user's chat history.
+      if (operation.type === 'clear' && before.goal?.state === 'complete') {
+        const tombstone: StoredCompletedGoalMeta | null =
+          before.goal.engine !== 'plugin-managed'
+            ? {
+                goalId: before.goal.id,
+                updatedAtMs: before.goal.updatedAtMs ?? 0,
+                footerDismissed: true,
+                followUpAfterComplete: true,
+                cleared: true,
+              }
+            : null;
+        const clearPatch: Record<string, unknown> = {
+          [pluginGoalKey(before.scopeKey)]: null,
+          ...buildCompletedGoalMetaPatch(before.scopeKey, tombstone),
+          ...buildChecklistPatch(before.scopeKey, null, []),
+          ...buildActivityNotePatch(before.scopeKey, null, null),
+        };
+        await paseo.agents
+          .ref(before.agent.id)
+          .setMetadata(clearPatch as Record<string, never>)
+          .catch(() => {
+            throw new GoalFaultError('write_failed');
+          });
+        const after = await this.inspectRaw(paseo, before.agent.id, signal, false);
+        const snapshot = await this.finalizeSnapshot(paseo, after, {
+          intent: { kind: 'clear' },
+          migratedChecklist: [],
+          migratedNote: null,
+          completedMetaOverride: tombstone,
+        });
+        await this.maybeSendTransitionNotification(after.agent, snapshot);
+        return snapshot;
+      }
+
+      // Pure metadata mutations (checklist) work identically across every engine!
       if (
         operation.type === 'checklist_toggle' ||
         operation.type === 'checklist_add' ||
@@ -760,8 +933,104 @@ export class GoalCoordinator {
         return this.executeHandoff(paseo, before, operation.objectiveOverride, signal);
       }
 
+      // When the agent calls `start`, `replace`, or `append` via `goal_manager` during a normal chat or
+      // post-completion follow-up turn (no unfinished native `/goal` running), track the new/updated goal
+      // directly in Paseo metadata without interrupting the active turn or injecting fake `/goal` messages.
+      if (
+        source === 'agent' &&
+        (operation.type === 'start' ||
+          operation.type === 'replace' ||
+          operation.type === 'append') &&
+        (!before.goal ||
+          before.goal.engine === 'plugin-managed' ||
+          before.goal.state === 'complete')
+      ) {
+        const prevTimer = readStoredTimer(before.agent.metadata);
+        const carrySeconds =
+          before.goal?.engine !== 'plugin-managed' && before.goal?.state === 'complete'
+            ? (prevTimer?.accumulatedSeconds ??
+              Math.max(0, Math.floor(before.codexNativeSeconds ?? 0)))
+            : undefined;
+        const tombstone: StoredCompletedGoalMeta | null =
+          before.goal && before.goal.engine !== 'plugin-managed' && before.goal.state === 'complete'
+            ? {
+                goalId: before.goal.id,
+                updatedAtMs: before.goal.updatedAtMs ?? 0,
+                footerDismissed: true,
+                followUpAfterComplete: true,
+                cleared: true,
+              }
+            : null;
+        return this.mutatePluginManagedGoal(
+          paseo,
+          before,
+          operation,
+          prevChecklist,
+          prevNote,
+          editTurnStartMs,
+          signal,
+          {
+            seedCompletedNativeGoal:
+              before.goal?.engine !== 'plugin-managed' && before.goal?.state === 'complete'
+                ? before.goal
+                : null,
+            carrySeconds,
+            completedMetaTombstone: tombstone,
+          },
+        );
+      }
+
+      // If `complete` is called on a native goal via `goal_manager`, finalize checklist & completion note cleanly.
+      if (
+        source === 'agent' &&
+        operation.type === 'complete' &&
+        before.goal &&
+        before.goal.engine !== 'plugin-managed'
+      ) {
+        const doneChecklist = prevChecklist.map((item) =>
+          item.status === 'pending' || item.status === 'in_progress'
+            ? { ...item, status: 'done' as const }
+            : item,
+        );
+        const completionNote: GoalActivityNote | null = operation.summary
+          ? {
+              currentStep: operation.summary,
+              isCompletionSummary: true,
+              updatedAtMs: Date.now(),
+            }
+          : null;
+        return this.finalizeSnapshot(paseo, before, {
+          migratedChecklist: doneChecklist,
+          migratedNote: completionNote,
+        });
+      }
+
+      // If the user explicitly starts a fresh Goal from the GUI on a native-capable session, clear any
+      // prior plugin-managed follow-up record or completed tombstone so native `/goal` takes over cleanly.
+      if (
+        source === 'user' &&
+        operation.type === 'start' &&
+        before.preferredEngine !== 'plugin-managed'
+      ) {
+        if (
+          before.agent.metadata?.[pluginGoalKey(before.scopeKey)] ||
+          before.agent.metadata?.[completedGoalMetaKey(before.scopeKey)]
+        ) {
+          await paseo.agents
+            .ref(before.agent.id)
+            .setMetadata({
+              [pluginGoalKey(before.scopeKey)]: null,
+              [completedGoalMetaKey(before.scopeKey)]: null,
+            } as Record<string, never>)
+            .catch(() => {});
+        }
+      }
+
       // Determine effective target engine for this mutation
-      const targetEngine: GoalEngineKind = before.goal?.engine ?? before.preferredEngine;
+      const targetEngine: GoalEngineKind =
+        source === 'user' && operation.type === 'start'
+          ? before.preferredEngine
+          : (before.goal?.engine ?? before.preferredEngine);
 
       if (targetEngine === 'plugin-managed') {
         return this.mutatePluginManagedGoal(
@@ -829,13 +1098,22 @@ export class GoalCoordinator {
     prevNote: GoalActivityNote | null,
     editTurnStartMs: number | null,
     signal: AbortSignal,
+    followUpSeed?: {
+      seedCompletedNativeGoal: GoalRecord | null;
+      carrySeconds?: number;
+      completedMetaTombstone: StoredCompletedGoalMeta | null;
+    },
   ): Promise<GoalViewSnapshot> {
     const existing = readStoredPluginGoal(before.agent.metadata, before.scopeKey);
+    const seedObjective = existing?.objective ?? followUpSeed?.seedCompletedNativeGoal?.objective;
     const nowMs = Date.now();
     let nextGoal: StoredPluginGoal | null = existing;
     let nextChecklist: GoalChecklistItem[] = prevChecklist;
     let nextNote: GoalActivityNote | null = prevNote;
-    let timerIntent: TimerSyncIntent = { kind: 'carry' };
+    let timerIntent: TimerSyncIntent =
+      followUpSeed?.carrySeconds !== undefined
+        ? { kind: 'carry', carrySeconds: followUpSeed.carrySeconds }
+        : { kind: 'carry' };
 
     switch (operation.type) {
       case 'start': {
@@ -859,24 +1137,33 @@ export class GoalCoordinator {
           state: 'active',
           updatedAtMs: nowMs,
         };
-        nextNote = prevNote?.currentStep
-          ? { currentStep: prevNote.currentStep, updatedAtMs: nowMs }
-          : null;
-        timerIntent = existing ? { kind: 'carry' } : { kind: 'reset' };
+        nextNote =
+          prevNote?.currentStep && !prevNote.isCompletionSummary
+            ? { currentStep: prevNote.currentStep, updatedAtMs: nowMs }
+            : null;
+        timerIntent = existing
+          ? { kind: 'carry' }
+          : followUpSeed?.carrySeconds !== undefined
+            ? { kind: 'carry', carrySeconds: followUpSeed.carrySeconds }
+            : { kind: 'reset' };
         break;
       }
       case 'append': {
-        if (!existing) throw new GoalFaultError('no_active_goal');
-        const combined = `${existing.objective.trimEnd()}\n\n${operation.addition}`;
+        if (!seedObjective) throw new GoalFaultError('no_active_goal');
+        const combined = `${seedObjective.trimEnd()}\n\n${operation.addition}`;
         if (!goalObjectiveSchema.safeParse(combined).success) {
           throw new GoalFaultError('invalid_objective');
         }
         nextGoal = {
-          ...existing,
+          id: existing?.id ?? randomUUID(),
           objective: combined,
           state: 'active',
           updatedAtMs: nowMs,
         };
+        nextNote =
+          prevNote?.currentStep && !prevNote.isCompletionSummary
+            ? { currentStep: prevNote.currentStep, updatedAtMs: nowMs }
+            : null;
         break;
       }
       case 'pause': {
@@ -914,7 +1201,7 @@ export class GoalCoordinator {
             : item,
         );
         nextNote = operation.summary
-          ? { currentStep: operation.summary, updatedAtMs: nowMs }
+          ? { currentStep: operation.summary, isCompletionSummary: true, updatedAtMs: nowMs }
           : null;
         break;
       }
@@ -948,6 +1235,11 @@ export class GoalCoordinator {
       [pluginGoalKey(before.scopeKey)]: nextGoal,
       ...buildChecklistPatch(before.scopeKey, nextGoal?.id ?? null, nextChecklist),
       ...buildActivityNotePatch(before.scopeKey, nextGoal?.id ?? null, nextNote),
+      ...(followUpSeed?.completedMetaTombstone
+        ? buildCompletedGoalMetaPatch(before.scopeKey, followUpSeed.completedMetaTombstone)
+        : nextGoal
+          ? buildCompletedGoalMetaPatch(before.scopeKey, null)
+          : {}),
     };
     await paseo.agents
       .ref(before.agent.id)
@@ -965,6 +1257,11 @@ export class GoalCoordinator {
       intent: resolvedIntent,
       migratedChecklist: nextChecklist,
       migratedNote: nextNote,
+      ...(followUpSeed?.completedMetaTombstone
+        ? { completedMetaOverride: followUpSeed.completedMetaTombstone }
+        : nextGoal
+          ? { completedMetaOverride: null }
+          : {}),
     });
     await this.maybeSendTransitionNotification(after.agent, snapshot);
     return snapshot;
@@ -1026,13 +1323,13 @@ export class GoalCoordinator {
         : [];
       let baseInspection = before;
       const oldGoalId = before.goal?.id;
-      if (before.goal) {
+      if (before.goal || before.codexHasUnderlyingRow) {
         baseInspection = await this.dispatchCodexSlashAndConfirm({
           paseo,
           agentId,
           before,
           slashArg: 'clear',
-          expectedCheck: (after) => after.goal === null,
+          expectedCheck: (after) => after.goal === null && !after.codexHasUnderlyingRow,
           signal: this.lifetime.signal,
         });
       }
@@ -2046,16 +2343,24 @@ export function buildGoalManagerTool(coordinator: GoalCoordinator) {
           };
         }
 
-        // In Claude Code and Antigravity, native `/goal` mutations replace or interrupt the active chat turn,
-        // so dispatch them asynchronously right after acknowledging the tool call when running natively.
+        // In Claude Code and Antigravity, native `/goal` mutations on an active/paused/blocked native run
+        // replace or interrupt the active chat turn, so dispatch them asynchronously right after acknowledging
+        // the tool call. Follow-up updates or clearing an already-complete goal run synchronously in metadata.
         if (agent.provider === 'claude' || agent.provider === 'antigravity') {
           const current = await coordinator.inspectAndPersist(paseo, agent.id, combinedSignal);
-          const usesNativeTurnCommand =
-            (current.goal?.engine ?? current.preferredEngine) ===
-            (agent.provider === 'claude' ? 'claude-native' : 'antigravity-native');
+          const hasUnfinishedNativeGoal =
+            current.goal !== null &&
+            current.goal.state !== 'complete' &&
+            current.goal.engine ===
+              (agent.provider === 'claude' ? 'claude-native' : 'antigravity-native');
+          const antigravityMetadataOnly =
+            agent.provider === 'antigravity' &&
+            (operation.type === 'clear' || operation.type === 'pause') &&
+            current.goal?.state !== 'active';
 
           if (
-            usesNativeTurnCommand &&
+            hasUnfinishedNativeGoal &&
+            !antigravityMetadataOnly &&
             operation.type !== 'block' &&
             operation.type !== 'complete'
           ) {
@@ -2080,6 +2385,7 @@ export function buildGoalManagerTool(coordinator: GoalCoordinator) {
           {
             agentId: agent.id,
             operation,
+            source: 'agent',
           },
           combinedSignal,
         );
@@ -2117,27 +2423,28 @@ function formatSnapshotForAgent(snapshot: GoalViewSnapshot) {
 
 export function buildProviderGoalPromptGuidance(provider: string): string {
   const sharedGuidance = [
-    `Use the \`${GOAL_TOOL_NAME}\` tool to inspect and track multi-step objectives, milestone checklists, and live task status in Paseo's Goal GUI.`,
-    `Before starting complex multi-step work, call \`${GOAL_TOOL_NAME}\` with \`{"operation":{"type":"read"}}\` to check for an active Goal or a cross-provider handoff.`,
-    `When tracking a Goal, provide 3-8 clear milestone items in \`checklistTitles\` (or update \`checklist\` and \`currentStep\` via \`progress\`) as you advance through milestones so the user sees live visual progress.`,
-    'Wait for explicit user confirmation before adopting a cross-provider `handoff`, pausing, or clearing a Goal. Do not include secrets in objectives or progress notes.',
+    `Use the \`${GOAL_TOOL_NAME}\` tool to inspect and optionally track multi-step objectives, milestone checklists, and live task status in Paseo's Goal GUI.`,
+    `Creating a Goal is optional: do not create or write a Goal for ordinary Q&A, quick edits, or simple follow-up messages unless the session already has an active Goal, the user invoked /goal, or the task is a substantial multi-step objective worth tracking.`,
+    `Before starting substantial multi-step work, call \`${GOAL_TOOL_NAME}\` with \`{"operation":{"type":"read"}}\` to check for an active Goal, a completed Goal, or a cross-provider handoff.`,
+    `If \`read\` shows a \`complete\` Goal during a follow-up turn: for simple follow-ups, answer directly without creating a new Goal; if the user clearly moves on to a new unrelated topic, you may proactively call \`clear\` to dismiss the completed Goal; if the follow-up extends, reopens, or replaces the objective (or starts a new multi-step task), you may proactively call \`append\`, \`replace\`, or \`start\`, report \`progress\`, and call \`complete\` when finished.`,
+    `When tracking an active Goal, provide 3-8 clear milestone items in \`checklistTitles\` (or update \`checklist\` and \`currentStep\` via \`progress\`) as you advance. Wait for user confirmation before adopting a cross-provider \`handoff\`, or before pausing or clearing an unfinished (\`active\`, \`paused\`, or \`blocked\`) Goal that the user did not ask to stop. Do not include secrets in objectives or progress notes.`,
   ];
 
   if (provider === 'codex') {
     sharedGuidance.push(
-      `Prefer \`${GOAL_TOOL_NAME}\` over built-in get_goal/create_goal for Goal reads, creation, edits, pauses, resumptions, and checklist progress. Use Codex's native update_goal only to mark native completion or native blocker status. When a user reply resolves a blocker on a blocked Goal, call \`resume\` via \`${GOAL_TOOL_NAME}\` before continuing.`,
+      `Prefer \`${GOAL_TOOL_NAME}\` over built-in get_goal/create_goal for Goal reads, checklist progress, and follow-up updates. For native Codex /goal runs, use Codex's native update_goal to mark native completion or native blocker status; for tracked follow-up Goals (\`engine: "plugin-managed"\`), call \`complete\` when done. When a user reply resolves a blocker on a blocked Goal, call \`resume\` via \`${GOAL_TOOL_NAME}\` before continuing.`,
     );
   } else if (provider === 'claude') {
     sharedGuidance.push(
-      `In Claude Code, native Goal starts/replacements/pauses/resumptions dispatched via \`${GOAL_TOOL_NAME}\` may replace the remainder of the current turn; once the new Goal ID is active, report \`progress\` with that ID.`,
+      `In Claude Code, mutations on an unfinished native /goal dispatched via \`${GOAL_TOOL_NAME}\` may replace the remainder of the current turn; follow-up updates after completion (\`engine: "plugin-managed"\`) run inline without interrupting the turn, and should call \`complete\` when finished.`,
     );
   } else if (provider === 'antigravity') {
     sharedGuidance.push(
-      `In Antigravity, if \`read\` shows a paused Goal with \`interrupted: true\` (stopped early when a user message interrupted the /goal turn), answer the user's message first and then call \`resume\` unless the user asked to stop or pause. If blocked on user input, call \`block\` with \`reason\` and \`requiredUserAction\`.`,
+      `In Antigravity, if \`read\` shows a paused Goal with \`interrupted: true\` (stopped early when a user message interrupted the /goal turn), answer the user's message first and then call \`resume\` unless the user asked to stop or pause. If blocked on user input, call \`block\` with \`reason\` and \`requiredUserAction\`; for tracked follow-up Goals (\`engine: "plugin-managed"\`), call \`complete\` when finished.`,
     );
   } else {
     sharedGuidance.push(
-      `When tracking a Goal without native /goal (\`engine: "plugin-managed"\`), call \`complete\` once all acceptance criteria are verified, or \`block\` with a concrete \`reason\` and \`requiredUserAction\` if blocked on user input.`,
+      `When tracking a Goal (\`engine: "plugin-managed"\`), call \`complete\` once all acceptance criteria are verified, or \`block\` with a concrete \`reason\` and \`requiredUserAction\` if blocked on user input.`,
     );
   }
 

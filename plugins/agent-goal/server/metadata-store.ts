@@ -65,6 +65,15 @@ const storedNoteEnvelopeSchema = z.object({
   note: goalActivityNoteSchema,
 });
 
+export const storedCompletedGoalMetaSchema = z.object({
+  goalId: z.string().min(1),
+  updatedAtMs: z.number().int().nonnegative().default(0),
+  footerDismissed: z.boolean().default(false),
+  followUpAfterComplete: z.boolean().default(false),
+  cleared: z.boolean().default(false),
+});
+export type StoredCompletedGoalMeta = z.output<typeof storedCompletedGoalMetaSchema>;
+
 export function buildSessionScopeKey(
   provider: string,
   sessionId: string | null,
@@ -85,6 +94,49 @@ export function checklistKey(scopeKey: string): string {
 
 export function activityNoteKey(scopeKey: string): string {
   return `agent-goal.note.${scopeKey}`;
+}
+
+export function completedGoalMetaKey(scopeKey: string): string {
+  return `agent-goal.completed.${scopeKey}`;
+}
+
+export function readStoredCompletedGoalMeta(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+  scopeKey: string,
+): StoredCompletedGoalMeta | null {
+  const parsed = storedCompletedGoalMetaSchema.safeParse(
+    metadata?.[completedGoalMetaKey(scopeKey)],
+  );
+  return parsed.success ? parsed.data : null;
+}
+
+export function buildCompletedGoalMetaPatch(
+  scopeKey: string,
+  meta: StoredCompletedGoalMeta | null,
+): Record<string, unknown> {
+  if (!meta || (!meta.footerDismissed && !meta.followUpAfterComplete && !meta.cleared)) {
+    return { [completedGoalMetaKey(scopeKey)]: null };
+  }
+  return {
+    [completedGoalMetaKey(scopeKey)]: meta,
+  };
+}
+
+export function shouldSuppressClearedCompletedGoal(
+  goal: GoalRecord | null,
+  completedMeta: StoredCompletedGoalMeta | null,
+): boolean {
+  if (!goal || !completedMeta || !completedMeta.cleared) return false;
+  if (goal.state !== 'complete') return false;
+  if (goal.id !== completedMeta.goalId) return false;
+  if (
+    goal.updatedAtMs !== undefined &&
+    completedMeta.updatedAtMs > 0 &&
+    goal.updatedAtMs !== completedMeta.updatedAtMs
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function readStoredPluginGoal(
@@ -142,6 +194,16 @@ export function readStoredActivityNote(
   const parsed = storedNoteEnvelopeSchema.safeParse(metadata?.[activityNoteKey(scopeKey)]);
   if (!parsed.success || parsed.data.goalId !== goalId) return null;
   const { note } = parsed.data;
+  if (goalState === 'complete') {
+    if (note.currentStep && note.isCompletionSummary) {
+      return {
+        currentStep: note.currentStep,
+        isCompletionSummary: true,
+        updatedAtMs: note.updatedAtMs,
+      };
+    }
+    return null;
+  }
   const isBlockedLike =
     goalState === 'blocked' || goalState === 'usage_limited' || goalState === 'budget_limited';
   if (!isBlockedLike && (note.blockerReason || note.requiredUserAction)) {

@@ -284,8 +284,12 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
       isTicking: false,
     },
     handoff: null,
+    footerDismissed: false,
+    followUpAfterComplete: false,
     pendingDelivery: false,
   };
+
+  let mutationsDispatched = [];
 
   let activeSummary = {
     hasGoal: true,
@@ -300,6 +304,8 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
     accumulatedSeconds: 754,
     liveSecondsAtWrite: 754,
     isTicking: false,
+    footerDismissed: false,
+    followUpAfterComplete: false,
     updatedAtMs: 1_700_000_000_000,
   };
 
@@ -455,7 +461,10 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
     },
     useMutation: () => ({
       isPending: false,
-      mutateAsync: async () => ({ ok: true, snapshot: activeSnapshot }),
+      mutateAsync: async (input) => {
+        mutationsDispatched.push(input.operation);
+        return { ok: true, snapshot: activeSnapshot };
+      },
     }),
     useQueryClient: () => ({
       invalidateQueries: async () => {},
@@ -857,6 +866,153 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
     settingsTree = TestRenderer.create(React.createElement(SettingsComp, baseHostProps));
   });
   assert.ok(JSON.stringify(settingsTree.toJSON()).includes('Interface surfaces'));
+
+  // 6. React Error #310 Hook-Order Regression & Completed Goal Dismiss / Follow-Up UX
+  // Mount Footer & Pill with null goal, then re-render through active -> complete -> dismissed -> followUp!
+  activeSummary = null;
+  activeSnapshot = {
+    ...activeSnapshot,
+    goal: null,
+    checklist: [],
+    note: null,
+    handoff: null,
+    footerDismissed: false,
+    followUpAfterComplete: false,
+  };
+
+  let lifecycleFooterTree;
+  let lifecyclePillTree;
+  await act(async () => {
+    lifecycleFooterTree = TestRenderer.create(
+      React.createElement(FooterComp, {
+        ...baseHostProps,
+        agentId: 'agent_1',
+        openScreen() {},
+      }),
+    );
+    lifecyclePillTree = TestRenderer.create(
+      React.createElement(PillComp, {
+        ...baseHostProps,
+        workspaceId: 'ws_1',
+        agentId: 'agent_1',
+        openScreen() {},
+        openPopover() {},
+      }),
+    );
+  });
+  assert.equal(lifecycleFooterTree.toJSON(), null, 'Footer renders null when no goal exists');
+  assert.equal(lifecyclePillTree.root.findByType('ComposerPill').props.label, 'Goal');
+
+  // Transition null -> active -> complete on the SAME mounted React component instance (catches React #310!)
+  activeSnapshot = {
+    ...activeSnapshot,
+    goal: {
+      id: 'goal_complete_1',
+      objective: 'Ship 5 synth preset packs',
+      state: 'complete',
+      engine: 'antigravity-native',
+    },
+    checklist: [
+      { id: 'c1', title: 'Sub & Bass', status: 'done' },
+      { id: 'c2', title: '70 Presets', status: 'done' },
+    ],
+    note: {
+      currentStep: 'Stale active step that must not appear without isCompletionSummary',
+      updatedAtMs: 1_700_000_000_000,
+    },
+    footerDismissed: false,
+    followUpAfterComplete: false,
+  };
+  await act(async () => {
+    lifecycleFooterTree.update(
+      React.createElement(FooterComp, {
+        ...baseHostProps,
+        agentId: 'agent_1',
+        openScreen() {},
+      }),
+    );
+    lifecyclePillTree.update(
+      React.createElement(PillComp, {
+        ...baseHostProps,
+        workspaceId: 'ws_1',
+        agentId: 'agent_1',
+        openScreen() {},
+        openPopover() {},
+      }),
+    );
+  });
+  const completedFooterJson = JSON.stringify(lifecycleFooterTree.toJSON());
+  assert.match(completedFooterJson, /Complete · Ship 5 synth preset packs/);
+  assert.doesNotMatch(completedFooterJson, /Stale active step/);
+  assert.equal(lifecyclePillTree.root.findByType('ComposerPill').props.label, 'Done · 2/2 · 12:34');
+
+  // Click [X] Dismiss button on completed footer bar -> hides immediately & dispatches dismiss_footer!
+  mutationsDispatched = [];
+  const dismissBtn = lifecycleFooterTree.root
+    .findAllByType('Pressable')
+    .find((p) => p.props.accessibilityLabel === 'Dismiss');
+  assert.ok(dismissBtn, 'Completed footer bar renders a Dismiss [X] button');
+  await act(async () => {
+    dismissBtn.props.onPress();
+  });
+  assert.equal(
+    lifecycleFooterTree.toJSON(),
+    null,
+    'Completed footer hides immediately on Dismiss click',
+  );
+  assert.equal(mutationsDispatched.length, 1);
+  assert.equal(mutationsDispatched[0].type, 'dismiss_footer');
+
+  // Follow-up conversation state: Pill collapses quietly to 'Done' & Workbench offers 'New goal' + 1-click Clear
+  activeSnapshot = {
+    ...activeSnapshot,
+    footerDismissed: true,
+    followUpAfterComplete: true,
+  };
+  await act(async () => {
+    lifecyclePillTree.update(
+      React.createElement(PillComp, {
+        ...baseHostProps,
+        workspaceId: 'ws_1',
+        agentId: 'agent_1',
+        openScreen() {},
+        openPopover() {},
+      }),
+    );
+  });
+  assert.equal(lifecyclePillTree.root.findByType('ComposerPill').props.label, 'Done');
+
+  let completedWorkbenchTree;
+  await act(async () => {
+    completedWorkbenchTree = TestRenderer.create(
+      React.createElement(capturedPopoverComp, {
+        ...baseHostProps,
+        workspaceId: 'ws_1',
+        agentId: 'agent_1',
+        close() {},
+        openScreen() {},
+      }),
+    );
+  });
+  const completedWorkbenchJson = JSON.stringify(completedWorkbenchTree.toJSON());
+  assert.match(completedWorkbenchJson, /Earlier goal/);
+  assert.doesNotMatch(completedWorkbenchJson, /Stale active step/);
+
+  const completedNewGoalBtn = completedWorkbenchTree.root
+    .findAllByType('Pressable')
+    .find((p) => p.props.accessibilityLabel === 'New goal');
+  assert.ok(completedNewGoalBtn, 'Completed workbench offers 1-click New goal action');
+
+  mutationsDispatched = [];
+  const completedClearBtn = completedWorkbenchTree.root
+    .findAllByType('Pressable')
+    .find((p) => p.props.accessibilityLabel === 'Clear goal');
+  assert.ok(completedClearBtn);
+  await act(async () => {
+    completedClearBtn.props.onPress();
+  });
+  assert.equal(mutationsDispatched.length, 1);
+  assert.equal(mutationsDispatched[0].type, 'clear');
 
   cleanup();
 });

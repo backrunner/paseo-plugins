@@ -190,6 +190,15 @@ export function GoalComposerPillItem({
           ? `${t('pillHandoff')} · ${formatElapsedDuration(handoff.accumulatedSeconds)}`
           : t('pillHandoff');
     }
+  } else if (effectiveState === 'complete') {
+    const isArchivedFollowUp = snapshot
+      ? snapshot.followUpAfterComplete || snapshot.footerDismissed
+      : Boolean(summary?.followUpAfterComplete || summary?.footerDismissed);
+    const baseMetrics = checklistCounts
+      ? `${checklistCounts.done}/${checklistCounts.total} · ${timeText}`
+      : timeText;
+    pillLabel =
+      isArchivedFollowUp || layout.compact ? t('pillDone') : `${t('pillDone')} · ${baseMetrics}`;
   } else {
     // Keep the pill label compact & non-jumping; when the inline chat footer is turned off on wide layouts,
     // surface a concise current-step preview directly in this pill row (which sits right below Paseo's turn loader).
@@ -215,9 +224,12 @@ export function GoalComposerPillItem({
     pillLabel = inlineHeadline ? `${inlineHeadline} · ${baseMetrics}` : baseMetrics;
   }
 
-  const accessibleTitle = effectiveState
-    ? `${t(stateLabelKey(tone))} · ${pillLabel}`
-    : t('pillTitle');
+  const accessibleTitle =
+    effectiveState === 'complete'
+      ? `${t('pillTitle')} · ${pillLabel}`
+      : effectiveState
+        ? `${t(stateLabelKey(tone))} · ${pillLabel}`
+        : t('pillTitle');
 
   return (
     <ComposerPill

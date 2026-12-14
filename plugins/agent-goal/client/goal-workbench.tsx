@@ -118,16 +118,20 @@ export function GoalWorkbench({
     }
   }, [handoff, handoffKey]);
 
-  // Open Start editor automatically only once ground-truth snapshot confirms no goal and no handoff.
+  // Open Start editor automatically only once ground-truth snapshot confirms no goal and no handoff,
+  // and only auto-close Start editor when a goal newly appears (never while user explicitly opened "New goal").
   const hasGoal = Boolean(goal);
   const hasHandoff = Boolean(handoff);
   const hasSnapshot = Boolean(snapshot);
+  const prevHasGoalRef = useRef<boolean>(hasGoal);
   useEffect(() => {
     setConfirmingClear(false);
+    const hadGoal = prevHasGoalRef.current;
+    prevHasGoalRef.current = hasGoal;
     if (!hasSnapshot) return;
     if (!hasGoal && !hasHandoff) {
       setEditorMode((current) => (current === 'closed' ? 'start' : current));
-    } else if (hasGoal) {
+    } else if (!hadGoal && hasGoal) {
       setEditorMode((current) => (current === 'start' ? 'closed' : current));
     }
   }, [hasSnapshot, hasGoal, hasHandoff]);
@@ -149,6 +153,14 @@ export function GoalWorkbench({
 
   const surfaceScope = useActionScope('goal-surface', { active: editorMode === 'closed' });
   const editorScope = useActionScope('goal-editor', { active: editorMode !== 'closed' });
+
+  const openStartEditor = () => {
+    setConfirmingClear(false);
+    setDraftText('');
+    setDraftMilestones('');
+    setShowStepsInput(false);
+    setEditorMode('start');
+  };
 
   const openReplaceEditor = () => {
     if (!goal) return;
@@ -313,7 +325,12 @@ export function GoalWorkbench({
     textAlignVertical: 'top' as const,
   };
 
-  const currentStepText = note?.currentStep ?? checklistStats.inProgressTitle ?? null;
+  const isCompletedGoal = goal?.state === 'complete';
+  const completionSummaryText =
+    isCompletedGoal && note?.isCompletionSummary ? (note.currentStep ?? null) : null;
+  const currentStepText = isCompletedGoal
+    ? null
+    : (note?.currentStep ?? checklistStats.inProgressTitle ?? null);
   const blockerReasonText = note?.blockerReason ?? goal?.nativeReason ?? null;
   const isBlockedOrLimited =
     goal?.state === 'blocked' ||
@@ -321,6 +338,7 @@ export function GoalWorkbench({
     goal?.state === 'budget_limited';
   const hasContextAboveObjective = Boolean(
     currentStepText ||
+      completionSummaryText ||
       (isBlockedOrLimited && (blockerReasonText || note?.requiredUserAction)) ||
       checklist.length > 0,
   );
@@ -391,6 +409,12 @@ export function GoalWorkbench({
           {!compact && engine === 'plugin-managed' && (
             <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm }}>
               · {t(engineLabelKey(engine))}
+            </Text>
+          )}
+
+          {isCompletedGoal && snapshot?.followUpAfterComplete && (
+            <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: sm }}>
+              · {t('followUpCompleteHint')}
             </Text>
           )}
 
@@ -626,10 +650,12 @@ export function GoalWorkbench({
         </View>
       )}
 
-      {/* Active Current Task */}
-      {goal && currentStepText && editorMode === 'closed' && (
+      {/* Active Current Task / Completion Summary */}
+      {goal && (currentStepText || completionSummaryText) && editorMode === 'closed' && (
         <View style={{ gap: 3 }}>
-          <Text style={{ color: c.foregroundMuted, fontSize: sm }}>{t('currentStepLabel')}</Text>
+          <Text style={{ color: c.foregroundMuted, fontSize: sm }}>
+            {completionSummaryText ? t('completionSummaryLabel') : t('currentStepLabel')}
+          </Text>
           <Text
             selectable
             style={{
@@ -638,7 +664,7 @@ export function GoalWorkbench({
               lineHeight: Math.round(base * 1.4),
             }}
           >
-            {currentStepText}
+            {completionSummaryText ?? currentStepText}
           </Text>
         </View>
       )}
@@ -1011,6 +1037,18 @@ export function GoalWorkbench({
                   />
                 )}
 
+                {isCompletedGoal && (
+                  <SolidAction
+                    icon="Plus"
+                    label={t('btnNewGoal')}
+                    disabled={isMutating}
+                    compact={compact}
+                    colors={c}
+                    sm={sm}
+                    onPress={openStartEditor}
+                  />
+                )}
+
                 <GhostAction
                   icon="Pencil"
                   label={replacesCreatesNewRun ? t('btnReplace') : t('btnEdit')}
@@ -1074,7 +1112,13 @@ export function GoalWorkbench({
                   disabled={isMutating}
                   compact={compact}
                   colors={c}
-                  onPress={() => setConfirmingClear(true)}
+                  onPress={() => {
+                    if (isCompletedGoal) {
+                      void mutate({ type: 'clear' });
+                    } else {
+                      setConfirmingClear(true);
+                    }
+                  }}
                 />
               </View>
             </View>

@@ -44,6 +44,7 @@ export type GoalChecklistItem = z.output<typeof goalChecklistItemSchema>;
 
 export const goalActivityNoteSchema = z.object({
   currentStep: z.string().trim().min(1).max(400).optional(),
+  isCompletionSummary: z.boolean().optional(),
   blockerReason: z.string().trim().min(1).max(600).optional(),
   requiredUserAction: z.string().trim().min(1).max(600).optional(),
   updatedAtMs: z.number().int().nonnegative(),
@@ -146,6 +147,8 @@ export const goalViewSnapshotSchema = z.object({
   note: goalActivityNoteSchema.nullable(),
   timer: goalTimerViewSchema,
   handoff: goalHandoffCandidateSchema.nullable(),
+  footerDismissed: z.boolean().default(false),
+  followUpAfterComplete: z.boolean().default(false),
   pendingDelivery: z.boolean(),
   warningCode: goalFaultCodeSchema.optional(),
 });
@@ -165,6 +168,8 @@ export const goalMetadataSummarySchema = z.object({
   accumulatedSeconds: z.number().int().nonnegative(),
   liveSecondsAtWrite: z.number().int().nonnegative().default(0),
   isTicking: z.boolean().default(false),
+  footerDismissed: z.boolean().default(false),
+  followUpAfterComplete: z.boolean().default(false),
   updatedAtMs: z.number().int().nonnegative(),
 });
 export type GoalMetadataSummary = z.output<typeof goalMetadataSummarySchema>;
@@ -195,6 +200,7 @@ export const goalMutationOperationSchema = z.discriminatedUnion('type', [
     requiredUserAction: z.string().trim().min(1).max(600).optional(),
   }),
   z.object({ type: z.literal('clear') }),
+  z.object({ type: z.literal('dismiss_footer') }),
   z.object({
     type: z.literal('handoff'),
     objectiveOverride: goalObjectiveSchema.optional(),
@@ -358,6 +364,12 @@ export function buildMetadataSummary(
   const { goal, checklist, note, timer, preferredEngine } = snapshot;
   const counts = summarizeChecklist(checklist);
   const preview = goal ? truncateGraphemes(goal.objective.replace(/\s+/g, ' ').trim(), 140) : null;
+  const activeOrCompletionStep =
+    goal?.state === 'complete'
+      ? note?.isCompletionSummary
+        ? (note.currentStep ?? null)
+        : null
+      : (note?.currentStep ?? counts.inProgressTitle ?? null);
   return {
     hasGoal: goal !== null,
     goalId: goal?.id ?? null,
@@ -365,13 +377,15 @@ export function buildMetadataSummary(
     state: goal?.state ?? null,
     ...(goal?.interrupted ? { interrupted: true } : {}),
     engine: goal?.engine ?? preferredEngine,
-    currentStep: note?.currentStep ?? counts.inProgressTitle ?? null,
+    currentStep: activeOrCompletionStep,
     blockerReason: note?.blockerReason ?? goal?.nativeReason ?? null,
     checklistDone: counts.done,
     checklistTotal: counts.total,
     accumulatedSeconds: timer.accumulatedSeconds,
     liveSecondsAtWrite: timer.liveSeconds,
     isTicking: timer.isTicking,
+    footerDismissed: snapshot.footerDismissed,
+    followUpAfterComplete: snapshot.followUpAfterComplete,
     updatedAtMs: nowMs,
   };
 }
@@ -390,6 +404,8 @@ export function metadataSummaryFingerprint(
     summary.currentStep ?? '',
     summary.blockerReason ?? '',
     summary.isTicking ? '1' : '0',
+    summary.footerDismissed ? '1' : '0',
+    summary.followUpAfterComplete ? '1' : '0',
   ].join('|');
 }
 

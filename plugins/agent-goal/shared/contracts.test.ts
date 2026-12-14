@@ -85,6 +85,8 @@ test('summarizeChecklist, buildMetadataSummary, and metadataSummaryFingerprint r
       isTicking: true,
     },
     handoff: null,
+    footerDismissed: false,
+    followUpAfterComplete: false,
     pendingDelivery: false,
   };
 
