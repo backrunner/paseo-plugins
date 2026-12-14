@@ -494,10 +494,11 @@ const ready = () =>
   });
 
 try {
-  // 1. Existing Video & Audio checks
+  // 1. Existing Video & Audio checks (clean player surface without bottom control bar clutter)
   await page.goto(url);
   await ready();
   assert.equal((await page.locator('body').innerText()).includes('·'), false);
+  assert.equal(await page.locator('[role="button"]').count(), 0);
   assert.equal(await page.locator('video').evaluate((m) => m.paused), true);
   await page.locator('video').evaluate(async (m) => {
     m.muted = true;
@@ -505,14 +506,75 @@ try {
   });
   await page.waitForFunction(() => document.querySelector('video').currentTime > 0.2);
   await page.locator('video').evaluate((m) => m.pause());
-  await page.getByRole('button', { name: '前进 10 秒', exact: true }).click();
-  assert.ok(await page.locator('video').evaluate((m) => m.currentTime >= 10));
-  await page.getByRole('button', { name: '后退 10 秒', exact: true }).click();
+
+  // 1b. Keyboard shortcuts for video (play/pause, seek, volume, mute, speed, loop, 0-9, frame-step, input guard)
+  await page.locator('video').evaluate((m) => {
+    m.muted = true;
+    m.loop = false;
+    m.currentTime = 0;
+  });
+  await page.locator('video').focus();
+  await page.keyboard.press('Space');
+  await page.waitForFunction(() => document.querySelector('video').paused === false);
+  await page.keyboard.press('k');
+  await page.waitForFunction(() => document.querySelector('video').paused === true);
+
+  await page.keyboard.press('ArrowRight');
+  assert.ok(await page.locator('video').evaluate((m) => m.currentTime >= 4.5));
+  await page.keyboard.press('ArrowLeft');
   assert.ok(await page.locator('video').evaluate((m) => m.currentTime < 1));
-  await page.getByRole('button', { name: '速度 1×', exact: true }).click();
+  await page.keyboard.press('l');
+  assert.ok(await page.locator('video').evaluate((m) => m.currentTime >= 9.5));
+  await page.keyboard.press('j');
+  assert.ok(await page.locator('video').evaluate((m) => m.currentTime < 1));
+  await page.keyboard.press('5');
+  assert.ok(
+    await page.locator('video').evaluate((m) => Math.abs(m.currentTime - m.duration * 0.5) < 0.6),
+  );
+  const beforeFrame = await page.locator('video').evaluate((m) => m.currentTime);
+  await page.keyboard.press('.');
+  const afterNextFrame = await page.locator('video').evaluate((m) => m.currentTime);
+  assert.ok(afterNextFrame > beforeFrame);
+  await page.keyboard.press(',');
+  assert.ok((await page.locator('video').evaluate((m) => m.currentTime)) < afterNextFrame);
+
+  // Volume & Mute shortcuts
+  await page.locator('video').evaluate((m) => {
+    m.muted = false;
+    m.volume = 0.5;
+  });
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await page.locator('video').evaluate((m) => Math.round(m.volume * 100)), 55);
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await page.locator('video').evaluate((m) => Math.round(m.volume * 100)), 50);
+  await page.keyboard.press('m');
+  assert.equal(await page.locator('video').evaluate((m) => m.muted), true);
+  await page.keyboard.press('m');
+  assert.equal(await page.locator('video').evaluate((m) => m.muted), false);
+
+  // Speed & Loop shortcuts
+  await page.keyboard.press(']');
   assert.equal(await page.locator('video').evaluate((m) => m.playbackRate), 1.25);
-  await page.getByRole('button', { name: '循环', exact: true }).click();
+  await page.keyboard.press(']');
+  assert.equal(await page.locator('video').evaluate((m) => m.playbackRate), 1.5);
+  await page.keyboard.press('[');
+  assert.equal(await page.locator('video').evaluate((m) => m.playbackRate), 1.25);
+  await page.keyboard.press('Backspace');
+  assert.equal(await page.locator('video').evaluate((m) => m.playbackRate), 1);
+  await page.keyboard.press('r');
   assert.equal(await page.locator('video').evaluate((m) => m.loop), true);
+
+  // Editable input guard: typing into an input must NOT trigger media playback shortcuts
+  await page.evaluate(() => {
+    const input = document.createElement('input');
+    input.id = 'qa-temp-input';
+    document.body.appendChild(input);
+    input.focus();
+  });
+  await page.keyboard.press('k');
+  assert.equal(await page.locator('video').evaluate((m) => m.paused), true);
+  await page.evaluate(() => document.getElementById('qa-temp-input')?.remove());
+
   await page.screenshot({ path: join(output, 'video-dark-wide.png') });
 
   await page.setViewportSize({ width: 375, height: 667 });
@@ -641,13 +703,13 @@ try {
     await page.goto(url + '?native=' + platform + '&htmlFrame=1&file=sample.mp4');
     const mediaFrame = page.frameLocator('[data-testid="media-html-frame"]');
     await mediaFrame.locator('video').waitFor();
-    await page.waitForFunction(() => {
-      const btn = Array.from(document.querySelectorAll('[role="button"]')).find(
-        (el) => el.getAttribute('aria-label') === '前进 10 秒',
+    await mediaFrame
+      .locator('video')
+      .evaluate(
+        (m) =>
+          m.readyState >= 1 ||
+          new Promise((r) => m.addEventListener('loadedmetadata', r, { once: true })),
       );
-      return btn && btn.getAttribute('aria-disabled') !== 'true';
-    });
-    await page.getByRole('button', { name: '前进 10 秒', exact: true }).click();
     await page.screenshot({ path: join(output, `mobile-${platform}-mp4.png`) });
   }
 
@@ -665,6 +727,7 @@ try {
           'MP3',
           'no autoplay',
           'seek/speed/loop',
+          'video & audio keyboard shortcuts + input focus guard',
           'dark/light & 375px layout',
           'delete/recreate & decode error',
           '1 GiB media & 128 MiB 3D size guards',

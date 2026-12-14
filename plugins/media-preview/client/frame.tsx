@@ -10,10 +10,12 @@ import {
 } from 'react';
 import { bytesToBase64, type MediaKind } from '../shared/media';
 import type { ModelScene } from '../shared/model3d';
+import type { MediaShortcutCommand } from '../shared/shortcuts';
 import {
   buildFrameMediaHtml,
   buildFrameModelHtml,
   type MediaHandle,
+  type MediaPlaybackState,
   type ModelHandle,
   type ViewerTheme,
 } from './web';
@@ -76,6 +78,8 @@ export interface FrameMediaPlayerProps {
   viewerTheme: ViewerTheme;
   controlsRef: { current: MediaHandle | null };
   onReady(info: { duration: number; width: number; height: number }): void;
+  onPlaybackStateChange?(state: MediaPlaybackState): void;
+  onShortcutCommand?(command: MediaShortcutCommand): void;
   onError(): void;
 }
 
@@ -89,6 +93,8 @@ export function FrameMediaPlayer({
   viewerTheme,
   controlsRef,
   onReady,
+  onPlaybackStateChange,
+  onShortcutCommand,
   onError,
 }: FrameMediaPlayerProps) {
   const HostHtmlFrame = getHostHtmlFrame();
@@ -100,8 +106,26 @@ export function FrameMediaPlayer({
 
   useEffect(() => {
     controlsRef.current = {
+      togglePlay() {
+        frameRef.current?.postMessage({ type: 'toggle-play' });
+      },
       seek(delta) {
         frameRef.current?.postMessage({ type: 'seek', delta });
+      },
+      seekToFraction(fraction) {
+        frameRef.current?.postMessage({ type: 'seek-fraction', fraction });
+      },
+      stepFrame(direction) {
+        frameRef.current?.postMessage({ type: 'frame-step', direction });
+      },
+      adjustVolume(delta) {
+        frameRef.current?.postMessage({ type: 'volume', delta });
+      },
+      toggleMute() {
+        frameRef.current?.postMessage({ type: 'toggle-mute' });
+      },
+      toggleFullscreen() {
+        frameRef.current?.postMessage({ type: 'toggle-fullscreen' });
       },
     };
     return () => {
@@ -161,11 +185,23 @@ export function FrameMediaPlayer({
           width: typeof msg.width === 'number' ? msg.width : 0,
           height: typeof msg.height === 'number' ? msg.height : 0,
         });
+      } else if (msg.type === 'media-state' && msg.id === transferId.current) {
+        onPlaybackStateChange?.({
+          paused: Boolean(msg.paused),
+          muted: Boolean(msg.muted),
+          volume: typeof msg.volume === 'number' ? msg.volume : 1,
+        });
+      } else if (
+        msg.type === 'shortcut-command' &&
+        msg.command &&
+        typeof msg.command === 'object'
+      ) {
+        onShortcutCommand?.(msg.command as MediaShortcutCommand);
       } else if (msg.type === 'media-error' && msg.id === transferId.current) {
         onError();
       }
     },
-    [onError, onReady],
+    [onError, onPlaybackStateChange, onReady, onShortcutCommand],
   );
 
   if (!HostHtmlFrame) return null;

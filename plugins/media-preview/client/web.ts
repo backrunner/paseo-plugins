@@ -4,16 +4,30 @@ import { createElement, useEffect, useRef } from 'react';
 import { Platform } from 'react-native';
 import { bytesToBase64, type MediaKind } from '../shared/media';
 import type { ModelBounds, ModelMesh, ModelScene } from '../shared/model3d';
+import {
+  clampVolume,
+  resolveMediaShortcut,
+  resolveModelShortcut,
+  type MediaShortcutCommand,
+  type ModelShortcutCommand,
+} from '../shared/shortcuts';
 
 interface MediaElement {
   currentTime: number;
   duration: number;
   playbackRate: number;
+  paused: boolean;
+  ended: boolean;
+  muted: boolean;
+  volume: number;
   videoWidth?: number;
   videoHeight?: number;
+  play(): Promise<void> | undefined;
   pause(): void;
   load(): void;
   removeAttribute(name: string): void;
+  requestFullscreen?(): Promise<void>;
+  webkitEnterFullscreen?(): void;
 }
 
 interface DomRectLike {
@@ -30,7 +44,12 @@ interface DomElementLike {
   style: Record<string, string>;
   clientWidth: number;
   clientHeight: number;
+  isConnected?: boolean;
   getBoundingClientRect(): DomRectLike;
+  contains?(node: unknown): boolean;
+  closest?(selector: string): unknown;
+  matches?(selector: string): boolean;
+  requestFullscreen?(): Promise<void>;
   addEventListener(
     event: string,
     listener: (e: any) => void,
@@ -53,17 +72,30 @@ interface CanvasElementLike extends DomElementLike {
 
 declare const document: {
   hidden: boolean;
+  activeElement?: any;
+  fullscreenElement?: unknown;
+  webkitFullscreenElement?: unknown;
+  exitFullscreen?(): Promise<void>;
+  webkitExitFullscreen?(): void;
   documentElement: { style: Record<string, unknown> };
-  addEventListener(event: string, listener: () => void): void;
-  removeEventListener(event: string, listener: () => void): void;
+  addEventListener(event: string, listener: (e?: any) => void): void;
+  removeEventListener(event: string, listener: (e?: any) => void): void;
 };
 
 declare const window: {
   devicePixelRatio?: number;
   requestAnimationFrame(cb: (time: number) => void): number;
   cancelAnimationFrame(id: number): void;
-  addEventListener(event: string, listener: () => void): void;
-  removeEventListener(event: string, listener: () => void): void;
+  addEventListener(
+    event: string,
+    listener: (e?: any) => void,
+    options?: EventListenerOptionsLike | boolean,
+  ): void;
+  removeEventListener(
+    event: string,
+    listener: (e?: any) => void,
+    options?: EventListenerOptionsLike | boolean,
+  ): void;
   ResizeObserver?: new (cb: () => void) => {
     observe(target: unknown): void;
     disconnect(): void;
@@ -84,8 +116,20 @@ declare const window: {
   };
 };
 
+export interface MediaPlaybackState {
+  paused: boolean;
+  muted: boolean;
+  volume: number;
+}
+
 export interface MediaHandle {
+  togglePlay(): void;
   seek(delta: number): void;
+  seekToFraction(fraction: number): void;
+  stepFrame(direction: -1 | 1): void;
+  adjustVolume(delta: number): void;
+  toggleMute(): void;
+  toggleFullscreen(): void;
 }
 
 export interface ModelHandle {
@@ -111,7 +155,11 @@ export interface WebPlayerProps {
   colorScheme: 'light' | 'dark';
   backgroundColor: string;
   controlsRef: { current: MediaHandle | null };
+  shortcutsEnabled?: boolean;
+  osdText?: string | null;
   onReady(info: { duration: number; width: number; height: number }): void;
+  onPlaybackStateChange?(state: MediaPlaybackState): void;
+  onShortcutCommand?(command: MediaShortcutCommand): void;
   onError(): void;
 }
 
@@ -123,8 +171,71 @@ export interface WebModelViewerProps {
   autoRotate: boolean;
   viewerTheme: ViewerTheme;
   controlsRef: { current: ModelHandle | null };
+  shortcutsEnabled?: boolean;
+  onShortcutCommand?(command: ModelShortcutCommand): void;
   onReady(): void;
   onError(reason: 'webgl' | 'render'): void;
+}
+
+function isEditableElement(target: any): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const tag = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (target.isContentEditable) return true;
+  if (typeof target.closest === 'function') {
+    if (
+      target.closest(
+        'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"]',
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isBlockedByOverlay(target: any, container: DomElementLike): boolean {
+  if (!target || typeof target.closest !== 'function') return false;
+  const dialog = target.closest('[role="dialog"], [aria-modal="true"]');
+  if (!dialog) return false;
+  if (
+    typeof container.closest === 'function' &&
+    container.closest('[role="dialog"], [aria-modal="true"]') === dialog
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isFocusInOtherMediaPreview(target: any, container: DomElementLike): boolean {
+  if (!target || typeof target.closest !== 'function') return false;
+  const root = target.closest('[data-media-preview-root="true"]');
+  return Boolean(root && root !== container && !container.contains?.(root));
+}
+
+function isContainerVisible(container: DomElementLike): boolean {
+  if (container.isConnected === false) return false;
+  const rect = container.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+function isKeyboardFocusedControl(
+  target: any,
+  container: DomElementLike,
+  selfEl: unknown,
+): boolean {
+  if (!target || target === selfEl || target === container) return false;
+  if (typeof target.closest !== 'function') return false;
+  const interactive = target.closest('button, [role="button"], a[href], summary');
+  if (!interactive || interactive === selfEl || interactive === container) return false;
+  if (typeof interactive.matches === 'function') {
+    try {
+      return interactive.matches(':focus-visible');
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function WebPlayer(props: WebPlayerProps) {
@@ -142,25 +253,171 @@ function BrowserPlayer({
   colorScheme,
   backgroundColor,
   controlsRef,
+  shortcutsEnabled = true,
+  osdText,
   onReady,
+  onPlaybackStateChange,
+  onShortcutCommand,
   onError,
 }: WebPlayerProps) {
+  const containerRef = useRef<DomElementLike | null>(null);
   const ref = useRef<MediaElement | null>(null);
+  const callbacksRef = useRef({
+    shortcutsEnabled,
+    onPlaybackStateChange,
+    onShortcutCommand,
+    kind,
+  });
+  callbacksRef.current = {
+    shortcutsEnabled,
+    onPlaybackStateChange,
+    onShortcutCommand,
+    kind,
+  };
+
   useEffect(() => {
     const media = ref.current;
-    if (!media) return;
-    controlsRef.current = {
+    const container = containerRef.current;
+    if (!media || !container) return;
+
+    const emitState = () => {
+      callbacksRef.current.onPlaybackStateChange?.({
+        paused: Boolean(media.paused || media.ended),
+        muted: Boolean(media.muted || media.volume === 0),
+        volume: clampVolume(media.volume),
+      });
+    };
+
+    const handle: MediaHandle = {
+      togglePlay() {
+        if (media.paused || media.ended) {
+          const maybePromise = media.play();
+          if (maybePromise && typeof maybePromise.catch === 'function') {
+            maybePromise.catch(() => {});
+          }
+        } else {
+          media.pause();
+        }
+      },
       seek(delta) {
-        if (Number.isFinite(media.duration))
+        if (Number.isFinite(media.duration)) {
           media.currentTime = Math.max(0, Math.min(media.duration, media.currentTime + delta));
+        }
+      },
+      seekToFraction(fraction) {
+        if (Number.isFinite(media.duration)) {
+          const clamped = Math.max(0, Math.min(1, fraction));
+          media.currentTime = Math.max(0, Math.min(media.duration, media.duration * clamped));
+        }
+      },
+      stepFrame(direction) {
+        if (callbacksRef.current.kind !== 'video' || !Number.isFinite(media.duration)) return;
+        if (!media.paused) media.pause();
+        media.currentTime = Math.max(
+          0,
+          Math.min(media.duration, media.currentTime + direction * (1 / 30)),
+        );
+      },
+      adjustVolume(delta) {
+        const base = media.muted && delta > 0 ? 0 : media.volume;
+        const next = clampVolume(base + delta);
+        if (delta > 0 && media.muted) media.muted = false;
+        media.volume = next;
+        if (next === 0) media.muted = true;
+        emitState();
+      },
+      toggleMute() {
+        if (media.muted || media.volume === 0) {
+          media.muted = false;
+          if (media.volume === 0) media.volume = 0.5;
+        } else {
+          media.muted = true;
+        }
+        emitState();
+      },
+      toggleFullscreen() {
+        if (callbacksRef.current.kind !== 'video') return;
+        const activeFs = document.fullscreenElement || document.webkitFullscreenElement;
+        if (activeFs) {
+          const p = document.exitFullscreen?.();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+          else document.webkitExitFullscreen?.();
+          return;
+        }
+        const req = container.requestFullscreen?.() ?? media.requestFullscreen?.();
+        if (req && typeof req.catch === 'function') {
+          req.catch(() => {
+            try {
+              media.webkitEnterFullscreen?.();
+            } catch {
+              // Ignore unsupported fullscreen errors.
+            }
+          });
+        } else if (typeof media.webkitEnterFullscreen === 'function') {
+          try {
+            media.webkitEnterFullscreen();
+          } catch {
+            // Ignore unsupported fullscreen errors.
+          }
+        }
       },
     };
+    controlsRef.current = handle;
+
+    let swallowSpaceKeyup = false;
+    const onKeyDown = (e: any) => {
+      if (!callbacksRef.current.shortcutsEnabled) return;
+      if (e.defaultPrevented) return;
+      if (!isContainerVisible(container)) return;
+      const active = document.activeElement ?? e.target;
+      if (isEditableElement(e.target) || isEditableElement(active)) return;
+      if (isBlockedByOverlay(e.target, container) || isBlockedByOverlay(active, container)) return;
+      if (
+        isFocusInOtherMediaPreview(e.target, container) ||
+        isFocusInOtherMediaPreview(active, container)
+      ) {
+        return;
+      }
+
+      const cmd = resolveMediaShortcut(e, callbacksRef.current.kind);
+      if (!cmd) return;
+
+      if (
+        cmd.type === 'toggle-play' &&
+        (e.key === ' ' || e.key === 'Spacebar' || e.code === 'Space') &&
+        (isKeyboardFocusedControl(e.target, container, media) ||
+          isKeyboardFocusedControl(active, container, media))
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === ' ' || e.key === 'Spacebar' || e.code === 'Space') {
+        swallowSpaceKeyup = true;
+      }
+      callbacksRef.current.onShortcutCommand?.(cmd);
+    };
+
+    const onKeyUp = (e: any) => {
+      if (!swallowSpaceKeyup) return;
+      if (e.key === ' ' || e.key === 'Spacebar' || e.code === 'Space') {
+        swallowSpaceKeyup = false;
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
     const hide = () => {
       if (document.hidden) media.pause();
     };
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    window.addEventListener('keyup', onKeyUp, { capture: true });
     document.addEventListener('visibilitychange', hide);
     return () => {
       controlsRef.current = null;
+      window.removeEventListener('keydown', onKeyDown, { capture: true });
+      window.removeEventListener('keyup', onKeyUp, { capture: true });
       document.removeEventListener('visibilitychange', hide);
       media.pause();
       // React removes the source together with this element. Do not load() here:
@@ -168,41 +425,131 @@ function BrowserPlayer({
       media.removeAttribute('src');
     };
   }, [controlsRef]);
+
   useEffect(() => {
     if (ref.current) ref.current.playbackRate = rate;
   }, [rate]);
+
   return createElement(
-    kind,
+    'div',
     {
-      ref,
-      controls: true,
-      autoPlay: false,
-      playsInline: true,
-      preload: 'metadata',
-      loop,
-      'aria-label': label,
-      'data-testid': 'media-player',
+      ref: containerRef,
+      'data-media-preview-root': 'true',
       style: {
         width: '100%',
-        maxHeight: '100%',
-        minHeight: kind === 'audio' ? 54 : 0,
-        objectFit: 'contain',
-        colorScheme,
+        height: kind === 'video' ? '100%' : 'auto',
+        position: 'relative',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
         backgroundColor,
         borderRadius: 6,
       },
-      onError,
-      onLoadedMetadata: () => {
-        const media = ref.current;
-        if (media)
-          onReady({
-            duration: media.duration,
-            width: media.videoWidth ?? 0,
-            height: media.videoHeight ?? 0,
-          });
-      },
     },
-    createElement('source', { src: url, type: mimeType, onError }),
+    createElement(
+      kind,
+      {
+        ref,
+        controls: true,
+        autoPlay: false,
+        playsInline: true,
+        preload: 'metadata',
+        loop,
+        'aria-label': label,
+        'data-testid': 'media-player',
+        style: {
+          width: '100%',
+          maxHeight: '100%',
+          minHeight: kind === 'audio' ? 54 : 0,
+          objectFit: 'contain',
+          colorScheme,
+          backgroundColor,
+          borderRadius: 6,
+        },
+        onError,
+        onPlay: () => {
+          const m = ref.current;
+          if (m)
+            onPlaybackStateChange?.({
+              paused: false,
+              muted: Boolean(m.muted || m.volume === 0),
+              volume: clampVolume(m.volume),
+            });
+        },
+        onPause: () => {
+          const m = ref.current;
+          if (m)
+            onPlaybackStateChange?.({
+              paused: true,
+              muted: Boolean(m.muted || m.volume === 0),
+              volume: clampVolume(m.volume),
+            });
+        },
+        onEnded: () => {
+          const m = ref.current;
+          if (m)
+            onPlaybackStateChange?.({
+              paused: true,
+              muted: Boolean(m.muted || m.volume === 0),
+              volume: clampVolume(m.volume),
+            });
+        },
+        onVolumeChange: () => {
+          const m = ref.current;
+          if (m)
+            onPlaybackStateChange?.({
+              paused: Boolean(m.paused || m.ended),
+              muted: Boolean(m.muted || m.volume === 0),
+              volume: clampVolume(m.volume),
+            });
+        },
+        onLoadedMetadata: () => {
+          const media = ref.current;
+          if (media) {
+            onPlaybackStateChange?.({
+              paused: Boolean(media.paused || media.ended),
+              muted: Boolean(media.muted || media.volume === 0),
+              volume: clampVolume(media.volume),
+            });
+            onReady({
+              duration: media.duration,
+              width: media.videoWidth ?? 0,
+              height: media.videoHeight ?? 0,
+            });
+          }
+        },
+      },
+      createElement('source', { src: url, type: mimeType, onError }),
+    ),
+    osdText
+      ? createElement(
+          'div',
+          {
+            role: 'status',
+            'aria-live': 'polite',
+            'data-testid': 'media-osd',
+            style: {
+              position: 'absolute',
+              ...(kind === 'audio'
+                ? { bottom: 'calc(100% + 8px)', left: 0 }
+                : { top: 12, left: 12 }),
+              padding: '6px 11px',
+              borderRadius: 8,
+              backgroundColor: 'rgba(15, 18, 24, 0.78)',
+              color: '#f8fafc',
+              fontSize: 13,
+              fontWeight: 600,
+              fontFamily: 'system-ui, -apple-system, sans-serif',
+              letterSpacing: '0.01em',
+              pointerEvents: 'none',
+              userSelect: 'none',
+              zIndex: 10,
+              boxShadow: '0 4px 14px rgba(0, 0, 0, 0.28)',
+            },
+          },
+          osdText,
+        )
+      : null,
   );
 }
 
@@ -484,6 +831,8 @@ function BrowserModelViewer({
   autoRotate,
   viewerTheme,
   controlsRef,
+  shortcutsEnabled = true,
+  onShortcutCommand,
   onReady,
   onError,
 }: WebModelViewerProps) {
@@ -494,12 +843,16 @@ function BrowserModelViewer({
     showGrid,
     autoRotate,
     viewerTheme,
+    shortcutsEnabled,
+    onShortcutCommand,
     requestRender: () => {},
   });
   stateRef.current.wireframe = wireframe;
   stateRef.current.showGrid = showGrid;
   stateRef.current.autoRotate = autoRotate;
   stateRef.current.viewerTheme = viewerTheme;
+  stateRef.current.shortcutsEnabled = shortcutsEnabled;
+  stateRef.current.onShortcutCommand = onShortcutCommand;
 
   useEffect(() => {
     stateRef.current.requestRender();
@@ -1041,30 +1394,41 @@ function BrowserModelViewer({
     const onDblClick = () => resetCamera();
     const onContextMenu = (e: any) => e.preventDefault();
     const onKeyDown = (e: any) => {
-      if (e.key === 'ArrowLeft') {
-        cam.yaw -= 0.12;
-        schedule();
-      } else if (e.key === 'ArrowRight') {
-        cam.yaw += 0.12;
-        schedule();
-      } else if (e.key === 'ArrowUp') {
-        cam.pitch = Math.min(1.52, cam.pitch + 0.12);
-        schedule();
-      } else if (e.key === 'ArrowDown') {
-        cam.pitch = Math.max(-1.52, cam.pitch - 0.12);
-        schedule();
-      } else if (e.key === '+' || e.key === '=') {
-        cam.dist = Math.max(radius * 0.25, cam.dist * 0.85);
-        schedule();
-      } else if (e.key === '-' || e.key === '_') {
-        cam.dist = Math.min(radius * 20, cam.dist * 1.15);
-        schedule();
-      } else if (e.key === 'r' || e.key === 'R' || e.key === '0') {
-        resetCamera();
-      } else {
+      if (!stateRef.current.shortcutsEnabled) return;
+      if (e.defaultPrevented) return;
+      if (!isContainerVisible(container)) return;
+      const active = document.activeElement ?? e.target;
+      if (isEditableElement(e.target) || isEditableElement(active)) return;
+      if (isBlockedByOverlay(e.target, container) || isBlockedByOverlay(active, container)) return;
+      if (
+        isFocusInOtherMediaPreview(e.target, container) ||
+        isFocusInOtherMediaPreview(active, container)
+      ) {
         return;
       }
+      const cmd = resolveModelShortcut(e);
+      if (!cmd) return;
+      if (
+        cmd.type === 'toggle-auto-rotate' &&
+        (isKeyboardFocusedControl(e.target, container, canvas) ||
+          isKeyboardFocusedControl(active, container, canvas))
+      ) {
+        return;
+      }
+      if (cmd.type === 'orbit') {
+        cam.yaw += cmd.yaw;
+        cam.pitch = Math.max(-1.52, Math.min(1.52, cam.pitch + cmd.pitch));
+        schedule();
+      } else if (cmd.type === 'zoom') {
+        cam.dist = Math.max(radius * 0.25, Math.min(radius * 20, cam.dist * cmd.factor));
+        schedule();
+      } else if (cmd.type === 'reset-view') {
+        resetCamera();
+      } else {
+        stateRef.current.onShortcutCommand?.(cmd);
+      }
       e.preventDefault();
+      e.stopPropagation();
     };
 
     const onVisibility = () => {
@@ -1087,7 +1451,7 @@ function BrowserModelViewer({
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('dblclick', onDblClick);
     canvas.addEventListener('contextmenu', onContextMenu);
-    canvas.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, { capture: true });
     canvas.addEventListener('webglcontextlost', onContextLost);
     document.addEventListener('visibilitychange', onVisibility);
     container.addEventListener('contentvisibilityautostatechange', onContentVisibility);
@@ -1131,7 +1495,7 @@ function BrowserModelViewer({
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('dblclick', onDblClick);
       canvas.removeEventListener('contextmenu', onContextMenu);
-      canvas.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, { capture: true });
       canvas.removeEventListener('webglcontextlost', onContextLost);
       document.removeEventListener('visibilitychange', onVisibility);
       container.removeEventListener('contentvisibilityautostatechange', onContentVisibility);
@@ -1149,6 +1513,7 @@ function BrowserModelViewer({
     'div',
     {
       ref: containerRef,
+      'data-media-preview-root': 'true',
       'data-testid': 'model-viewport',
       style: {
         width: '100%',
@@ -1188,7 +1553,11 @@ export function buildFrameMediaHtml(theme: ViewerTheme, label: string): string {
   const safeBg = JSON.stringify(theme.surface0);
   const safeScheme = JSON.stringify(theme.colorScheme);
   const safeLabel = JSON.stringify(label);
-  return `<!doctype html><html><head><meta charset="utf-8"><style>
+  const safeTitle = label.replace(/[<>&"]/g, (ch) =>
+    ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '&' ? '&amp;' : '&quot;',
+  );
+  return `<!doctype html><html style="color-scheme:${theme.colorScheme}"><head><meta charset="utf-8"><meta name="color-scheme" content="${theme.colorScheme}"><title>${safeTitle}</title><style>
+:root{color-scheme:${theme.colorScheme};}
 html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;display:flex;align-items:center;justify-content:center;background:${theme.surface0};color-scheme:${theme.colorScheme};}
 video,audio{width:100%;max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;background:${theme.surface0};color-scheme:${theme.colorScheme};}
 audio{min-height:54px;}
@@ -1197,6 +1566,8 @@ audio{min-height:54px;}
   var mount = document.getElementById('mount');
   var currentUrl = null;
   var mediaEl = null;
+  var currentKind = 'video';
+  var currentTransferId = 0;
   var transfer = null;
   var currentBg = ${safeBg};
   var currentScheme = ${safeScheme};
@@ -1208,6 +1579,11 @@ audio{min-height:54px;}
     for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
+  function clampVol(v){ return Math.round(Math.max(0, Math.min(1, v)) * 100) / 100; }
+  function emitState(){
+    if (!mediaEl) return;
+    post({ type: 'media-state', id: currentTransferId, paused: !!(mediaEl.paused || mediaEl.ended), muted: !!(mediaEl.muted || mediaEl.volume === 0), volume: clampVol(mediaEl.volume) });
+  }
   function dispose(){
     if (mediaEl) { try { mediaEl.pause(); mediaEl.removeAttribute('src'); } catch(_e){} mediaEl = null; }
     mount.textContent = '';
@@ -1216,12 +1592,85 @@ audio{min-height:54px;}
   function applyTheme(t){
     currentBg = t.surface0 || currentBg;
     currentScheme = t.colorScheme || currentScheme;
+    var meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) meta.setAttribute('content', currentScheme);
     document.documentElement.style.background = currentBg;
     document.documentElement.style.colorScheme = currentScheme;
     document.body.style.background = currentBg;
     document.body.style.colorScheme = currentScheme;
     if (mediaEl) { mediaEl.style.background = currentBg; mediaEl.style.colorScheme = currentScheme; }
   }
+  function togglePlay(){
+    if (!mediaEl) return;
+    if (mediaEl.paused || mediaEl.ended) {
+      try { var p = mediaEl.play(); if (p && p.catch) p.catch(function(){}); } catch(_e){}
+    } else {
+      mediaEl.pause();
+    }
+  }
+  function seekBy(delta){
+    if (!mediaEl || !isFinite(mediaEl.duration)) return;
+    mediaEl.currentTime = Math.max(0, Math.min(mediaEl.duration, mediaEl.currentTime + delta));
+  }
+  function seekFraction(fraction){
+    if (!mediaEl || !isFinite(mediaEl.duration)) return;
+    mediaEl.currentTime = Math.max(0, Math.min(mediaEl.duration, mediaEl.duration * Math.max(0, Math.min(1, fraction))));
+  }
+  function stepFrame(dir){
+    if (!mediaEl || currentKind !== 'video' || !isFinite(mediaEl.duration)) return;
+    if (!mediaEl.paused) mediaEl.pause();
+    mediaEl.currentTime = Math.max(0, Math.min(mediaEl.duration, mediaEl.currentTime + dir * (1 / 30)));
+  }
+  function adjustVolume(delta){
+    if (!mediaEl) return;
+    var base = (mediaEl.muted && delta > 0) ? 0 : mediaEl.volume;
+    var next = clampVol(base + delta);
+    if (delta > 0 && mediaEl.muted) mediaEl.muted = false;
+    mediaEl.volume = next;
+    if (next === 0) mediaEl.muted = true;
+    emitState();
+  }
+  function toggleMute(){
+    if (!mediaEl) return;
+    if (mediaEl.muted || mediaEl.volume === 0) { mediaEl.muted = false; if (mediaEl.volume === 0) mediaEl.volume = 0.5; }
+    else mediaEl.muted = true;
+    emitState();
+  }
+  function toggleFullscreen(){
+    if (!mediaEl || currentKind !== 'video') return;
+    try {
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        if (document.exitFullscreen) document.exitFullscreen().catch(function(){});
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      } else if (mediaEl.requestFullscreen) {
+        mediaEl.requestFullscreen().catch(function(){});
+      } else if (mediaEl.webkitEnterFullscreen) {
+        mediaEl.webkitEnterFullscreen();
+      }
+    } catch(_e){}
+  }
+  window.addEventListener('keydown', function(e){
+    if (!mediaEl || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
+    var key = e.key, lower = key.length === 1 ? key.toLowerCase() : key, shift = !!e.shiftKey;
+    if (!shift && (key === ' ' || key === 'Spacebar' || e.code === 'Space' || lower === 'k')) { e.preventDefault(); togglePlay(); }
+    else if (key === 'ArrowLeft') { e.preventDefault(); seekBy(shift ? -30 : -5); }
+    else if (key === 'ArrowRight') { e.preventDefault(); seekBy(shift ? 30 : 5); }
+    else if (!shift && lower === 'j') { e.preventDefault(); seekBy(-10); }
+    else if (!shift && lower === 'l') { e.preventDefault(); seekBy(10); }
+    else if (!shift && key === 'ArrowUp') { e.preventDefault(); adjustVolume(0.05); }
+    else if (!shift && key === 'ArrowDown') { e.preventDefault(); adjustVolume(-0.05); }
+    else if (!shift && lower === 'm') { e.preventDefault(); toggleMute(); }
+    else if (!shift && lower === 'f' && currentKind === 'video') { e.preventDefault(); toggleFullscreen(); }
+    else if (!shift && lower === 'r') { e.preventDefault(); post({ type: 'shortcut-command', command: { type: 'toggle-loop' } }); }
+    else if (key === '<' || (shift && key === ',') || (!shift && key === '[')) { e.preventDefault(); post({ type: 'shortcut-command', command: { type: 'speed-step', direction: -1 } }); }
+    else if (key === '>' || (shift && key === '.') || (!shift && key === ']')) { e.preventDefault(); post({ type: 'shortcut-command', command: { type: 'speed-step', direction: 1 } }); }
+    else if (!shift && (key === 'Backspace' || key === '\\\\')) { e.preventDefault(); post({ type: 'shortcut-command', command: { type: 'speed-reset' } }); }
+    else if (!shift && key === ',' && currentKind === 'video') { e.preventDefault(); stepFrame(-1); }
+    else if (!shift && key === '.' && currentKind === 'video') { e.preventDefault(); stepFrame(1); }
+    else if (!shift && key.length === 1 && key >= '0' && key <= '9') { e.preventDefault(); seekFraction(Number(key) / 10); }
+    else if (!shift && key === 'Home') { e.preventDefault(); seekFraction(0); }
+    else if (!shift && key === 'End') { e.preventDefault(); seekFraction(1); }
+  }, true);
   window.addEventListener('message', function(ev){
     var msg = ev && ev.data;
     if (!msg || typeof msg !== 'object') return;
@@ -1229,7 +1678,9 @@ audio{min-height:54px;}
     if (msg.type === 'dispose') { dispose(); return; }
     if (msg.type === 'media-start') {
       dispose();
-      transfer = { id: msg.id, kind: msg.kind, mimeType: msg.mimeType, loop: !!msg.loop, rate: msg.rate || 1, chunks: [] };
+      currentKind = msg.kind === 'audio' ? 'audio' : 'video';
+      currentTransferId = msg.id;
+      transfer = { id: msg.id, kind: currentKind, mimeType: msg.mimeType, loop: !!msg.loop, rate: msg.rate || 1, chunks: [] };
       return;
     }
     if (msg.type === 'media-chunk' && transfer && msg.id === transfer.id) {
@@ -1255,7 +1706,12 @@ audio{min-height:54px;}
         el.style.colorScheme = currentScheme;
         el.onloadedmetadata = function(){
           post({ type: 'media-ready', id: t.id, duration: el.duration, width: el.videoWidth || 0, height: el.videoHeight || 0 });
+          emitState();
         };
+        el.onplay = emitState;
+        el.onpause = emitState;
+        el.onended = emitState;
+        el.onvolumechange = emitState;
         el.onerror = function(){ post({ type: 'media-error', id: t.id }); };
         var src = document.createElement('source');
         src.src = currentUrl;
@@ -1270,13 +1726,15 @@ audio{min-height:54px;}
       return;
     }
     if (!mediaEl) return;
-    if (msg.type === 'seek' && isFinite(mediaEl.duration)) {
-      mediaEl.currentTime = Math.max(0, Math.min(mediaEl.duration, mediaEl.currentTime + msg.delta));
-    } else if (msg.type === 'loop') {
-      mediaEl.loop = !!msg.value;
-    } else if (msg.type === 'rate') {
-      mediaEl.playbackRate = msg.value;
-    }
+    if (msg.type === 'toggle-play') togglePlay();
+    else if (msg.type === 'seek') seekBy(msg.delta);
+    else if (msg.type === 'seek-fraction') seekFraction(msg.fraction);
+    else if (msg.type === 'frame-step') stepFrame(msg.direction);
+    else if (msg.type === 'volume') adjustVolume(msg.delta);
+    else if (msg.type === 'toggle-mute') toggleMute();
+    else if (msg.type === 'toggle-fullscreen') toggleFullscreen();
+    else if (msg.type === 'loop') mediaEl.loop = !!msg.value;
+    else if (msg.type === 'rate') mediaEl.playbackRate = msg.value;
   });
   document.addEventListener('visibilitychange', function(){ if (document.hidden && mediaEl) mediaEl.pause(); });
   post({ type: 'frame-ready' });

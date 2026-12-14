@@ -1,3 +1,4 @@
+import * as PaseoClient from '@getpaseo/plugin/client';
 import type { PluginFile, PluginFilePanelProps } from '@getpaseo/plugin/client';
 import * as PaseoUI from '@getpaseo/plugin/client/ui';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -11,6 +12,12 @@ import {
   type PreviewTransport,
 } from '../shared/media';
 import { ModelParseError, parseModel3D, type ModelScene } from '../shared/model3d';
+import {
+  clampVolume,
+  stepPlaybackSpeed,
+  type MediaShortcutCommand,
+  type ModelShortcutCommand,
+} from '../shared/shortcuts';
 import { FrameMediaPlayer, FrameModelViewer, hasHtmlFrame } from './frame';
 import { observeFile, type FileState } from './load';
 import { useCopy } from './messages';
@@ -18,9 +25,22 @@ import {
   WebModelViewer,
   WebPlayer,
   type MediaHandle,
+  type MediaPlaybackState,
   type ModelHandle,
   type ViewerTheme,
 } from './web';
+
+type HostUseActionScope = (name: string, options?: { active?: boolean }) => unknown;
+
+function usePaneShortcutsActive(scopeName: string, active: boolean): boolean {
+  const hostHook = (PaseoClient as Record<string, unknown>).useActionScope as
+    | HostUseActionScope
+    | undefined;
+  if (typeof hostHook === 'function') {
+    return hostHook(scopeName, { active }) !== null;
+  }
+  return active;
+}
 
 export function MediaPanel(props: PluginFilePanelProps) {
   // A different file gets an entirely new player, controls and read lifecycle.
@@ -122,7 +142,6 @@ function FilePreview({ file, theme, layout }: PluginFilePanelProps) {
           source={{ mode: 'url', url: state.url }}
           format={format as readonly ['video' | 'audio', string]}
           name={file.name}
-          size={file.size}
           theme={theme}
           compact={layout.compact}
         />
@@ -132,7 +151,6 @@ function FilePreview({ file, theme, layout }: PluginFilePanelProps) {
           source={{ mode: 'bytes', bytes: state.bytes }}
           format={format as readonly ['video' | 'audio', string]}
           name={file.name}
-          size={file.size}
           theme={theme}
           compact={layout.compact}
         />
@@ -218,184 +236,176 @@ function Playback({
   source,
   format,
   name,
-  size,
   theme,
   compact,
 }: {
   source: { mode: 'url'; url: string } | { mode: 'bytes'; bytes: Uint8Array };
   format: readonly [Exclude<MediaKind, 'model'>, string];
   name: string;
-  size: number;
   theme: PluginFilePanelProps['theme'];
   compact: boolean;
 }) {
   const t = useCopy(),
     colors = theme.colors;
-  const HostScrollView = getHostScrollView();
   const [loop, setLoop] = useState(false),
     [rate, setRate] = useState(1),
     [failed, setFailed] = useState(false);
-  const [info, setInfo] = useState<{ duration: number; width: number; height: number }>();
+  const [osdText, setOsdText] = useState<string | null>(null);
+  const [playbackState, setPlaybackState] = useState<MediaPlaybackState>({
+    paused: true,
+    muted: false,
+    volume: 1,
+  });
   const controlsRef = useRef<MediaHandle | null>(null);
-  const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
+  const playbackStateRef = useRef(playbackState);
+  playbackStateRef.current = playbackState;
+  const rateRef = useRef(rate);
+  rateRef.current = rate;
+  const loopRef = useRef(loop);
+  loopRef.current = loop;
+  const osdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewerTheme = useMemo(() => resolveViewerTheme(colors), [colors]);
+  const handleReady = useCallback(() => {}, []);
   const handleError = useCallback(() => setFailed(true), []);
+  const shortcutsEnabled = usePaneShortcutsActive('media-preview.playback', !failed);
 
-  const controls = (
-    <>
-      <Action
-        title={t('back')}
-        label="−10 s"
-        colors={colors}
-        compact={compact}
-        disabled={!info || failed}
-        onPress={() => controlsRef.current?.seek(-10)}
-      />
-      <Action
-        title={t('forward')}
-        label="+10 s"
-        colors={colors}
-        compact={compact}
-        disabled={!info || failed}
-        onPress={() => controlsRef.current?.seek(10)}
-      />
-      <Action
-        title={t('loop')}
-        colors={colors}
-        compact={compact}
-        selected={loop}
-        onPress={() => setLoop((v) => !v)}
-      />
-      <Action
-        title={`${t('speed')} ${rate}×`}
-        label={`${rate}×`}
-        colors={colors}
-        compact={compact}
-        onPress={() => setRate(speeds[(speeds.indexOf(rate) + 1) % speeds.length])}
-      />
-    </>
-  );
+  useEffect(() => {
+    return () => {
+      if (osdTimerRef.current) clearTimeout(osdTimerRef.current);
+    };
+  }, []);
 
-  const meta = (
-    <>
-      {!info && !failed && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t('loadingPlayer')}</Text>
-      )}
-      {!!info?.width && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-          {info.width} × {info.height}
-        </Text>
-      )}
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{formatBytes(size)}</Text>
-    </>
+  const flashOsd = useCallback((text: string) => {
+    setOsdText(text);
+    if (osdTimerRef.current) clearTimeout(osdTimerRef.current);
+    osdTimerRef.current = setTimeout(() => {
+      osdTimerRef.current = null;
+      setOsdText(null);
+    }, 950);
+  }, []);
+
+  const handleShortcutCommand = useCallback(
+    (command: MediaShortcutCommand) => {
+      switch (command.type) {
+        case 'toggle-play': {
+          const willPlay = playbackStateRef.current.paused;
+          controlsRef.current?.togglePlay();
+          flashOsd(willPlay ? t('osdPlay') : t('osdPause'));
+          break;
+        }
+        case 'seek': {
+          controlsRef.current?.seek(command.delta);
+          flashOsd(command.delta > 0 ? `+${command.delta} s` : `−${Math.abs(command.delta)} s`);
+          break;
+        }
+        case 'seek-fraction': {
+          controlsRef.current?.seekToFraction(command.fraction);
+          flashOsd(t('osdSeekPercent', { percent: Math.round(command.fraction * 100) }));
+          break;
+        }
+        case 'frame-step': {
+          controlsRef.current?.stepFrame(command.direction);
+          flashOsd(command.direction < 0 ? t('osdPrevFrame') : t('osdNextFrame'));
+          break;
+        }
+        case 'volume': {
+          const cur = playbackStateRef.current;
+          const base = cur.muted && command.delta > 0 ? 0 : cur.volume;
+          const next = clampVolume(base + command.delta);
+          controlsRef.current?.adjustVolume(command.delta);
+          flashOsd(
+            next === 0 ? t('osdMuted') : t('osdVolume', { percent: Math.round(next * 100) }),
+          );
+          break;
+        }
+        case 'toggle-mute': {
+          const cur = playbackStateRef.current;
+          const willMute = !cur.muted && cur.volume > 0;
+          controlsRef.current?.toggleMute();
+          flashOsd(
+            willMute
+              ? t('osdMuted')
+              : t('osdVolume', { percent: Math.round((cur.volume || 0.5) * 100) }),
+          );
+          break;
+        }
+        case 'toggle-fullscreen': {
+          controlsRef.current?.toggleFullscreen();
+          break;
+        }
+        case 'toggle-loop': {
+          const nextLoop = !loopRef.current;
+          setLoop(nextLoop);
+          flashOsd(nextLoop ? t('osdLoopOn') : t('osdLoopOff'));
+          break;
+        }
+        case 'speed-step': {
+          const nextRate = stepPlaybackSpeed(rateRef.current, command.direction);
+          setRate(nextRate);
+          flashOsd(t('osdSpeed', { rate: nextRate }));
+          break;
+        }
+        case 'speed-reset': {
+          setRate(1);
+          flashOsd(t('osdSpeed', { rate: 1 }));
+          break;
+        }
+      }
+    },
+    [flashOsd, t],
   );
 
   return (
-    <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <View style={{ flex: 1, minHeight: 90, justifyContent: 'center', gap: 12 }}>
-        {failed ? (
-          <View style={{ gap: 12, alignItems: 'center', paddingHorizontal: 16 }}>
-            <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>
-              {t('decodeError')}
-            </Text>
-            <Text style={{ color: colors.foregroundMuted, textAlign: 'center', maxWidth: 540 }}>
-              {t('decodeDetail')}
-            </Text>
-            <Action
-              title={t('retry')}
-              colors={colors}
-              compact={compact}
-              bordered
-              onPress={() => {
-                setFailed(false);
-                setInfo(undefined);
-              }}
-            />
-          </View>
-        ) : source.mode === 'url' ? (
-          <WebPlayer
-            url={source.url}
-            kind={format[0]}
-            mimeType={format[1]}
-            label={name}
-            loop={loop}
-            rate={rate}
-            colorScheme={viewerTheme.colorScheme}
-            backgroundColor={colors.surface0}
-            controlsRef={controlsRef}
-            onReady={setInfo}
-            onError={handleError}
+    <View style={{ flex: 1, minHeight: 90, justifyContent: 'center', gap: 12 }}>
+      {failed ? (
+        <View style={{ gap: 12, alignItems: 'center', paddingHorizontal: 16 }}>
+          <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>
+            {t('decodeError')}
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, textAlign: 'center', maxWidth: 540 }}>
+            {t('decodeDetail')}
+          </Text>
+          <Action
+            title={t('retry')}
+            colors={colors}
+            compact={compact}
+            bordered
+            onPress={() => setFailed(false)}
           />
-        ) : (
-          <FrameMediaPlayer
-            bytes={source.bytes}
-            kind={format[0]}
-            mimeType={format[1]}
-            label={name}
-            loop={loop}
-            rate={rate}
-            viewerTheme={viewerTheme}
-            controlsRef={controlsRef}
-            onReady={setInfo}
-            onError={handleError}
-          />
-        )}
-      </View>
-      {compact ? (
-        <View
-          style={{
-            gap: 8,
-            paddingTop: 8,
-            borderTopWidth: 1,
-            borderTopColor: colors.border ?? colors.surface2,
-          }}
-        >
-          <HostScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={{ flexGrow: 0 }}
-            contentContainerStyle={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}
-          >
-            {controls}
-          </HostScrollView>
-          <View
-            style={{
-              flexDirection: 'row',
-              flexWrap: 'wrap',
-              gap: 12,
-              alignItems: 'center',
-              paddingHorizontal: 2,
-            }}
-          >
-            {meta}
-          </View>
         </View>
+      ) : source.mode === 'url' ? (
+        <WebPlayer
+          url={source.url}
+          kind={format[0]}
+          mimeType={format[1]}
+          label={name}
+          loop={loop}
+          rate={rate}
+          colorScheme={viewerTheme.colorScheme}
+          backgroundColor={colors.surface0}
+          controlsRef={controlsRef}
+          shortcutsEnabled={shortcutsEnabled}
+          osdText={osdText}
+          onReady={handleReady}
+          onPlaybackStateChange={setPlaybackState}
+          onShortcutCommand={handleShortcutCommand}
+          onError={handleError}
+        />
       ) : (
-        <View
-          style={{
-            flexDirection: 'row',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, alignItems: 'center' }}>
-            {controls}
-          </View>
-          <View
-            style={{
-              flexDirection: 'row',
-              flexWrap: 'wrap',
-              gap: 16,
-              alignItems: 'center',
-              paddingHorizontal: 10,
-              paddingVertical: 7,
-            }}
-          >
-            {meta}
-          </View>
-        </View>
+        <FrameMediaPlayer
+          bytes={source.bytes}
+          kind={format[0]}
+          mimeType={format[1]}
+          label={name}
+          loop={loop}
+          rate={rate}
+          viewerTheme={viewerTheme}
+          controlsRef={controlsRef}
+          onReady={handleReady}
+          onPlaybackStateChange={setPlaybackState}
+          onShortcutCommand={handleShortcutCommand}
+          onError={handleError}
+        />
       )}
     </View>
   );
@@ -444,6 +454,15 @@ function ModelPreview({
 
   const handleReady = useCallback(() => setReady(true), []);
   const handleError = useCallback((reason: 'webgl' | 'render') => setRenderError(reason), []);
+  const modelShortcutsEnabled = usePaneShortcutsActive(
+    'media-preview.model',
+    ready && !renderError,
+  );
+  const handleModelShortcut = useCallback((command: ModelShortcutCommand) => {
+    if (command.type === 'toggle-wireframe') setWireframe((v) => !v);
+    else if (command.type === 'toggle-grid') setShowGrid((v) => !v);
+    else if (command.type === 'toggle-auto-rotate') setAutoRotate((v) => !v);
+  }, []);
 
   let errorDetail: string | undefined;
   if (parsed.error) {
@@ -558,6 +577,8 @@ function ModelPreview({
             autoRotate={autoRotate}
             viewerTheme={viewerTheme}
             controlsRef={controlsRef}
+            shortcutsEnabled={modelShortcutsEnabled}
+            onShortcutCommand={handleModelShortcut}
             onReady={handleReady}
             onError={handleError}
           />
