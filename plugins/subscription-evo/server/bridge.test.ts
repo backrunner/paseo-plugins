@@ -355,7 +355,7 @@ test('adapter normalizes quota, verifies history and uses an isolated writer wit
   });
   const bridge = new LocalBridge(home, 'simulation', mock.factory);
   assert.equal((await bridge.usage('a'))[0].windows[0].remaining, 25);
-  assert.deepEqual(await bridge.latestUserMessageIds('a'), ['m']);
+  assert.deepEqual(await bridge.userMessageIds('a'), { latest: ['m'], recent: ['m'] });
   const snapshot = await bridge.snapshot('a');
   await bridge.send('a', 'hello', 'stable-id', snapshot, () => true);
   assert.deepEqual(mock.sent, [
@@ -597,4 +597,17 @@ test('idle treats idle-closed sessions as ready and send preserves queued delive
   mock.setSendReceipt({ deliveryStatus: 'queued' });
   const sendRes = await bridge.send('a', 'queued steer', 'm-q', snapshot, () => true, 'at');
   assert.deepEqual(sendRes, { queued: true });
+});
+
+test('a newly fetched but previously measured quota report cannot unlock continuation', async (t) => {
+  const home = await temporaryHome(t);
+  const mock = clientFactory();
+  const bridge = new LocalBridge(home, 'simulation', mock.factory);
+  t.after(() => bridge.close());
+  const entry = mock.usageReports.get('a')![0];
+  assert.equal(entry.report.status, 'available');
+  entry.report.observedAt = '2026-11-14T23:50:00Z';
+  assert.equal((await bridge.usage('a'))[0].fetchedAt, Date.parse(entry.report.observedAt));
+  entry.report.observedAt = 'invalid';
+  assert.ok(Number.isNaN((await bridge.usage('a'))[0].fetchedAt));
 });

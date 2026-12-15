@@ -42,6 +42,7 @@ export class Store {
         for (const job of state.jobs)
           if (job.status === 'dispatching') {
             job.status = 'unknown';
+            delete job.recoveryAttempts;
             job.wait = 'outcome-unknown';
             job.revision++;
           }

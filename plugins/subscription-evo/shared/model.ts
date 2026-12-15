@@ -22,6 +22,8 @@ export const Policy = z.object({
   providerKey: z.string().default(''),
   notice: z.string().default(''),
 });
+export const MAX_RECOVERY_ATTEMPTS = 3;
+const recoveryAttempts = z.number().int().nonnegative().optional();
 export const Job = z.object({
   id: z.string(),
   requestId: z.string(),
@@ -42,6 +44,9 @@ export const Job = z.object({
   wait: z.string(),
   messageId: z.string(),
   frozenText: z.string().nullable(),
+  // For an unknown send, only an identified transport failure permits a retry.
+  // An absent counter means reconcile the receipt without resubmitting.
+  recoveryAttempts,
   quotaIds: z.array(z.string()),
   quotaWindowIds: z.array(z.string()).default([]),
   sawExhausted: z.boolean(),
@@ -83,6 +88,7 @@ export const Launch = LaunchInput.extend({
   status: LaunchStatus,
   problem: z.enum(['workspace', 'connection', 'unconfirmed']).nullable(),
   receipt: z.string(),
+  recoveryAttempts,
 });
 export const LaunchSummary = Launch.pick({
   id: true,
@@ -95,6 +101,7 @@ export const LaunchSummary = Launch.pick({
   revision: true,
   status: true,
   problem: true,
+  recoveryAttempts: true,
 }).extend({ preview: z.string() });
 export const State = z.object({
   version: z.literal(1),

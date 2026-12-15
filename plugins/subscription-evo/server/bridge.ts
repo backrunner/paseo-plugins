@@ -6,7 +6,12 @@ import { homedir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AgentSnapshotPayload, UsageReportEntry } from '@getpaseo/protocol/messages';
-import { classifyError, type QuotaReport } from '../shared/policy';
+import {
+  classifyError,
+  quotaReadingTime,
+  remainingCapacity,
+  type QuotaReport,
+} from '../shared/policy';
 import type { Launch } from '../shared/model';
 import { LaunchNotStarted, type LaunchBridge } from './launches';
 import { SubmissionRejected } from './rejection';
@@ -26,7 +31,7 @@ export interface Bridge {
   cachedUsageList?(): Promise<UsageReportEntry[]>;
   observeAgents?(handlers: AgentObservationHandlers): () => void;
   hasMessage(id: string, messageId: string): Promise<boolean>;
-  latestUserMessageIds(id: string): Promise<string[]>;
+  userMessageIds(id: string): Promise<{ latest: string[]; recent: string[] }>;
   send(
     id: string,
     text: string,
@@ -343,7 +348,10 @@ export class LocalBridge implements Bridge, LaunchBridge {
     this.usageSink?.(reports);
     return reports.map((entry) => ({
       id: entry.id,
-      fetchedAt: Date.parse(entry.fetchedAt),
+      fetchedAt: quotaReadingTime(
+        entry.fetchedAt,
+        entry.report.status === 'available' ? entry.report.observedAt : undefined,
+      ),
       available: entry.report.status === 'available',
       problem: reportProblem(entry),
       windows:
@@ -455,19 +463,19 @@ export class LocalBridge implements Bridge, LaunchBridge {
     return page.entries;
   }
   async hasMessage(id: string, messageId: string) {
-    return (await this.history(id)).some(
-      (e) =>
-        e.item.type === 'user_message' &&
-        (e.item.messageId === messageId || e.item.clientMessageId === messageId),
-    );
+    return (await this.userMessageIds(id)).recent.includes(messageId);
   }
-  async latestUserMessageIds(id: string) {
-    const item = (await this.history(id))
-      .filter((e) => e.item.type === 'user_message')
-      .at(-1)?.item;
-    return item?.type === 'user_message'
-      ? [item.messageId, item.clientMessageId].filter((id): id is string => Boolean(id))
-      : [];
+  async userMessageIds(id: string) {
+    const recent: string[] = [];
+    let latest: string[] = [];
+    for (const { item } of await this.history(id)) {
+      if (item.type !== 'user_message') continue;
+      latest = [item.messageId, item.clientMessageId].filter((value): value is string =>
+        Boolean(value),
+      );
+      recent.push(...latest);
+    }
+    return { latest, recent };
   }
   async send(
     id: string,
@@ -542,13 +550,4 @@ function reportProblem(entry: UsageReportEntry): 'auth' | 'unavailable' | undefi
     return classifyError(entry.report.error) === 'auth' ? 'auth' : 'unavailable';
   }
   return undefined;
-}
-
-function remainingCapacity(window: { remainingPct?: number | null; usedPct?: number | null }) {
-  const { remainingPct, usedPct } = window;
-  for (const value of [remainingPct, usedPct])
-    if (value != null && (!Number.isFinite(value) || value < 0 || value > 100)) return null;
-  if (remainingPct != null && usedPct != null && Math.abs(remainingPct + usedPct - 100) > 0.01)
-    return null;
-  return remainingPct ?? (usedPct == null ? null : 100 - usedPct);
 }

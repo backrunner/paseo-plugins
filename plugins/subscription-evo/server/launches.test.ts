@@ -243,3 +243,48 @@ test('reload converts an interrupted start to unknown, auto-retries when undeliv
   assert.equal(f.starts.length, 1);
   assert.equal(f.notifications.at(-1)?.open?.type, 'agent');
 });
+
+test('unconfirmed starts retain the recovery limit across reloads and still reconcile later', async (t) => {
+  const f = await fixture(t);
+  await f.queue.submit(f.input);
+  f.loseReply();
+  f.setVisible(false);
+  for (let i = 0; i < 7; i++) {
+    f.advance(f.input.at + i * 70_000);
+    await f.queue.tick();
+    f.advance(f.input.at + i * 70_000 + 6000);
+    await f.queue.tick();
+    await f.restart();
+  }
+  assert.equal(f.starts.length, 4);
+  assert.equal(new Set(f.starts.map((s) => s.agentId)).size, 1);
+  assert.equal(f.store.state.launches[0].status, 'unknown');
+  f.setVisible(true);
+  await f.queue.tick();
+  assert.equal(f.store.state.launches[0].status, 'started');
+});
+
+test('a launch with a lost receipt allows stopping retries but never changes the original prompt', async (t) => {
+  const f = await fixture(t);
+  await f.queue.submit(f.input);
+  f.loseReply();
+  f.setVisible(false);
+  f.advance(f.input.at);
+  await f.queue.tick();
+  f.advance(f.input.at + 6000);
+  await f.queue.tick();
+  const { id, revision } = f.store.state.launches[0];
+  await assert.rejects(
+    f.queue.edit({
+      id,
+      revision,
+      action: 'update',
+      details: { text: 'altered', at: f.input.at + 60000 },
+    }),
+    /unconfirmed/,
+  );
+  await f.queue.edit({ id, revision, action: 'cancel' });
+  f.advance(f.input.at + 70_000);
+  await f.queue.tick();
+  assert.equal(f.starts.length, 1);
+});

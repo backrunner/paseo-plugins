@@ -406,18 +406,18 @@ export default function contribute(server: PluginServerContext) {
       void telemetry?.onTurnAfter(event.agent.id, event.turnId).catch(() => {});
       await guard(() => engine?.ended(event));
     }),
-    server.addHook('agent.permission.before', async ({ agent }) => {
-      engine?.fence(agent.id);
-    }),
+    server.addHook('agent.permission.before', ({ agent }) =>
+      guard(() => engine?.pauseAgent(agent.id, 'permission-requested')),
+    ),
     server.addHook('agent.permission.after', async ({ agent }) => {
       engine?.wakeAgent(agent.id);
     }),
     server.addHook('agent.archive.after', ({ agent }) =>
       guard(() => engine?.pauseAgent(agent.id, 'archived')),
     ),
-    server.addHook('agent.close.after', async ({ agent }) => {
-      engine?.fence(agent.id);
-    }),
+    server.addHook('agent.close.after', ({ agent }) =>
+      guard(() => engine?.pauseAgent(agent.id, 'session-closed')),
+    ),
   ];
   return async () => {
     closed = true;

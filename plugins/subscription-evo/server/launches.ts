@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import type { launchEdit } from '../shared/contracts';
-import type { Launch, LaunchInput } from '../shared/model';
+import { MAX_RECOVERY_ATTEMPTS, type Launch, type LaunchInput } from '../shared/model';
 import type { Store } from './store';
 import { SubmissionRejected } from './rejection';
 import type { Notifier } from './usage';
@@ -28,7 +28,6 @@ export class LaunchQueue {
   private stopped = false;
   private running: Promise<void> | null = null;
   private nextCheckAt = new Map<string, number>();
-  private recoveryAttempts = new Map<string, number>();
   private notifiedUnknown = new Set<string>();
 
   constructor(
@@ -140,6 +139,8 @@ export class LaunchQueue {
           launch.status = 'canceled';
           break;
         case 'update':
+          if (launch.recoveryAttempts)
+            throw new Error('Cannot change a start while its receipt is unconfirmed');
           if (!input.details) throw new Error('Enter updated message and time');
           this.validateTime(input.details.at);
           launch.text = input.details.text;
@@ -152,7 +153,6 @@ export class LaunchQueue {
       launch.problem = null;
       launch.revision++;
       this.nextCheckAt.delete(launch.id);
-      this.recoveryAttempts.delete(launch.id);
       this.notifiedUnknown.delete(launch.id);
       return { launch };
     });
@@ -198,7 +198,6 @@ export class LaunchQueue {
         markedStarted = true;
       });
       this.nextCheckAt.delete(unknown.id);
-      this.recoveryAttempts.delete(unknown.id);
       this.notifiedUnknown.delete(unknown.id);
       if (markedStarted) {
         this.notifier?.notify({
@@ -211,13 +210,13 @@ export class LaunchQueue {
       }
       return;
     }
-    const attempts = (this.recoveryAttempts.get(unknown.id) ?? 0) + 1;
-    if (attempts <= 3) {
-      this.recoveryAttempts.set(unknown.id, attempts);
+    const attempts = (unknown.recoveryAttempts ?? 0) + 1;
+    if (attempts <= MAX_RECOVERY_ATTEMPTS) {
       await this.store.change(({ launches }) => {
         const saved = launches.find((job) => job.id === unknown.id);
         if (!saved || saved.status !== 'unknown' || saved.revision !== unknown.revision) return;
         saved.status = 'scheduled';
+        saved.recoveryAttempts = attempts;
         saved.problem = 'connection';
         saved.revision++;
       });
@@ -276,7 +275,6 @@ export class LaunchQueue {
     try {
       await this.bridge.createScheduledAgent(launch, () => !this.stopped && !this.store.fault);
       this.nextCheckAt.delete(launch.id);
-      this.recoveryAttempts.delete(launch.id);
       this.notifiedUnknown.delete(launch.id);
     } catch (error) {
       if (error instanceof LaunchNotStarted) {
@@ -317,7 +315,7 @@ export class LaunchQueue {
         open: { type: 'screen', screenId: 'launches' },
         data: { launchId: launch.id, problem },
       });
-    } else if (status === 'unknown' && (this.recoveryAttempts.get(launch.id) ?? 0) >= 3) {
+    } else if (status === 'unknown' && (launch.recoveryAttempts ?? 0) >= MAX_RECOVERY_ATTEMPTS) {
       this.notifiedUnknown.add(launch.id);
       this.notifier?.notify({
         title: `Scheduled start needs attention · ${launch.workspaceName}`,

@@ -4,6 +4,7 @@ import type { z } from 'zod';
 import * as rpc from '../shared/contracts';
 import {
   freshPolicy,
+  MAX_RECOVERY_ATTEMPTS,
   queued,
   timedMessage,
   type Job,
@@ -40,6 +41,23 @@ function needsSchedulerCheck(job: Job, now: number) {
   return !timedMessage(job) || job.quotaHold || (job.dueAt ?? 0) <= now;
 }
 
+// A pre-existing queue may contain retries from when delivery and the two
+// triggers could be configured independently. Never revive those on enable.
+function obsoleteContinuation(state: State, job: Job) {
+  if (job.source === 'user') return false;
+  const p = state.policies[job.agentId];
+  return (
+    !p?.automatic ||
+    p.paused ||
+    (job.quotaHold && !p.quotaResume) ||
+    !(job.source === 'retry' ? p.retry : p.quotaResume)
+  );
+}
+
+function retryableDisconnect(job: Job) {
+  return job.recoveryAttempts !== undefined && job.recoveryAttempts < MAX_RECOVERY_ATTEMPTS;
+}
+
 /** One serialized scheduler per installation. No host queue or provider configuration is mutated. */
 export class Engine {
   private tail: Promise<unknown> = Promise.resolve();
@@ -52,8 +70,6 @@ export class Engine {
   private stable = new Map<string, { value: string; at: number }>();
   private nextCheckAt = new Map<string, number>();
   private connectionWaiting = new Set<string>();
-  private unknownAttempts = new Map<string, number>();
-  private unknownRejected = new Set<string>();
   private notifiedUnknown = new Set<string>();
   private reconnectAttempts = 0;
   private nextReconnectAt = 0;
@@ -91,7 +107,7 @@ export class Engine {
     for (const id of this.connectionWaiting) this.nextCheckAt.delete(id);
     this.connectionWaiting.clear();
     for (const job of this.store.state.jobs) {
-      if (job.status === 'unknown' && !this.unknownRejected.has(job.id)) {
+      if (job.status === 'unknown' && retryableDisconnect(job)) {
         this.nextCheckAt.delete(job.id);
       }
     }
@@ -263,6 +279,7 @@ export class Engine {
       if (agent.archivedAt || agent.internal)
         throw new SubmissionRejected('This session cannot accept queued messages');
       return this.store.change((s) => {
+        this.validateTrigger(input.trigger);
         this.policy(s, agent);
         return { id: this.newJob(s, input, 'user').id };
       });
@@ -290,7 +307,14 @@ export class Engine {
         }
         if (!j || j.revision !== input.revision)
           throw new SubmissionRejected('Queue changed. Refresh before editing.');
-        if (j.status === 'unknown' && input.action === 'cancel') {
+        if (
+          (j.status === 'unknown' && input.action === 'cancel') ||
+          (queued(j) && j.recoveryAttempts)
+        ) {
+          if (input.action !== 'cancel')
+            throw new SubmissionRejected(
+              'Delivery is unconfirmed. Review the original message before dismissing it.',
+            );
           j.status = 'canceled';
           j.revision++;
           return { ok: true, job: structuredClone(j) };
@@ -319,8 +343,9 @@ export class Engine {
           if (input.trigger && JSON.stringify(input.trigger) !== JSON.stringify(j.trigger)) {
             this.validateTrigger(input.trigger);
             const keepQuota =
-              (j.trigger.kind === 'quota' || j.quotaHold) &&
-              (input.trigger.kind === 'quota' || j.quotaHold);
+              (j.trigger.kind === 'quota' || j.quotaHold) && input.trigger.kind === 'quota';
+            // An explicit new trigger replaces a hold added by automatic recovery.
+            j.quotaHold = false;
             j.trigger = input.trigger;
             j.expiresAt = Math.max(
               this.now() + 7 * DAY,
@@ -335,10 +360,10 @@ export class Engine {
             if (!keepQuota) {
               j.quotaIds = [];
               j.quotaWindowIds = [];
+              j.quotaObservedAt = null;
+              j.sawExhausted = false;
             }
-            j.sawExhausted = j.quotaHold;
             j.sampledDelayMs = null;
-            if (j.quotaHold) j.dueAt = null;
           }
           if (j.trigger.kind === 'quota' || j.quotaHold) this.usageMonitor.clearAgent(j.agentId);
           j.manual = input.allowDelivery === true;
@@ -351,8 +376,6 @@ export class Engine {
       });
       this.nextCheckAt.delete(input.id);
       this.connectionWaiting.delete(input.id);
-      this.unknownAttempts.delete(input.id);
-      this.unknownRejected.delete(input.id);
       this.notifiedUnknown.delete(input.id);
       return result;
     });
@@ -369,35 +392,84 @@ export class Engine {
     this.fence(input.agentId);
     return this.serial(async () => {
       const agent = await this.bridge.snapshot(input.agentId);
+      const prior = this.store.state.policies[agent.id];
+      if (input.values.automatic) {
+        if (agent.archivedAt || agent.internal)
+          throw new Error('This session cannot accept automatic continuation');
+        // A settings edit cannot acknowledge a takeover or a new provider on behalf
+        // of the user. Persist that transition even though the stale save fails.
+        if (prior?.automatic && (!prior.paused || prior.providerKey !== providerKey(agent))) {
+          if (!(await this.observe(agent)))
+            throw new Error('Session changed. Refresh before saving.');
+        }
+        if (!input.values.paused && agent.pendingPermissions.length)
+          throw new Error('Resolve pending permissions before enabling automatic continuation');
+      }
       if (agent.provider === 'codex' && input.values.automatic && !input.values.nativeGoalOff)
         throw new Error('Confirm native /goal is off before enabling automatic delivery');
       await this.store.change((s) => {
         if (s.revision !== input.revision)
           throw new Error('Settings changed. Refresh before saving.');
         const p = this.policy(s, agent);
-        if (p.observedUserAt !== agent.lastUserMessageAt) p.retryCount = 0;
+        const wasActive = p.automatic && !p.paused;
+        if (
+          !p.automatic ||
+          !input.values.automatic ||
+          (p.paused && !input.values.paused) ||
+          p.observedUserAt !== agent.lastUserMessageAt
+        )
+          p.retryCount = 0;
         Object.assign(p, input.values, {
           observedUserAt: agent.lastUserMessageAt,
-          notice: '',
+          notice: input.values.paused ? p.notice : '',
         });
-        if (!p.retry) this.cancelAuto(s, agent.id, 'retry');
-        if (!p.quotaResume) this.cancelAuto(s, agent.id, 'quota');
+        if (!p.automatic || !p.quotaResume) {
+          for (const j of s.jobs) {
+            if (
+              j.agentId !== agent.id ||
+              !queued(j) ||
+              j.source !== 'user' ||
+              !j.quotaHold ||
+              j.trigger.kind === 'quota'
+            )
+              continue;
+            j.quotaHold = false;
+            j.sawExhausted = false;
+            j.quotaObservedAt = null;
+            j.quotaIds = [];
+            j.quotaWindowIds = [];
+            j.sampledDelayMs = null;
+            j.dueAt = j.trigger.kind === 'at' ? j.trigger.at : j.createdAt;
+            j.wait = j.paused ? 'paused' : 'queued';
+            j.revision++;
+          }
+        }
+        if (p.automatic && !p.paused && p.retryCount > p.maxRetries)
+          this.pause(s, agent.id, 'retry-budget');
+        else if (!wasActive || !p.automatic || p.paused) this.cancelAuto(s, agent.id);
+        else {
+          if (!p.retry) this.cancelAuto(s, agent.id, 'retry');
+          if (!p.quotaResume) this.cancelAuto(s, agent.id, 'quota');
+        }
       });
       this.stable.delete(input.agentId);
       return { ok: true };
     });
   }
   private cancelAuto(s: State, agentId: string, source?: Job['source']) {
-    for (const j of s.jobs)
-      if (
-        j.agentId === agentId &&
-        queued(j) &&
-        j.source !== 'user' &&
-        (!source || source === j.source)
-      ) {
+    for (const j of s.jobs) {
+      if (j.agentId !== agentId || j.source === 'user') continue;
+      if (source && source !== j.source && !(source === 'quota' && j.quotaHold)) continue;
+      if (queued(j)) {
         j.status = 'canceled';
+        j.wait = 'canceled';
+        j.revision++;
+      } else if (j.status === 'unknown' && retryableDisconnect(j)) {
+        // It may already be accepted. Keep checking the receipt but revoke retries.
+        delete j.recoveryAttempts;
         j.revision++;
       }
+    }
   }
   private pause(s: State, agentId: string, reason: string) {
     const p = s.policies[agentId];
@@ -409,11 +481,18 @@ export class Engine {
   }
   pauseAgent(agentId: string, reason: string) {
     this.fence(agentId);
-    return this.serial(() => this.store.change((s) => this.pause(s, agentId, reason)));
+    return this.serial(async () => {
+      if (this.store.state.policies[agentId])
+        await this.store.change((s) => this.pause(s, agentId, reason));
+    });
   }
   private holdAfterQuotaFailure(s: State, id: string, pending: Job[]) {
     const policy = s.policies[id];
-    const recover = !policy.paused && policy.quotaResume && policy.retryCount < policy.maxRetries;
+    const recover =
+      policy.automatic &&
+      !policy.paused &&
+      policy.quotaResume &&
+      policy.retryCount < policy.maxRetries;
     const held = recover
       ? pending
       : pending.filter((j) => j.source === 'user' && j.trigger.kind === 'quota');
@@ -445,7 +524,8 @@ export class Engine {
     );
     if (
       p.providerKey !== providerKey(agent) &&
-      pendingSync.length &&
+      (pendingSync.length ||
+        (p.observedUserAt !== null && p.observedUserAt === agent.lastUserMessageAt)) &&
       agent.persistence !== null &&
       p.providerKey === JSON.stringify([agent.provider, agent.model, null])
     ) {
@@ -457,101 +537,101 @@ export class Engine {
       await this.store.change((s) => this.policy(s, agent));
       return false;
     }
-    const postSendSync = pendingSync.filter((j) => j.wait === 'post-send-sync');
-    if (p.observedUserAt !== agent.lastUserMessageAt || postSendSync.length) {
-      const latestIds = pendingSync.length ? await this.bridge.latestUserMessageIds(agent.id) : [];
-      const delivered = pendingSync.find((j) => latestIds.includes(j.messageId));
-      if (delivered) {
-        await this.store.change((s) => {
-          for (const item of s.jobs) {
-            if (
-              item.agentId === agent.id &&
-              item.status === 'sent' &&
-              (item.id === delivered.id || item.wait === 'post-send-sync')
-            ) {
-              item.wait = 'sent';
-              item.revision++;
-            }
-          }
-          s.policies[agent.id].observedUserAt = agent.lastUserMessageAt;
-        });
-        return true;
-      }
-      if (p.observedUserAt === agent.lastUserMessageAt && postSendSync.length) {
-        await this.store.change((s) => {
-          for (const item of s.jobs) {
-            if (
-              item.agentId === agent.id &&
-              item.status === 'sent' &&
-              item.wait === 'post-send-sync'
-            ) {
-              item.wait = 'sent';
-              item.revision++;
-            }
-          }
-        });
-        return true;
-      }
-      await this.store.change((s) => {
-        for (const item of s.jobs) {
-          if (
-            item.agentId === agent.id &&
-            item.status === 'sent' &&
-            item.wait === 'post-send-sync'
-          ) {
-            item.wait = 'sent';
-            item.revision++;
-          }
-        }
-        this.pause(s, agent.id, 'manual-input');
-        s.policies[agent.id].observedUserAt = agent.lastUserMessageAt;
-      });
+    if (agent.pendingPermissions.length && p.automatic && !p.paused) {
+      await this.store.change((s) => this.pause(s, agent.id, 'permission-requested'));
       return false;
     }
-    return true;
+    const changed = p.observedUserAt !== agent.lastUserMessageAt;
+    if (!changed && !pendingSync.some((j) => j.wait === 'post-send-sync')) return true;
+    // A single timeline read reconciles a whole batch. Only the latest message
+    // can account for the changed timestamp, even when older sends are visible.
+    const history = pendingSync.length ? await this.bridge.userMessageIds(agent.id) : null;
+    const delivered = pendingSync.some((j) => history?.latest.includes(j.messageId));
+    const confirmed = new Set(history?.recent);
+    await this.store.change((s) => {
+      for (const j of s.jobs) {
+        if (j.agentId !== agent.id || j.status !== 'sent') continue;
+        if (
+          confirmed.has(j.messageId) &&
+          (j.wait === 'queued-on-host' || j.wait === 'post-send-sync')
+        )
+          j.wait = 'sent';
+        // The host can acknowledge before the timeline or snapshot catches up.
+        // Keep the ID for the next user timestamp without polling indefinitely.
+        else if (j.wait === 'post-send-sync') j.wait = changed ? 'sent' : 'queued-on-host';
+        else continue;
+        j.revision++;
+      }
+      if (changed && !delivered) this.pause(s, agent.id, 'manual-input');
+      s.policies[agent.id].observedUserAt = agent.lastUserMessageAt;
+    });
+    return !changed || delivered;
   }
   ended(event: End) {
     this.fence(event.agent.id);
     return this.serial(async () => {
       const id = event.agent.id;
-      if (!event.turnId || !this.store.state.policies[id]) return;
-      const key = `${id}:${event.turnId}`;
-      if (this.store.state.events.includes(key)) return;
-      const agent = await this.bridge.snapshot(id);
-      const observed = await this.observe(agent);
-      // A user quota schedule can outlive paused continuation; a quota error should still record exhaustion.
-      const userQuotaFailure =
-        event.outcome.kind === 'failed' &&
-        this.store.state.jobs.some(
-          (j) =>
-            j.agentId === id &&
-            queued(j) &&
-            !j.paused &&
-            j.source === 'user' &&
-            j.trigger.kind === 'quota',
-        );
-      if (!observed && !userQuotaFailure) return;
-      const p = this.store.state.policies[id];
-      // Observe cancellation even when automatic delivery is off.
+      if (!this.store.state.policies[id]) return;
+      const key = event.turnId ? `${id}:${event.turnId}` : null;
+      if (key && this.store.state.events.includes(key)) return;
+      // Cancellation must revoke outstanding retries even if the daemon cannot
+      // immediately provide a fresh snapshot or the canceled turn had no ID.
       if (event.outcome.kind === 'canceled') {
         await this.store.change((s) => {
-          this.remember(s, key);
+          if (key) this.remember(s, key);
           this.pause(s, id, 'turn-canceled');
         });
         return;
       }
-      if (p.paused && !userQuotaFailure) return;
+      if (!key) return;
+      const agent = await this.bridge.snapshot(id);
+      const observed = await this.observe(agent);
+      const failure =
+        event.outcome.kind === 'failed'
+          ? classifyError(event.outcome.error.message, event.outcome.error.code)
+          : null;
+      if (failure === 'quota') this.usageMonitor.clearAgent(id);
       await this.store.change((s) => {
+        // Even a skipped event must not become a new interruption after resume.
         this.remember(s, key);
+        if (agent.activeTurn?.turnId && agent.activeTurn.turnId !== event.turnId) return;
         const policy = s.policies[id];
-        if (event.outcome.kind === 'failed') {
-          const { message, code } = event.outcome.error;
-          const kind = classifyError(message, code);
+        if (!observed || policy.paused) {
+          if (failure === 'quota') {
+            const schedules = s.jobs.filter(
+              (j) =>
+                j.agentId === id &&
+                queued(j) &&
+                !j.paused &&
+                j.source === 'user' &&
+                j.trigger.kind === 'quota',
+            );
+            if (schedules.length) this.holdAfterQuotaFailure(s, id, schedules);
+          }
+          return;
+        }
+        policy.notice = '';
+        if (event.outcome.kind === 'failed' && failure) {
+          const { message } = event.outcome.error;
+          const kind = failure;
           const pending = s.jobs.filter((j) => j.agentId === id && queued(j) && !j.paused);
           if (pending.length) {
             if (kind === 'quota') this.holdAfterQuotaFailure(s, id, pending);
             else if (kind !== 'transient') this.pause(s, id, `error-${kind}`);
             else if (!policy.paused) policy.notice = 'queue-already-pending';
+            return;
+          }
+          if (!policy.automatic) return;
+          if (
+            (kind === 'quota' || kind === 'transient') &&
+            s.jobs.some(
+              (j) =>
+                j.agentId === id &&
+                (j.status === 'unknown' ||
+                  (j.status === 'sent' && j.wait === 'queued-on-host' && j.expiresAt > this.now())),
+            )
+          ) {
+            policy.notice = 'queue-already-pending';
             return;
           }
           if (kind === 'quota' && policy.quotaResume && policy.retryCount < policy.maxRetries) {
@@ -600,6 +680,7 @@ export class Engine {
             );
           }
         } else if (event.outcome.kind === 'completed') {
+          this.cancelAuto(s, id);
           policy.retryCount = 0;
         }
       });
@@ -709,12 +790,18 @@ export class Engine {
         throw new Error(this.store.fault);
       }
       const now = this.now();
-      if (this.store.state.jobs.some((j) => queued(j) && j.expiresAt <= now)) {
+      if (
+        this.store.state.jobs.some(
+          (j) => queued(j) && (j.expiresAt <= now || obsoleteContinuation(this.store.state, j)),
+        )
+      ) {
         await this.store.change((s) => {
           for (const j of s.jobs) {
-            if (!queued(j) || j.expiresAt > now) continue;
-            j.status = 'expired';
-            j.wait = 'expired';
+            if (!queued(j)) continue;
+            if (j.expiresAt <= now) j.status = 'expired';
+            else if (obsoleteContinuation(s, j)) j.status = 'canceled';
+            else continue;
+            j.wait = j.status;
             j.revision++;
             this.nextCheckAt.delete(j.id);
             this.connectionWaiting.delete(j.id);
@@ -806,7 +893,7 @@ export class Engine {
       if (!current()) return;
       const arrived = await this.bridge.hasMessage(id, unknown.messageId);
       if (arrived) {
-        const latestIds = await this.bridge.latestUserMessageIds(id);
+        const { latest } = await this.bridge.userMessageIds(id);
         await this.store.change((s) => {
           const j = s.jobs.find((j) => j.id === unknown.id)!;
           j.status = 'sent';
@@ -820,14 +907,12 @@ export class Engine {
             ) {
               policy.providerKey = providerKey(agent);
             }
-            if (latestIds.includes(unknown.messageId)) {
+            if (latest.includes(unknown.messageId)) {
               policy.observedUserAt = agent.lastUserMessageAt;
             }
           }
         });
         this.nextCheckAt.delete(unknown.id);
-        this.unknownAttempts.delete(unknown.id);
-        this.unknownRejected.delete(unknown.id);
         this.notifiedUnknown.delete(unknown.id);
         return;
       }
@@ -839,8 +924,6 @@ export class Engine {
           j.revision++;
         });
         this.nextCheckAt.delete(unknown.id);
-        this.unknownAttempts.delete(unknown.id);
-        this.unknownRejected.delete(unknown.id);
         this.notifiedUnknown.delete(unknown.id);
         return;
       }
@@ -849,24 +932,17 @@ export class Engine {
         this.nextCheckAt.set(unknown.id, this.now() + 60_000);
         return;
       }
-      if (this.unknownRejected.has(unknown.id)) {
-        this.nextCheckAt.set(unknown.id, this.now() + 60_000);
-        return;
-      }
-      if (
-        agent.activeTurn !== null ||
-        agent.status === 'running' ||
-        agent.status === 'initializing'
-      ) {
-        this.nextCheckAt.set(unknown.id, this.now() + 5_000);
-        return;
-      }
-      const attempts = (this.unknownAttempts.get(unknown.id) ?? 0) + 1;
-      if (attempts <= 3) {
-        this.unknownAttempts.set(unknown.id, attempts);
+      if (retryableDisconnect(unknown) && !obsoleteContinuation(this.store.state, unknown)) {
+        if (!idle(agent)) {
+          this.nextCheckAt.set(unknown.id, this.now() + 5_000);
+          return;
+        }
+        if (unknown.source !== 'user' && !(await this.observe(agent))) return;
+        if (!current()) return;
         await this.store.change((s) => {
           const j = s.jobs.find((j) => j.id === unknown.id)!;
           j.status = 'queued';
+          j.recoveryAttempts = (j.recoveryAttempts ?? 0) + 1;
           j.wait = 'connection-retry';
           j.revision++;
         });
@@ -891,16 +967,15 @@ export class Engine {
     const observed = await this.observe(agent);
     const p = this.store.state.policies[id];
     if (!p || agent.archivedAt || agent.internal) return;
-    const first = this.store.state.jobs.find((j) => j.agentId === id && queued(j) && !j.paused);
+    const waiting = this.store.state.jobs.filter((j) => j.agentId === id && queued(j) && !j.paused);
+    const authorizedByPolicy = p.automatic && !p.paused;
+    const first = waiting.find((j) => j.manual || authorizedByPolicy) ?? waiting[0];
     // Explicit deadlines must not wait behind idle, quota or later-timed messages.
     // Preserve queue order among ready deadlines; other work retains FIFO semantics.
     let job =
-      this.store.state.jobs.find(
+      waiting.find(
         (j) =>
-          j.agentId === id &&
-          queued(j) &&
-          !j.paused &&
-          (j.manual || (p.automatic && !p.paused)) &&
+          (j.manual || authorizedByPolicy) &&
           timedMessage(j) &&
           !j.quotaHold &&
           (this.nextCheckAt.get(j.id) ?? 0) <= this.now() &&
@@ -915,6 +990,10 @@ export class Engine {
       await this.wait(job.id, p.notice || 'paused');
       return;
     }
+    if (!p.automatic && !authorized) {
+      await this.wait(job.id, 'approval');
+      return;
+    }
     const checksQuota = job.trigger.kind === 'quota' || job.quotaHold;
     const previousUsage = this.usageMonitor.get(id);
     if (checksQuota && !(await this.quota(job, agent))) return;
@@ -925,10 +1004,6 @@ export class Engine {
       job.dueAt > this.now()
     ) {
       await this.wait(job.id, 'time');
-      return;
-    }
-    if (!p.automatic && !authorized) {
-      await this.wait(job.id, 'approval');
       return;
     }
     if (agent.providerUnavailable || agent.pendingPermissions.length || (!timed && !idle(agent))) {
@@ -993,52 +1068,17 @@ export class Engine {
       await this.store.change((s) => {
         const j = s.jobs.find((j) => j.id === jobId)!;
         j.status = 'sent';
-        j.wait = sendResult?.queued ? 'queued-on-host' : 'sent';
+        j.wait = sendResult?.queued ? 'queued-on-host' : 'post-send-sync';
         j.revision++;
       });
       this.connectionWaiting.delete(jobId);
-      this.unknownAttempts.delete(jobId);
-      this.unknownRejected.delete(jobId);
       this.notifiedUnknown.delete(jobId);
-      const after = await this.bridge.snapshot(id);
-      const persistenceInitialized =
-        agent.persistence === null &&
-        after.persistence !== null &&
-        after.provider === agent.provider &&
-        after.model === agent.model;
-      if (
-        after.archivedAt ||
-        after.internal ||
-        (!persistenceInitialized && providerKey(after) !== providerKey(agent))
-      ) {
-        await this.observe(after);
-        return;
-      }
-      if (persistenceInitialized)
-        await this.store.change((s) => {
-          s.policies[id].providerKey = providerKey(after);
-        });
-      if (sendResult?.queued) {
-        // Admission to the host queue does not own another client's intervening input.
-        await this.observe(after);
-        return;
-      }
-      if (!(await this.bridge.latestUserMessageIds(id)).includes(job.messageId)) {
-        await this.store.change((s) => this.pause(s, id, 'session-changed'));
-        return;
-      }
-      await this.store.change((s) => {
-        s.policies[id].observedUserAt = after.lastUserMessageAt;
-      });
+      await this.observe(await this.bridge.snapshot(id));
     } catch (error) {
       let notifyUnknown = false;
       await this.store.change((s) => {
         const j = s.jobs.find((j) => j.id === jobId)!;
         if (j.status === 'sent') {
-          if (j.wait !== 'queued-on-host') {
-            j.wait = 'post-send-sync';
-            j.revision++;
-          }
           this.markReconnecting();
           return;
         }
@@ -1052,16 +1092,17 @@ export class Engine {
         } else if (error instanceof SendRejected) {
           j.status = 'unknown';
           j.wait = 'outcome-unknown';
-          this.unknownRejected.add(jobId);
+          delete j.recoveryAttempts;
           this.nextCheckAt.set(jobId, this.now() + 60_000);
           notifyUnknown = !this.notifiedUnknown.has(jobId);
           if (notifyUnknown) this.notifiedUnknown.add(jobId);
         } else {
           j.status = 'unknown';
           j.wait = 'outcome-unknown';
+          j.recoveryAttempts ??= 0;
           this.nextCheckAt.set(jobId, this.now() + 5_000);
           this.markReconnecting();
-          if ((this.unknownAttempts.get(jobId) ?? 0) >= 3 && !this.notifiedUnknown.has(jobId)) {
+          if (!retryableDisconnect(j) && !this.notifiedUnknown.has(jobId)) {
             notifyUnknown = true;
             this.notifiedUnknown.add(jobId);
           }

@@ -87,8 +87,12 @@ class SimulatedDaemon implements Bridge {
   async hasMessage(_agentId: string, id: string) {
     return this.sent.some((s) => s.id === id);
   }
-  async latestUserMessageIds() {
-    return this.latest ? [this.latest] : [];
+  async userMessageIds() {
+    const latest = this.latest ? [this.latest] : [];
+    const recent = this.sent
+      .slice(0, this.sent.findIndex((m) => m.id === this.latest) + 1)
+      .map((m) => m.id);
+    return { latest, recent };
   }
   async send(
     _agentId: string,
@@ -174,7 +178,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   const end = async (
     kind: 'completed' | 'failed' | 'canceled',
     message = '503 overloaded',
-    turnId = randomUUID(),
+    turnId: string = randomUUID(),
   ) => {
     daemon.agent.status = kind === 'failed' ? 'error' : 'idle';
     const outcome =
@@ -779,6 +783,91 @@ test('all automation defaults off and events from existing unmanaged sessions re
   assert.equal(f.store.state.jobs.length, 0);
   assert.equal(f.daemon.sent.length, 0);
   assert.equal(f.daemon.usageCalls, 0);
+});
+
+test('disabled legacy triggers neither enqueue continuations nor add quota waits to deadlines', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: false, retry: true, quotaResume: true });
+  await f.end('failed');
+  await f.end('failed', 'quota exhausted');
+  assert.equal(f.store.state.jobs.length, 0);
+  await f.schedule('authorized deadline');
+  await f.end('failed', 'quota exhausted');
+  assert.equal(f.store.state.jobs[0].quotaHold, false);
+  assert.equal(f.store.state.policies[f.id].retryCount, 0);
+  f.advance(1000);
+  await f.engine.tick();
+  assert.equal(f.daemon.sent[0]?.text, 'authorized deadline');
+  assert.equal(f.daemon.usageCalls, 0);
+});
+
+test('turning off a trigger cancels its queued continuation without canceling user messages', async (t) => {
+  for (const source of ['retry', 'quota'] as const) {
+    const f = await fixture(t);
+    await f.policy({ automatic: true, retry: true, quotaResume: true });
+    await f.end('failed', source === 'quota' ? 'quota exhausted' : '503 overloaded');
+    assert.equal(f.store.state.jobs[0].source, source);
+    await f.add({ kind: 'idle' }, 'user message');
+    await f.policy({ retry: source !== 'retry', quotaResume: source !== 'quota' });
+    assert.equal(f.store.state.jobs[0].status, 'canceled');
+    assert.equal(f.store.state.jobs[1].status, 'queued');
+    await f.policy({ automatic: false });
+    await f.policy({ automatic: true, retry: true, quotaResume: true });
+    f.advance(300_000);
+    await f.ready();
+    assert.deepEqual(
+      f.daemon.sent.map((m) => m.text),
+      ['user message'],
+    );
+    assert.equal(f.daemon.usageCalls, 0);
+  }
+});
+
+test('stale automatic jobs cannot block user schedules or return on re-enabling', async (t) => {
+  for (const action of ['tick', 'enable', 'disable'] as const) {
+    const f = await fixture(t);
+    await f.policy({ automatic: true, retry: true });
+    await f.end('failed');
+    await f.add({ kind: 'idle' }, 'authorized');
+    if (action === 'disable') await f.policy({ automatic: false });
+    else {
+      await f.store.change((s) => {
+        s.policies[f.id].automatic = false;
+      });
+      if (action === 'enable') await f.policy({ automatic: true });
+    }
+    f.advance(40_000);
+    await f.ready();
+    assert.equal(f.store.state.jobs[0].status, 'canceled', action);
+    assert.deepEqual(
+      f.daemon.sent.map((m) => m.text),
+      ['authorized'],
+      action,
+    );
+  }
+});
+
+test('paused edits keep the reason and explicit resume renews the budget without replaying the failed turn', async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(f.policy({ automatic: true, retry: true, nativeGoalOff: false }), /goal/);
+  await f.policy({ automatic: true, retry: true, maxRetries: 1 });
+  await f.end('failed');
+  f.advance(40_000);
+  await f.ready();
+  await f.end('failed');
+  await f.policy({ continueText: 'try again' });
+  const paused = f.store.state.policies[f.id];
+  assert.equal(paused.paused, true);
+  assert.equal(paused.notice, 'retry-budget');
+  assert.equal(paused.retryCount, 1);
+  await f.policy({ paused: false });
+  assert.equal(f.store.state.policies[f.id].notice, '');
+  assert.equal(f.store.state.policies[f.id].retryCount, 0);
+  await f.ready();
+  assert.equal(f.store.state.jobs.length, 1);
+  await f.end('failed');
+  assert.equal(f.store.state.jobs[1].text, 'try again');
+  assert.equal(f.store.state.jobs[1].status, 'queued');
 });
 
 test('scheduled time condition is preserved until due', async (t) => {
@@ -2108,4 +2197,348 @@ test('a host queue receipt cannot claim concurrent manual input', async (t) => {
   await f.engine.tick();
   assert.equal(f.store.state.jobs[0].wait, 'queued-on-host');
   assert.equal(f.store.state.policies[f.id].notice, 'manual-input');
+});
+
+test('saving edits cannot adopt manual input or a changed model and revive a scheduled retry', async (t) => {
+  for (const reason of ['manual-input', 'session-changed'] as const) {
+    const f = await fixture(t);
+    await f.policy({ automatic: true, retry: true });
+    await f.end('failed');
+    if (reason === 'manual-input')
+      f.daemon.agent.lastUserMessageAt = new Date(f.now()).toISOString();
+    else f.daemon.agent.model = 'new-model';
+    await assert.rejects(f.policy({ continueText: 'edited' }), /[Rr]efresh/);
+    assert.equal(f.store.state.policies[f.id].notice, reason);
+    assert.equal(f.store.state.policies[f.id].paused, true);
+    assert.equal(f.store.state.jobs[0].status, 'canceled');
+    f.advance(60_000);
+    await f.ready();
+    assert.equal(f.daemon.sent.length, 0);
+  }
+});
+
+test('permission requests stop retries even if resolved before the next idle check', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, retry: true });
+  await f.end('failed');
+  f.daemon.agent.pendingPermissions = [{ id: 'wait' }] as Agent['pendingPermissions'];
+  await f.engine.tick();
+  f.daemon.agent.pendingPermissions = [];
+  f.engine.wakeAgent(f.id);
+  f.advance(60_000);
+  await f.ready();
+  assert.equal(f.store.state.policies[f.id].paused, true);
+  assert.equal(f.store.state.jobs[0].status, 'canceled');
+  assert.equal(f.daemon.sent.length, 0);
+});
+
+test('a failure skipped during pause or manual takeover cannot replay on resume', async (t) => {
+  for (const manual of [true, false]) {
+    const f = await fixture(t);
+    await f.policy({ automatic: true, retry: true });
+    if (manual) f.daemon.agent.lastUserMessageAt = new Date(f.now()).toISOString();
+    else await f.engine.pauseAgent(f.id, 'session-closed');
+    const turn = await f.end('failed');
+    await f.policy({ paused: false });
+    await f.end('failed', '503 overloaded', turn);
+    assert.equal(f.store.state.jobs.length, 0);
+    await f.end('failed');
+    assert.equal(f.store.state.jobs.length, 1);
+  }
+});
+
+test('success supersedes outstanding automatic retries and clears stale pending notices', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, retry: true });
+  await f.end('failed');
+  await f.end('failed');
+  assert.equal(f.store.state.policies[f.id].notice, 'queue-already-pending');
+  await f.end('completed');
+  f.advance(60_000);
+  await f.ready();
+  assert.equal(f.daemon.sent.length, 0);
+  assert.equal(f.store.state.policies[f.id].notice, '');
+  assert.equal(f.store.state.policies[f.id].retryCount, 0);
+});
+
+test('disabling quota recovery restores the original deadline and keeps explicit quota checks', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, quotaResume: true, retry: true });
+  const at = f.now() + 60_000;
+  await f.schedule('deadline', at);
+  await f.add({ kind: 'quota', delay: { min: 0, max: 0 } }, 'quota');
+  await f.end('failed', 'quota exhausted');
+  await f.policy({ quotaResume: false });
+  assert.equal(f.store.state.jobs[0].dueAt, at);
+  assert.equal(f.store.state.jobs[0].quotaHold, false);
+  f.advance(60_000);
+  f.daemon.quota(0);
+  await f.ready();
+  assert.deepEqual(
+    f.daemon.sent.map((m) => m.text),
+    ['deadline'],
+  );
+  assert.equal(f.store.state.jobs[1].wait, 'quota-exhausted');
+});
+
+test('a deliberate change of schedule clears an automatic hold, a text edit does not', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, quotaResume: true });
+  await f.add();
+  await f.end('failed', 'quota exhausted');
+  for (const trigger of [{ kind: 'idle' }, { kind: 'at', at: f.now() + 1000 }] as const) {
+    const job = f.store.state.jobs[0];
+    await f.engine.edit({
+      agentId: f.id,
+      id: job.id,
+      revision: job.revision,
+      trigger,
+      text: 'edited',
+      action: 'edit',
+      allowDelivery: true,
+    });
+    assert.equal(f.store.state.jobs[0].quotaHold, trigger.kind === 'idle');
+  }
+  f.advance(1000);
+  await f.engine.tick();
+  assert.equal(f.daemon.sent[0]?.text, 'edited');
+});
+
+test('a quota schedule still records exhaustion without replacing an existing pause reason', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, quotaResume: true });
+  await f.add({ kind: 'quota', delay: { min: 0, max: 0 } });
+  await f.engine.pauseAgent(f.id, 'session-closed');
+  await f.end('failed', 'unrecognized');
+  await f.end('failed', 'quota exhausted');
+  assert.equal(f.store.state.policies[f.id].notice, 'session-closed');
+  assert.equal(f.store.state.jobs[0].sawExhausted, true);
+});
+
+test('a rejected send or an interrupted dispatch stays receipt-only through reload and multiple idle passes', async (t) => {
+  for (const interrupted of [true, false]) {
+    const f = await fixture(t);
+    await f.schedule('first');
+    await f.schedule('next');
+    f.advance(1000);
+    if (interrupted) {
+      await f.store.change((s) => {
+        s.jobs[0].status = 'dispatching';
+        s.jobs[0].frozenText = 'first';
+      });
+    } else {
+      f.daemon.send = async () => {
+        throw new SendRejected('denied');
+      };
+      await f.engine.tick();
+    }
+    let calls = 0;
+    f.daemon.send = async () => {
+      calls++;
+    };
+    const next = await f.restart();
+    for (let i = 0; i < 4; i++) {
+      f.advance(61_000);
+      await f.ready();
+    }
+    assert.equal(calls, 0);
+    assert.equal(next.state.jobs[0].status, 'unknown');
+    assert.equal(next.state.jobs[1].status, 'queued');
+    f.daemon.hasMessage = async () => true;
+    f.advance(61_000);
+    await f.engine.tick();
+    assert.equal(next.state.jobs[0].status, 'sent');
+  }
+});
+
+test('a revoked automatic send cannot be requeued after off and on while its receipt is missing', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, retry: true });
+  await f.end('failed');
+  let calls = 0;
+  f.daemon.send = async () => {
+    calls++;
+    throw new Error('socket closed');
+  };
+  f.advance(60_000);
+  await f.ready();
+  assert.equal(f.store.state.jobs[0].status, 'unknown');
+  await f.policy({ automatic: false });
+  await f.policy({ automatic: true, retry: true });
+  for (let i = 0; i < 4; i++) await f.ready();
+  assert.equal(calls, 1);
+  assert.equal(f.store.state.jobs[0].status, 'unknown');
+});
+
+test('disconnect retries use the original ID and stay bounded across plugin reloads', async (t) => {
+  const f = await fixture(t);
+  await f.schedule('deadline');
+  const attempts: string[] = [];
+  f.daemon.send = async (_agent, _text, id) => {
+    attempts.push(id);
+    throw new Error('socket closed');
+  };
+  for (let i = 0; i < 7; i++) {
+    f.advance(65_000);
+    await f.ready();
+    await f.restart();
+  }
+  assert.equal(attempts.length, 4);
+  assert.equal(new Set(attempts).size, 1);
+});
+
+test('an expired deadline is rejected if checking the session took too long', async (t) => {
+  const f = await fixture(t);
+  f.daemon.onSnapshot = async () => {
+    f.advance(2000);
+  };
+  await assert.rejects(f.schedule('too late'), /future time/);
+  assert.equal(f.store.state.jobs.length, 0);
+});
+
+test('a canceled turn revokes auto-retry even when a fresh host snapshot is unavailable', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, retry: true });
+  await f.end('failed');
+  f.daemon.snapshotError = true;
+  await f.end('canceled');
+  assert.equal(f.store.state.policies[f.id].notice, 'turn-canceled');
+  assert.equal(f.store.state.jobs[0].status, 'canceled');
+});
+
+test('first-turn session initialization for the same observed prompt retains automatic continuation', async (t) => {
+  const f = await fixture(t);
+  f.daemon.agent.lastUserMessageAt = new Date(f.now()).toISOString();
+  await f.policy({ automatic: true, retry: true });
+  f.daemon.agent.persistence = { provider: 'codex', sessionId: 'first-session', metadata: {} };
+  await f.end('failed');
+  assert.equal(f.store.state.policies[f.id].paused, false);
+  assert.equal(f.store.state.jobs[0].source, 'retry');
+  f.daemon.agent.persistence = { provider: 'codex', sessionId: 'different-session', metadata: {} };
+  await f.engine.tick();
+  assert.equal(f.store.state.policies[f.id].paused, true);
+  assert.equal(f.store.state.jobs[0].status, 'canceled');
+});
+
+test('a delayed host timeline after acceptance does not count our own message as a takeover', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, retry: true });
+  await f.add();
+  f.daemon.afterSend = () => {
+    f.daemon.latest = '';
+    f.daemon.agent.lastUserMessageAt = null;
+  };
+  await f.ready();
+  await f.engine.tick();
+  f.daemon.latest = f.daemon.sent[0].id;
+  f.daemon.agent.lastUserMessageAt = new Date(f.now()).toISOString();
+  await f.end('failed');
+  assert.equal(f.store.state.policies[f.id].paused, false);
+  assert.equal(f.store.state.jobs[0].wait, 'sent');
+  assert.equal(f.store.state.jobs[1].source, 'retry');
+});
+
+test('an unapproved legacy job cannot block an independently authorized quota message', async (t) => {
+  const f = await fixture(t);
+  await f.engine.add({
+    requestId: 'legacy',
+    text: 'legacy',
+    agentId: f.id,
+    trigger: { kind: 'idle' },
+  });
+  await f.add({ kind: 'quota', delay: { min: 0, max: 0 } }, 'quota');
+  f.daemon.quota(80);
+  await f.ready();
+  assert.deepEqual(
+    f.daemon.sent.map((m) => m.text),
+    ['quota'],
+  );
+  assert.equal(f.store.state.jobs[0].status, 'queued');
+});
+
+test('a new quota failure invalidates a cached positive report from the same millisecond', async (t) => {
+  const f = await fixture(t);
+  await f.add({ kind: 'quota', delay: { min: 1, max: 1 } });
+  f.daemon.quota(70);
+  await f.engine.tick();
+  await f.end('failed', 'quota exhausted');
+  f.advance(5000);
+  f.daemon.quota(0);
+  await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].dueAt, null);
+  assert.equal(f.daemon.usageCalls, 2);
+});
+
+test('lowering the attempt limit cancels an already scheduled attempt beyond the new limit', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, retry: true, maxRetries: 3 });
+  await f.end('failed');
+  f.advance(60_000);
+  await f.ready();
+  await f.end('failed');
+  assert.equal(f.store.state.policies[f.id].retryCount, 2);
+  await f.policy({ maxRetries: 1 });
+  f.advance(120_000);
+  await f.ready();
+  assert.equal(f.daemon.sent.length, 1);
+  assert.equal(f.store.state.jobs[1].status, 'canceled');
+  assert.equal(f.store.state.policies[f.id].notice, 'retry-budget');
+});
+
+test('turning off quota recovery cancels a transient retry that is now waiting on quota', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, retry: true, quotaResume: true, delay: { min: 0, max: 0 } });
+  await f.end('failed');
+  await f.end('failed', 'quota exhausted');
+  assert.equal(f.store.state.jobs[0].quotaHold, true);
+  await f.policy({ quotaResume: false });
+  f.advance(60_000);
+  f.daemon.quota(100);
+  await f.ready();
+  assert.equal(f.store.state.jobs[0].status, 'canceled');
+  assert.equal(f.daemon.sent.length, 0);
+});
+
+test('a failed turn superseded by a newer active turn cannot enqueue a continuation', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, retry: true });
+  f.daemon.agent.activeTurn = { turnId: 'current', startedAt: null };
+  await f.end('failed', '503 overloaded', 'old');
+  f.daemon.agent.activeTurn = null;
+  await f.end('failed', '503 overloaded', 'old');
+  assert.equal(f.store.state.jobs.length, 0);
+});
+
+test('host-queued text awaiting its turn suppresses duplicate continuation', async (t) => {
+  const f = await fixture(t);
+  await f.policy({ automatic: true, retry: true });
+  f.daemon.sendQueued = true;
+  await f.schedule('already queued');
+  f.advance(1000);
+  await f.engine.tick();
+  await f.end('failed');
+  assert.equal(f.store.state.jobs.length, 1);
+  f.daemon.latest = f.daemon.sent[0].id;
+  f.daemon.agent.lastUserMessageAt = new Date(f.now() + 1).toISOString();
+  await f.end('failed');
+  assert.equal(f.store.state.jobs[1].source, 'retry');
+});
+
+test('a reconnect retry never reuses a possibly accepted message ID for an edited payload', async (t) => {
+  const f = await fixture(t);
+  await f.schedule('original');
+  f.daemon.send = async () => {
+    throw new Error('socket closed');
+  };
+  f.advance(1000);
+  await f.ready();
+  const j = f.store.state.jobs[0];
+  assert.equal(j.status, 'queued');
+  const input = { id: j.id, agentId: f.id, revision: j.revision };
+  await assert.rejects(
+    f.engine.edit({ ...input, action: 'edit', text: 'altered', allowDelivery: true }),
+    /unconfirmed/,
+  );
+  await f.engine.edit({ ...input, action: 'cancel' });
+  assert.equal(f.store.state.jobs[0].status, 'canceled');
 });
