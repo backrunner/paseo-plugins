@@ -1,793 +1,519 @@
 import { useRpc, useTranslation, type PluginHostProps } from '@getpaseo/plugin/client';
 import { Icon, Modal, TextInput, useToast } from '@getpaseo/plugin/client/ui';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Pressable, Text, View, type TextStyle, type ViewStyle } from 'react-native';
 import {
   rejectSecretRpc,
   requiresRiskConfirmation,
   submitSecretRpc,
   type PendingRequest,
-  type PreviewAction,
-  type SensitivePathKind,
-  type WriteMode,
+  type SecretFieldSpec,
+  type PreviewEntry,
 } from '../shared/contracts';
 import { messages } from './messages';
 import type { ModalHostKind, SecureWriteClientStore } from './store';
+import { typography } from './typography';
+
+const modeLabels = {
+  dotenv: 'modeDotenv',
+  json: 'modeJson',
+  template: 'modeTemplate',
+  raw: 'modeRaw',
+} as const;
+
+const sensitiveLabels = {
+  'git-internal': 'warnSensitiveGit',
+  ssh: 'warnSensitiveSsh',
+  'shell-profile': 'warnSensitiveShell',
+  'system-dir': 'warnSensitiveSystem',
+} as const;
 
 function formatCountdown(expiresAt: number, now: number): string {
-  const remainingSec = Math.max(0, Math.ceil((expiresAt - now) / 1000));
-  const minutes = Math.floor(remainingSec / 60);
-  const seconds = remainingSec % 60;
-  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+  const seconds = Math.max(0, Math.ceil((expiresAt - now) / 1000));
+  return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
 }
 
-function modeLabelKey(mode: WriteMode) {
-  switch (mode) {
-    case 'dotenv':
-      return 'modeDotenv' as const;
-    case 'json':
-      return 'modeJson' as const;
-    case 'template':
-      return 'modeTemplate' as const;
-    case 'raw':
-      return 'modeRaw' as const;
-  }
+const row: ViewStyle = { flexDirection: 'row', alignItems: 'center', gap: 6 };
+
+interface FieldProps extends Pick<PluginHostProps, 'theme' | 'layout'> {
+  field: SecretFieldSpec;
+  preview?: PreviewEntry;
+  showAction: boolean;
+  value: string;
+  onChange: (value: string) => void;
+  disabled: boolean;
 }
 
-function previewActionKey(action: PreviewAction) {
-  switch (action) {
-    case 'add':
-      return 'previewActionAdd' as const;
-    case 'update':
-      return 'previewActionUpdate' as const;
-    case 'replace':
-      return 'previewActionReplace' as const;
-    case 'write':
-      return 'previewActionWrite' as const;
-  }
-}
-
-function sensitiveWarningKey(kind: Exclude<SensitivePathKind, null>) {
-  switch (kind) {
-    case 'git-internal':
-      return 'warnSensitiveGit' as const;
-    case 'ssh':
-      return 'warnSensitiveSsh' as const;
-    case 'shell-profile':
-      return 'warnSensitiveShell' as const;
-    case 'system-dir':
-      return 'warnSensitiveSystem' as const;
-  }
-}
-
-export interface SecureWriteFormProps {
-  request: PendingRequest;
-  theme: PluginHostProps['theme'];
-  layout: PluginHostProps['layout'];
-  inModal?: boolean;
-  onResolved?: () => void;
-}
-
-export function SecureWriteForm({
-  request,
+function SecretField({
+  field,
+  preview,
+  showAction,
+  value,
+  onChange,
+  disabled,
   theme,
   layout,
-  inModal = false,
-  onResolved,
-}: SecureWriteFormProps) {
+}: FieldProps) {
+  const { t } = useTranslation(messages);
+  const [help, setHelp] = useState(false);
+  const [revealed, setRevealed] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const c = theme.colors;
+  const font = typography(theme);
+  const mono = layout.platform === 'ios' ? 'Menlo' : 'monospace';
+  const height = layout.compact ? 44 : 38;
+  const muted: TextStyle = { fontSize: font.small, color: c.foregroundMuted };
+  const key = preview?.key;
+  const action =
+    field.required === false
+      ? t('fieldOptional')
+      : !showAction
+        ? null
+        : preview?.action === 'update'
+          ? t('previewActionUpdate')
+          : preview?.action === 'add'
+            ? t('previewActionAdd')
+            : null;
+  const multiline = field.multiline === true;
+  const visible = revealed && !disabled;
+  useEffect(() => {
+    if (disabled) setRevealed(false);
+  }, [disabled]);
+
+  return (
+    <View style={{ gap: 6 }}>
+      <View style={{ ...row, justifyContent: 'space-between' }}>
+        <View style={{ ...row, flex: 1, minWidth: 0, flexWrap: 'wrap' }}>
+          <Text
+            style={{ color: c.foreground, fontWeight: '600', fontSize: font.base, flexShrink: 1 }}
+          >
+            {field.label}
+          </Text>
+          {key && key !== field.label ? (
+            <Text selectable style={{ ...muted, flexShrink: 1, fontFamily: mono }}>
+              {key}
+            </Text>
+          ) : null}
+          {field.description ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t('fieldHelp', { label: field.label })}
+              accessibilityState={{ expanded: help }}
+              hitSlop={8}
+              onPress={() => setHelp(!help)}
+            >
+              <Icon name="Info" size={15} color={help ? c.foreground : c.foregroundMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+        {action ? <Text style={muted}>{action}</Text> : null}
+      </View>
+      {help && field.description ? <Text style={muted}>{field.description}</Text> : null}
+      <View
+        style={{
+          ...row,
+          gap: 0,
+          alignItems: 'flex-start',
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: focused ? c.accent : c.border,
+          backgroundColor: c.surface0,
+        }}
+      >
+        {/* Native multiline inputs do not support secureTextEntry. Only mount the
+            editor after an explicit reveal, then remove it when focus leaves. */}
+        {multiline && !visible ? (
+          <Pressable
+            accessibilityRole="button"
+            disabled={disabled}
+            accessibilityLabel={t('fieldMultilineEdit')}
+            onPress={() => setRevealed(true)}
+            style={{ ...row, flex: 1, minHeight: height, paddingHorizontal: 11 }}
+          >
+            <Text style={{ ...muted, flex: 1, color: value ? c.foreground : c.foregroundMuted }}>
+              {value ? '••••••••' : t('fieldMultilineEdit')}
+            </Text>
+            <Icon name="Eye" size={16} color={c.foregroundMuted} />
+          </Pressable>
+        ) : (
+          <>
+            <TextInput
+              accessibilityLabel={field.label}
+              value={value}
+              onChangeText={onChange}
+              onFocus={() => setFocused(true)}
+              onBlur={() => {
+                setFocused(false);
+                if (multiline) setRevealed(false);
+              }}
+              placeholder={field.placeholder || (multiline ? t('fieldMultilineHint') : undefined)}
+              placeholderTextColor={c.foregroundMuted}
+              autoFocus={multiline}
+              multiline={multiline}
+              secureTextEntry={!multiline && !visible}
+              editable={!disabled}
+              autoCapitalize="none"
+              autoCorrect={false}
+              spellCheck={false}
+              autoComplete="off"
+              textContentType="none"
+              importantForAutofill="no"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                outlineWidth: 0,
+                minHeight: multiline ? 92 : height,
+                ...(multiline ? { maxHeight: 168, textAlignVertical: 'top' } : {}),
+                paddingHorizontal: 11,
+                paddingVertical: 9,
+                color: c.foreground,
+                fontFamily: mono,
+                fontSize: font.code,
+              }}
+            />
+            <Pressable
+              accessibilityRole="button"
+              disabled={disabled}
+              accessibilityLabel={visible ? t('fieldHide') : t('fieldShow')}
+              onPress={() => setRevealed(!visible)}
+              style={({ pressed }) => ({
+                width: height,
+                height,
+                justifyContent: 'center',
+                alignItems: 'center',
+                opacity: pressed ? 0.55 : 1,
+              })}
+            >
+              <Icon
+                name={visible ? 'EyeOff' : 'Eye'}
+                size={16}
+                color={visible ? c.foreground : c.foregroundMuted}
+              />
+            </Pressable>
+          </>
+        )}
+      </View>
+    </View>
+  );
+}
+
+interface FormProps extends PluginHostProps {
+  request: PendingRequest;
+  store: SecureWriteClientStore;
+}
+
+export function SecureWriteForm({ request, store, theme, layout, host }: FormProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const submitSecret = useRpc(submitSecretRpc);
   const rejectSecret = useRpc(rejectSecretRpc);
-
   const [values, setValues] = useState<Record<string, string>>({});
-  const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [confirmRisk, setConfirmRisk] = useState(false);
-  const [showTemplate, setShowTemplate] = useState(true);
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [details, setDetails] = useState(false);
+  const [showTemplate, setShowTemplate] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [declining, setDeclining] = useState(false);
+  const [pending, setPending] = useState<'write' | 'decline' | null>(null);
+  const lock = useRef(false);
   const [now, setNow] = useState(() => Date.now());
-
-  const needsRiskConfirm = requiresRiskConfirmation(request);
-  const busy = submitting || declining;
-
-  // Clear local secret input values when unmounting or switching requests.
-  useEffect(() => {
-    setValues({});
-    setRevealed({});
-    setConfirmRisk(false);
-    setFieldErrors({});
-    setFormError(null);
-    return () => {
-      setValues({});
-    };
-  }, [request.requestId]);
-
+  const { requestId, expiresAt } = request;
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
 
-  const styles = useMemo(() => {
-    const c = theme.colors;
-    const monoFont = layout.platform === 'ios' ? 'Menlo' : 'monospace';
-    const inputBg = inModal ? c.surface0 : c.surface1;
-    const controlHeight = layout.compact ? 42 : 36;
-    return {
-      container: {
-        gap: 14,
-      } satisfies ViewStyle,
-      targetHeader: {
-        gap: 6,
-      } satisfies ViewStyle,
-      targetTopRow: {
-        flexDirection: layout.compact ? 'column' : 'row',
-        alignItems: layout.compact ? 'flex-start' : 'flex-start',
-        justifyContent: 'space-between',
-        gap: layout.compact ? 6 : 10,
-      } satisfies ViewStyle,
-      pathGroup: {
-        flexDirection: 'row',
-        alignItems: 'flex-start',
-        gap: 6,
-        ...(layout.compact ? { alignSelf: 'stretch' } : { flex: 1 }),
-        minWidth: 0,
-      } satisfies ViewStyle,
-      pathIconWrap: {
-        marginTop: 2,
-        flexShrink: 0,
-      } satisfies ViewStyle,
-      pathText: {
-        color: c.foreground,
-        fontSize: 13,
-        lineHeight: 19,
-        fontWeight: '600',
-        fontFamily: monoFont,
-        flex: 1,
-        minWidth: 0,
-      } satisfies TextStyle,
-      subPathText: {
-        color: c.foregroundMuted,
-        fontSize: 11,
-        lineHeight: 16,
-        fontFamily: monoFont,
-      } satisfies TextStyle,
-      metaBadge: {
-        paddingHorizontal: 7,
-        paddingVertical: 3,
-        borderRadius: 6,
-        backgroundColor: c.surface2,
-        borderWidth: 1,
-        borderColor: c.border,
-        flexShrink: 0,
-        alignSelf: 'flex-start',
-      } satisfies ViewStyle,
-      metaBadgeText: {
-        color: c.foregroundMuted,
-        fontSize: 11,
-        fontWeight: '500',
-      } satisfies TextStyle,
-      reasonText: {
-        color: c.foregroundMuted,
-        fontSize: 13,
-        lineHeight: 18,
-      } satisfies TextStyle,
-      bypassRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 6,
-      } satisfies ViewStyle,
-      bypassText: {
-        color: c.foregroundMuted,
-        fontSize: 11,
-        lineHeight: 16,
-        flex: 1,
-      } satisfies TextStyle,
-      alertsGroup: {
-        gap: 6,
-      } satisfies ViewStyle,
-      dangerBanner: {
-        flexDirection: 'row',
-        alignItems: 'flex-start',
-        gap: 7,
-        paddingHorizontal: 10,
-        paddingVertical: 8,
-        borderRadius: 8,
-        backgroundColor: c.surface1,
-        borderWidth: 1,
-        borderColor: c.statusDanger,
-      } satisfies ViewStyle,
-      dangerText: {
-        flex: 1,
-        color: c.statusDanger,
-        fontSize: 12,
-        lineHeight: 16,
-      } satisfies TextStyle,
-      warningBanner: {
-        flexDirection: 'row',
-        alignItems: 'flex-start',
-        gap: 7,
-        paddingHorizontal: 10,
-        paddingVertical: 8,
-        borderRadius: 8,
-        backgroundColor: c.surface1,
-        borderWidth: 1,
-        borderColor: c.statusWarning,
-      } satisfies ViewStyle,
-      warningText: {
-        flex: 1,
-        color: c.statusWarning,
-        fontSize: 12,
-        lineHeight: 16,
-      } satisfies TextStyle,
-      subtleWarnRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 6,
-      } satisfies ViewStyle,
-      fieldsList: {
-        gap: 12,
-      } satisfies ViewStyle,
-      fieldGroup: {
-        gap: 5,
-      } satisfies ViewStyle,
-      fieldHeader: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 8,
-      } satisfies ViewStyle,
-      fieldTitleRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        flexWrap: 'wrap',
-        gap: 6,
-        flex: 1,
-        minWidth: 0,
-      } satisfies ViewStyle,
-      fieldLabel: {
-        color: c.foreground,
-        fontSize: 13,
-        fontWeight: '600',
-      } satisfies TextStyle,
-      fieldKeyTag: {
-        color: c.foregroundMuted,
-        fontSize: 11,
-        fontFamily: monoFont,
-        flexShrink: 1,
-      } satisfies TextStyle,
-      fieldActionTag: {
-        color: c.foregroundMuted,
-        fontSize: 11,
-        flexShrink: 0,
-      } satisfies TextStyle,
-      fieldDescription: {
-        color: c.foregroundMuted,
-        fontSize: 12,
-        lineHeight: 16,
-      } satisfies TextStyle,
-      inputRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 6,
-      } satisfies ViewStyle,
-      input: {
-        flex: 1,
-        minWidth: 0,
-        minHeight: controlHeight,
-        color: c.foreground,
-        backgroundColor: inputBg,
-        borderWidth: 1,
-        borderColor: c.border,
-        borderRadius: 8,
-        paddingHorizontal: 10,
-        paddingVertical: layout.compact ? 10 : 8,
-        fontSize: 13,
-        fontFamily: monoFont,
-      } satisfies TextStyle,
-      multilineInput: {
-        color: c.foreground,
-        backgroundColor: inputBg,
-        borderWidth: 1,
-        borderColor: c.border,
-        borderRadius: 8,
-        paddingHorizontal: 10,
-        paddingVertical: 10,
-        fontSize: 12,
-        fontFamily: monoFont,
-        minHeight: 88,
-        textAlignVertical: 'top',
-      } satisfies TextStyle,
-      revealBtn: {
-        width: controlHeight,
-        height: controlHeight,
-        borderRadius: 8,
-        backgroundColor: c.surface1,
-        borderWidth: 1,
-        borderColor: c.border,
-        alignItems: 'center',
-        justifyContent: 'center',
-        flexShrink: 0,
-      } satisfies ViewStyle,
-      templateToggle: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 5,
-        minHeight: layout.compact ? 36 : 28,
-        paddingVertical: 4,
-      } satisfies ViewStyle,
-      templateBox: {
-        padding: 10,
-        borderRadius: 8,
-        backgroundColor: inputBg,
-        borderWidth: 1,
-        borderColor: c.border,
-      } satisfies ViewStyle,
-      templateText: {
-        color: c.foreground,
-        fontSize: 12,
-        fontFamily: monoFont,
-        lineHeight: 18,
-      } satisfies TextStyle,
-      checkboxRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 9,
-        minHeight: layout.compact ? 44 : 38,
-        paddingHorizontal: 10,
-        paddingVertical: 9,
-        borderRadius: 8,
-        backgroundColor: c.surface1,
-        borderWidth: 1,
-        borderColor: c.statusDanger,
-      } satisfies ViewStyle,
-      checkboxBox: {
-        width: 18,
-        height: 18,
-        borderRadius: 4,
-        borderWidth: 1.5,
-        alignItems: 'center',
-        justifyContent: 'center',
-        flexShrink: 0,
-      } satisfies ViewStyle,
-      checkboxLabel: {
-        flex: 1,
-        color: c.foreground,
-        fontSize: 12,
-        lineHeight: 17,
-      } satisfies TextStyle,
-      errorText: {
-        color: c.statusDanger,
-        fontSize: 12,
-        lineHeight: 16,
-      } satisfies TextStyle,
-      footer: {
-        flexDirection: layout.compact ? 'column' : 'row',
-        alignItems: layout.compact ? 'stretch' : 'center',
-        justifyContent: 'space-between',
-        gap: 10,
-        paddingTop: layout.compact ? 6 : 4,
-      } satisfies ViewStyle,
-      countdownRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 5,
-      } satisfies ViewStyle,
-      countdownText: {
-        color: c.foregroundMuted,
-        fontSize: 12,
-      } satisfies TextStyle,
-      actionRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-      } satisfies ViewStyle,
-      declineBtn: {
-        paddingHorizontal: 13,
-        paddingVertical: layout.compact ? 10 : 8,
-        minHeight: layout.compact ? 44 : 36,
-        borderRadius: 8,
-        backgroundColor: c.surface2,
-        borderWidth: 1,
-        borderColor: c.border,
-        alignItems: 'center',
-        justifyContent: 'center',
-        ...(layout.compact ? { flex: 1 } : {}),
-      } satisfies ViewStyle,
-      declineBtnText: {
-        color: c.foreground,
-        fontSize: 13,
-        fontWeight: '500',
-      } satisfies TextStyle,
-      submitBtn: {
-        paddingHorizontal: 14,
-        paddingVertical: layout.compact ? 10 : 8,
-        minHeight: layout.compact ? 44 : 36,
-        borderRadius: 8,
-        backgroundColor: c.accent,
-        alignItems: 'center',
-        justifyContent: 'center',
-        flexDirection: 'row',
-        gap: 6,
-        ...(layout.compact ? { flex: 1 } : {}),
-      } satisfies ViewStyle,
-      submitBtnText: {
-        color: c.accentForeground,
-        fontSize: 13,
-        fontWeight: '600',
-      } satisfies TextStyle,
-    };
-  }, [theme, layout.compact, layout.platform, inModal]);
-
-  const actionLabel = !request.fileExists
-    ? t('actionCreate')
-    : request.willOverwrite
-      ? t('actionOverwrite')
-      : t('actionUpdate');
-  const modeActionBadge = `${actionLabel} · ${t(modeLabelKey(request.mode))}`;
-  const showFullPath =
-    (request.outsideWorkspace || request.sensitivePathKind !== null) &&
-    request.resolvedPath !== request.displayPath;
-
-  const hasAlerts =
-    request.outsideWorkspace ||
-    request.sensitivePathKind !== null ||
-    request.gitWarning !== null ||
-    request.willOverwrite;
-
-  const handleSubmit = async () => {
-    if (busy) return;
-    setFormError(null);
-
-    if (needsRiskConfirm && !confirmRisk) {
-      setFormError(t('confirmRiskError'));
-      return;
-    }
-
-    const nextFieldErrors: Record<string, string> = {};
-    for (const field of request.fields) {
-      const value = values[field.id] ?? '';
-      if (field.required !== false && value.length === 0) {
-        nextFieldErrors[field.id] = t('fieldRequiredError');
-      }
-    }
-    if (Object.keys(nextFieldErrors).length > 0) {
-      setFieldErrors(nextFieldErrors);
-      return;
-    }
-
-    setFieldErrors({});
-    setSubmitting(true);
-    try {
-      const result = await submitSecret({
-        requestId: request.requestId,
-        values,
-        confirmRisk: needsRiskConfirm ? confirmRisk : undefined,
-      });
-
-      if (result.status === 'written') {
-        setValues({});
-        setRevealed({});
-        toast.show(t('toastWritten', { path: result.path }), { variant: 'success' });
-        onResolved?.();
-        return;
-      }
-
-      if (result.status === 'validation_error') {
-        if (result.fieldErrors) {
-          const mapped: Record<string, string> = {};
-          for (const key of Object.keys(result.fieldErrors)) {
-            mapped[key] = t('fieldRequiredError');
-          }
-          setFieldErrors(mapped);
-        }
-        setFormError(result.error);
-        return;
-      }
-
-      setFormError(result.error);
-    } catch (error) {
-      setFormError(error instanceof Error ? error.message : 'Write failed');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleDecline = async () => {
-    if (busy) return;
-    setFormError(null);
-    setDeclining(true);
-    try {
-      await rejectSecret({ requestId: request.requestId });
-      setValues({});
-      toast.show(t('toastDeclined'), { variant: 'info' });
-      onResolved?.();
-    } catch (error) {
-      setFormError(error instanceof Error ? error.message : 'Could not decline request');
-    } finally {
-      setDeclining(false);
-    }
-  };
-
+  const busy = pending !== null;
+  const expired = now >= expiresAt;
+  const needsConfirm = requiresRiskConfirmation(request);
   const canSubmit =
     !busy &&
-    (!needsRiskConfirm || confirmRisk) &&
-    request.fields.every(
-      (field) => field.required === false || (values[field.id]?.length ?? 0) > 0,
-    );
+    !expired &&
+    (!needsConfirm || confirmRisk) &&
+    request.fields.every((f) => f.required === false || values[f.id]) &&
+    request.fields.some((f) => values[f.id]);
+  const handleAction = async (action: 'write' | 'decline') => {
+    if (lock.current || expired || (action === 'write' && !canSubmit)) return;
+    lock.current = true;
+    setPending(action);
+    setFormError(null);
+    const finish = () => {
+      setValues({});
+      store.removeRequest(requestId);
+    };
+    try {
+      if (action === 'decline') {
+        const result = await rejectSecret({ requestId });
+        if (result.status === 'busy') {
+          setFormError(t('requestBusy'));
+          return;
+        }
+        finish();
+        toast.show(result.ok ? t('toastDeclined') : t('requestEnded'), { variant: 'info' });
+        return;
+      }
+      const result = await submitSecret({
+        requestId,
+        values,
+        confirmRisk: needsConfirm && confirmRisk,
+      });
+      if (result.status === 'written') {
+        finish();
+        toast.show(t('toastWritten', { path: result.path }), { variant: 'success' });
+      } else if (result.status === 'not_found') {
+        finish();
+        toast.show(t('requestEnded'), { variant: 'info' });
+      } else if (result.status === 'validation_error') {
+        setFormError(t('checkFields'));
+      } else if (result.code === 'target_changed') {
+        finish();
+        toast.error(t('targetChanged'));
+      } else {
+        setFormError(t(result.code === 'busy' ? 'requestBusy' : 'writeFailed'));
+      }
+    } catch {
+      // RPC errors can include payloads. Never display or log the raw exception.
+      setFormError(t('connectionError'));
+    } finally {
+      lock.current = false;
+      setPending(null);
+    }
+  };
+
+  const c = theme.colors;
+  const font = typography(theme);
+  const mono = layout.platform === 'ios' ? 'Menlo' : 'monospace';
+  const height = layout.compact ? 44 : 36;
+  const muted: TextStyle = { color: c.foregroundMuted, fontSize: font.small };
+  const action = !request.fileExists
+    ? 'actionCreate'
+    : request.willOverwrite
+      ? 'actionOverwrite'
+      : 'actionUpdate';
+  const path = needsConfirm || request.symlinkTarget ? request.resolvedPath : request.displayPath;
+  const workspace = request.cwd.split(/[\\/]/).filter(Boolean).pop() ?? request.cwd;
+  const warnings = [
+    request.outsideWorkspace && t('warnOutsideWorkspace'),
+    request.sensitivePathKind && t(sensitiveLabels[request.sensitivePathKind]),
+    request.willOverwrite && t('warnOverwrite'),
+    request.gitWarning &&
+      t(request.gitWarning === 'tracked' ? 'warnGitTracked' : 'warnGitNotIgnored'),
+    request.sharedRead && t('warnSharedRead'),
+  ].filter(Boolean);
+  const warningColor =
+    needsConfirm || request.gitWarning === 'tracked' ? c.statusDanger : c.statusWarning;
 
   return (
-    <View style={styles.container}>
-      <View style={styles.targetHeader}>
-        <View style={styles.targetTopRow}>
-          <View style={styles.pathGroup}>
-            <View style={styles.pathIconWrap}>
-              <Icon name="FileText" size={15} color={theme.colors.foregroundMuted} />
-            </View>
-            <Text selectable numberOfLines={layout.compact ? 3 : 2} style={styles.pathText}>
-              {request.displayPath}
+    <View style={{ gap: 16 }}>
+      <View style={{ gap: 6 }}>
+        <View style={{ ...row, gap: 8 }}>
+          <Icon name="FileText" size={16} color={c.foregroundMuted} />
+          <Text
+            selectable
+            style={{
+              flex: 1,
+              minWidth: 0,
+              color: c.foreground,
+              fontSize: font.code,
+              fontWeight: '600',
+              fontFamily: mono,
+            }}
+          >
+            {path}
+          </Text>
+          <Text style={{ ...muted, flexShrink: 0 }} numberOfLines={1}>
+            {t(action)} · {t(modeLabels[request.mode])}
+          </Text>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t('details')}
+          accessibilityState={{ expanded: details }}
+          onPress={() => setDetails(!details)}
+          style={{ gap: 5, paddingVertical: 2 }}
+        >
+          <View style={row}>
+            <Text style={{ ...muted, flex: 1 }} numberOfLines={details ? undefined : 1}>
+              {[host.label, workspace, request.agentTitle || request.agentProvider]
+                .filter(Boolean)
+                .join(' · ')}
+            </Text>
+            <Icon
+              name={details ? 'ChevronUp' : 'ChevronDown'}
+              size={15}
+              color={c.foregroundMuted}
+            />
+          </View>
+          <Text
+            style={{ color: c.foreground, fontSize: font.base }}
+            numberOfLines={details ? undefined : 2}
+          >
+            {request.reason}
+          </Text>
+        </Pressable>
+        {details ? (
+          <View style={{ gap: 5 }}>
+            {path !== request.resolvedPath ? (
+              <Text selectable style={{ ...muted, fontFamily: mono }}>
+                {request.resolvedPath}
+              </Text>
+            ) : null}
+            {request.symlinkTarget ? (
+              <Text selectable style={muted}>
+                {t('symlinkLabel', { path: request.requestedPath })}
+              </Text>
+            ) : null}
+            <Text style={muted}>{t('bypassNotice')}</Text>
+          </View>
+        ) : null}
+        {warnings.length ? (
+          <View style={{ ...row, gap: 7, paddingVertical: 4 }}>
+            <Icon name="AlertTriangle" size={15} color={warningColor} />
+            <Text style={{ flex: 1, color: c.foreground, fontSize: font.small }}>
+              {warnings.join(' · ')}
             </Text>
           </View>
-          <View style={styles.metaBadge}>
-            <Text style={styles.metaBadgeText}>{modeActionBadge}</Text>
-          </View>
-        </View>
-
-        {showFullPath ? (
-          <Text selectable style={styles.subPathText}>
-            {t('resolvedPathLabel')}: {request.resolvedPath}
-          </Text>
         ) : null}
-
-        {request.symlinkTarget ? (
-          <Text selectable style={styles.subPathText}>
-            {t('symlinkLabel')} {request.symlinkTarget}
-          </Text>
-        ) : null}
-
-        <Text style={styles.reasonText}>{request.reason}</Text>
-
-        <View style={styles.bypassRow}>
-          <Icon name="ShieldCheck" size={13} color={theme.colors.statusSuccess} />
-          <Text style={styles.bypassText}>{t('bypassNotice')}</Text>
-        </View>
       </View>
 
-      {hasAlerts ? (
-        <View style={styles.alertsGroup}>
-          {request.outsideWorkspace ? (
-            <View style={styles.dangerBanner}>
-              <Icon name="AlertTriangle" size={14} color={theme.colors.statusDanger} />
-              <Text style={styles.dangerText}>{t('warnOutsideWorkspace')}</Text>
-            </View>
-          ) : null}
-
-          {request.sensitivePathKind ? (
-            <View style={styles.dangerBanner}>
-              <Icon name="AlertTriangle" size={14} color={theme.colors.statusDanger} />
-              <Text style={styles.dangerText}>
-                {t(sensitiveWarningKey(request.sensitivePathKind))}
-              </Text>
-            </View>
-          ) : null}
-
-          {request.gitWarning === 'tracked' ? (
-            <View style={styles.dangerBanner}>
-              <Icon name="AlertTriangle" size={14} color={theme.colors.statusDanger} />
-              <Text style={styles.dangerText}>{t('warnGitTracked')}</Text>
-            </View>
-          ) : null}
-
-          {request.willOverwrite ? (
-            <View style={styles.warningBanner}>
-              <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
-              <Text style={styles.warningText}>{t('warnOverwrite')}</Text>
-            </View>
-          ) : null}
-
-          {request.gitWarning === 'not-ignored' ? (
-            <View style={styles.subtleWarnRow}>
-              <Icon name="AlertTriangle" size={13} color={theme.colors.statusWarning} />
-              <Text style={styles.warningText}>{t('warnGitNotIgnored')}</Text>
-            </View>
-          ) : null}
-        </View>
-      ) : null}
-
-      <View style={styles.fieldsList}>
-        {request.fields.map((field) => {
-          const isOptional = field.required === false;
-          const isRevealed = Boolean(revealed[field.id]);
-          const value = values[field.id] ?? '';
-          const err = fieldErrors[field.id];
-          const preview = request.previewEntries.find((e) => e.fieldId === field.id);
-          const showKeyTag =
-            preview &&
-            request.mode !== 'raw' &&
-            preview.key !== field.label &&
-            preview.key !== '(file content)';
-          const actionHint = preview ? t(previewActionKey(preview.action)) : null;
-
-          const actionTagText = isOptional
-            ? t('fieldOptional')
-            : request.mode === 'dotenv' || request.mode === 'json'
-              ? (actionHint ?? '')
-              : '';
-
-          return (
-            <View key={field.id} style={styles.fieldGroup}>
-              <View style={styles.fieldHeader}>
-                <View style={styles.fieldTitleRow}>
-                  <Text style={styles.fieldLabel}>{field.label}</Text>
-                  {showKeyTag ? <Text style={styles.fieldKeyTag}>{preview.key}</Text> : null}
-                </View>
-                {actionTagText ? <Text style={styles.fieldActionTag}>{actionTagText}</Text> : null}
-              </View>
-
-              {field.description ? (
-                <Text style={styles.fieldDescription}>{field.description}</Text>
-              ) : null}
-
-              {field.multiline ? (
-                <TextInput
-                  accessibilityLabel={field.label}
-                  value={value}
-                  onChangeText={(next) => {
-                    setValues((prev) => ({ ...prev, [field.id]: next }));
-                    if (err) setFieldErrors((prev) => ({ ...prev, [field.id]: '' }));
-                  }}
-                  placeholder={field.placeholder ?? t('fieldMultilineHint')}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  multiline
-                  editable={!busy}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  spellCheck={false}
-                  style={{
-                    ...styles.multilineInput,
-                    borderColor: err ? theme.colors.statusDanger : theme.colors.border,
-                  }}
-                />
-              ) : (
-                <View style={styles.inputRow}>
-                  <TextInput
-                    accessibilityLabel={field.label}
-                    value={value}
-                    onChangeText={(next) => {
-                      setValues((prev) => ({ ...prev, [field.id]: next }));
-                      if (err) setFieldErrors((prev) => ({ ...prev, [field.id]: '' }));
-                    }}
-                    placeholder={field.placeholder}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    secureTextEntry={!isRevealed}
-                    editable={!busy}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    spellCheck={false}
-                    style={{
-                      ...styles.input,
-                      borderColor: err ? theme.colors.statusDanger : theme.colors.border,
-                    }}
-                  />
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={isRevealed ? t('fieldHide') : t('fieldShow')}
-                    onPress={() =>
-                      setRevealed((prev) => ({ ...prev, [field.id]: !prev[field.id] }))
-                    }
-                    style={styles.revealBtn}
-                  >
-                    <Icon
-                      name={isRevealed ? 'EyeOff' : 'Eye'}
-                      size={15}
-                      color={theme.colors.foregroundMuted}
-                    />
-                  </Pressable>
-                </View>
-              )}
-
-              {err ? <Text style={styles.errorText}>{err}</Text> : null}
-            </View>
-          );
-        })}
-      </View>
+      {request.fields.map((field) => (
+        <SecretField
+          key={field.id}
+          field={field}
+          layout={layout}
+          theme={theme}
+          showAction={
+            request.fileExists &&
+            (request.fields.length > 1 || request.previewEntries[0]?.action === 'add')
+          }
+          preview={
+            request.mode === 'raw'
+              ? undefined
+              : request.previewEntries.find((e) => e.fieldId === field.id)
+          }
+          value={values[field.id] ?? ''}
+          disabled={busy || expired}
+          onChange={(value) => {
+            setValues((previous) => ({ ...previous, [field.id]: value }));
+            setFormError(null);
+          }}
+        />
+      ))}
 
       {request.templatePreview !== null ? (
         <View style={{ gap: 6 }}>
           <Pressable
             accessibilityRole="button"
-            onPress={() => setShowTemplate((v) => !v)}
-            style={styles.templateToggle}
+            accessibilityState={{ expanded: showTemplate }}
+            onPress={() => setShowTemplate(!showTemplate)}
+            style={{ ...row, minHeight: layout.compact ? 36 : 24 }}
           >
             <Icon
               name={showTemplate ? 'ChevronDown' : 'ChevronRight'}
               size={14}
-              color={theme.colors.foregroundMuted}
+              color={c.foregroundMuted}
             />
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: '500' }}>
-              {showTemplate ? t('previewHideTemplate') : t('previewShowTemplate')}
+            <Text style={{ ...muted, fontWeight: '500' }}>
+              {t(showTemplate ? 'previewHideTemplate' : 'previewShowTemplate')}
             </Text>
           </Pressable>
           {showTemplate ? (
-            <View style={styles.templateBox}>
-              <Text selectable style={styles.templateText}>
-                {request.templatePreview}
-              </Text>
-            </View>
+            <Text
+              selectable
+              style={{
+                backgroundColor: c.surface0,
+                padding: 10,
+                borderRadius: 8,
+                color: c.foreground,
+                fontFamily: mono,
+                fontSize: font.code,
+              }}
+            >
+              {request.templatePreview}
+            </Text>
           ) : null}
         </View>
       ) : null}
 
-      {needsRiskConfirm ? (
+      {needsConfirm ? (
         <Pressable
           accessibilityRole="checkbox"
           accessibilityState={{ checked: confirmRisk }}
-          onPress={() => {
-            if (!busy) {
-              setConfirmRisk((prev) => !prev);
-              setFormError(null);
-            }
-          }}
-          style={styles.checkboxRow}
+          disabled={busy || expired}
+          onPress={() => setConfirmRisk(!confirmRisk)}
+          style={{ ...row, minHeight: height, gap: 9 }}
         >
           <View
             style={{
-              ...styles.checkboxBox,
-              borderColor: confirmRisk ? theme.colors.accent : theme.colors.foregroundMuted,
-              backgroundColor: confirmRisk ? theme.colors.accent : 'transparent',
+              width: 18,
+              height: 18,
+              borderRadius: 5,
+              borderWidth: 1,
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderColor: confirmRisk ? c.accent : c.foregroundMuted,
+              backgroundColor: confirmRisk ? c.accent : c.surface0,
             }}
           >
-            {confirmRisk ? (
-              <Icon name="Check" size={13} color={theme.colors.accentForeground} />
-            ) : null}
+            {confirmRisk ? <Icon name="Check" size={13} color={c.accentForeground} /> : null}
           </View>
-          <Text style={styles.checkboxLabel}>{t('confirmRiskCheckbox')}</Text>
+          <Text style={{ flex: 1, color: c.foreground, fontSize: font.base }}>
+            {t('confirmRiskCheckbox')}
+          </Text>
         </Pressable>
       ) : null}
-
       {formError ? (
-        <Text accessibilityLiveRegion="polite" style={styles.errorText}>
+        <Text accessibilityLiveRegion="polite" style={{ ...muted, color: c.statusDanger }}>
           {formError}
         </Text>
       ) : null}
 
-      <View style={styles.footer}>
-        <View style={styles.countdownRow}>
-          <Icon name="Clock" size={13} color={theme.colors.foregroundMuted} />
-          <Text style={styles.countdownText}>
-            {t('countdown', { remaining: formatCountdown(request.expiresAt, now) })}
-          </Text>
-        </View>
-
-        <View style={styles.actionRow}>
-          <Pressable
-            accessibilityRole="button"
-            disabled={busy}
-            onPress={() => void handleDecline()}
+      <View style={{ ...row, flexWrap: 'wrap', gap: 8, justifyContent: 'space-between' }}>
+        <View style={row}>
+          <Icon name="Clock" size={13} color={c.foregroundMuted} />
+          <Text
             style={{
-              ...styles.declineBtn,
-              opacity: busy ? 0.5 : 1,
+              ...muted,
+              color: expiresAt - now <= 30000 ? c.statusDanger : c.foregroundMuted,
+              fontVariant: ['tabular-nums'],
             }}
           >
-            <Text style={styles.declineBtnText}>
-              {declining ? t('decliningButton') : t('declineButton')}
+            {expired
+              ? t('timelineExpired')
+              : t('countdown', { remaining: formatCountdown(expiresAt, now) })}
+          </Text>
+        </View>
+        <View style={{ ...row, marginLeft: 'auto' }}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={busy || expired}
+            onPress={() => void handleAction('decline')}
+            style={({ pressed }) => ({
+              minHeight: height,
+              paddingHorizontal: 10,
+              justifyContent: 'center',
+              opacity: busy || expired || pressed ? 0.5 : 1,
+            })}
+          >
+            <Text style={{ color: c.foreground, fontSize: font.base }}>
+              {t(pending === 'decline' ? 'decliningButton' : 'declineButton')}
             </Text>
           </Pressable>
-
           <Pressable
             accessibilityRole="button"
             disabled={!canSubmit}
-            onPress={() => void handleSubmit()}
-            style={{
-              ...styles.submitBtn,
-              opacity: canSubmit ? 1 : 0.45,
-            }}
+            onPress={() => void handleAction('write')}
+            style={({ pressed }) => ({
+              ...row,
+              minHeight: height,
+              paddingHorizontal: 14,
+              borderRadius: 8,
+              justifyContent: 'center',
+              backgroundColor: c.accent,
+              opacity: !canSubmit ? 0.45 : pressed ? 0.8 : 1,
+            })}
           >
-            <Icon name="Lock" size={13} color={theme.colors.accentForeground} />
-            <Text style={styles.submitBtnText}>
-              {submitting ? t('submittingButton') : t('submitButton')}
+            <Icon name="Lock" size={14} color={c.accentForeground} />
+            <Text style={{ color: c.accentForeground, fontWeight: '600', fontSize: font.base }}>
+              {t(pending === 'write' ? 'submittingButton' : 'submitButton')}
             </Text>
           </Pressable>
         </View>
@@ -796,12 +522,10 @@ export function SecureWriteForm({
   );
 }
 
-export interface SecureWriteModalHostProps {
+interface ModalHostProps extends PluginHostProps {
   store: SecureWriteClientStore;
   kind: Exclude<ModalHostKind, 'screen'>;
   agentId?: string;
-  theme: PluginHostProps['theme'];
-  layout: PluginHostProps['layout'];
 }
 
 export function SecureWriteModalHost({
@@ -810,48 +534,33 @@ export function SecureWriteModalHost({
   agentId,
   theme,
   layout,
-}: SecureWriteModalHostProps) {
+  host,
+}: ModalHostProps) {
   const { t } = useTranslation(messages);
-  const hostIdRef = useRef<string | null>(null);
-  if (hostIdRef.current === null) {
-    hostIdRef.current = store.allocateHostId(kind);
-  }
-  const hostId = hostIdRef.current;
-
+  const [hostId] = useState(() => store.allocateHostId(kind));
   useEffect(() => store.registerHost(kind, agentId, hostId), [store, kind, agentId, hostId]);
-
   const snap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-
-  if (snap.winningHostId !== hostId || !snap.activeModalRequestId) {
-    return null;
-  }
-
-  const request = snap.requests.find((r) => r.requestId === snap.activeModalRequestId);
+  if (snap.winningHostId !== hostId || !snap.activeModalRequestId) return null;
+  const request = store.getRequest(snap.activeModalRequestId);
   if (!request) return null;
 
   return (
     <Modal
       title={t('modalTitle')}
-      icon={<Icon name="ShieldCheck" size={18} color={theme.colors.accent} />}
+      icon={<Icon name="ShieldCheck" size={18} color={theme.colors.foreground} />}
       open
       onOpenChange={(open) => {
-        if (!open) {
-          store.dismissModal(request.requestId);
-        }
+        if (!open) store.dismissModal(request.requestId);
       }}
     >
-      <Modal.Content
-        contentContainerStyle={{
-          padding: layout.compact ? 16 : 24,
-          gap: 14,
-        }}
-      >
+      <Modal.Content contentContainerStyle={{ padding: layout.compact ? 16 : 20 }}>
         <SecureWriteForm
           key={request.requestId}
           request={request}
+          store={store}
           theme={theme}
           layout={layout}
-          inModal
+          host={host}
         />
       </Modal.Content>
     </Modal>

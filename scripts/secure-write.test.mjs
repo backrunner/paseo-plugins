@@ -280,7 +280,9 @@ test('secure-write compiled server + client end-to-end bypass flow writes secret
         subscribe: () => () => {},
       });
 
+      let rpcOverride;
       const invokeRpc = async (contract, input) => {
+        if (rpcOverride) return rpcOverride(contract, input);
         if (contract.name.startsWith('settings.')) {
           return { status: 'ready', revision: 'rev-1', values: settingsValues };
         }
@@ -475,7 +477,14 @@ test('secure-write compiled server + client end-to-end bypass flow writes secret
           mode: 'template',
           reason: 'Configure GitHub token for release workflow',
           template: 'github:\n  token: "{{GH_TOKEN}}"\n',
-          fields: [{ id: 'GH_TOKEN', label: 'GitHub Token', placeholder: 'ghp_...' }],
+          fields: [
+            {
+              id: 'GH_TOKEN',
+              label: 'GitHub Token',
+              placeholder: 'ghp_...',
+              description: 'Create a token in settings.',
+            },
+          ],
         }),
         {
           agent: {
@@ -528,6 +537,34 @@ test('secure-write compiled server + client end-to-end bypass flow writes secret
         'No uninterpolated translation placeholders may remain',
       );
 
+      const button = (label) =>
+        renderer.root
+          .findAllByType(mockRN.Pressable)
+          .find(
+            (b) =>
+              b.props.accessibilityLabel === label ||
+              b.findAllByType(mockRN.Text).some((t) => t.props.children === label),
+          );
+      const shows = (text) =>
+        renderer.root.findAllByType(mockRN.Text).some((node) => node.props.children === text);
+      const press = async (label) => {
+        const target = button(label);
+        assert.ok(target, label);
+        assert.ok(!target.props.disabled, label);
+        await act(async () => {
+          target.props.onPress();
+          await new Promise((r) => setTimeout(r, 5));
+        });
+      };
+      const template = 'github:\n  token: "{{GH_TOKEN}}"\n';
+      assert.ok(!shows(template));
+      assert.ok(!shows('Create a token in settings.'));
+      await press('查看模板');
+      assert.ok(shows(template));
+      await press('收起模板');
+      await press('查看GitHub Token的说明');
+      assert.ok(shows('Create a token in settings.'));
+      assert.ok(button('安全写入').props.disabled);
       // User types secret into masked TextInput and clicks "安全写入"
       const inputs = renderer.root.findAllByType(mockUi.TextInput);
       assert.equal(inputs.length, 1);
@@ -537,6 +574,25 @@ test('secure-write compiled server + client end-to-end bypass flow writes secret
         inputs[0].props.onChangeText(secretVal);
       });
 
+      await press('显示密钥');
+      assert.equal(inputs[0].props.secureTextEntry, false);
+      await press('隐藏密钥');
+      assert.equal(inputs[0].props.secureTextEntry, true);
+      rpcOverride = () => {
+        throw new Error('Transport echoed ' + secretVal);
+      };
+      await press('安全写入');
+      assert.ok(shows('无法确认操作结果，请检查主机连接。'));
+      assert.ok(
+        !renderer.root
+          .findAllByType(mockRN.Text)
+          .some((n) => String(n.props.children).includes(secretVal)),
+      );
+      rpcOverride = () => ({ ok: false, status: 'busy' });
+      await press('拒绝');
+      assert.equal(toasts.length, 0);
+      assert.ok(shows('文件正在写入，请稍后重试。'));
+      rpcOverride = undefined;
       const buttons = renderer.root.findAllByType(mockRN.Pressable);
       const submitBtn = buttons.find((b) =>
         b.findAllByType(mockRN.Text).some((t) => t.props.children === '安全写入'),
@@ -554,7 +610,7 @@ test('secure-write compiled server + client end-to-end bypass flow writes secret
       assert.equal(JSON.stringify(timelineItems).includes(secretVal), false);
       assert.equal(JSON.stringify(notifications).includes(secretVal), false);
       assert.equal(JSON.stringify(toasts).includes(secretVal), false);
-      assert.equal(toasts[0]?.msg, '已安全写入 config/service.yaml（未透出给 Agent）');
+      assert.equal(toasts[0]?.msg, '已写入 config/service.yaml');
 
       // File on disk has the exact secret substituted cleanly
       const writtenYaml = await readFile(path.join(workspace, 'config/service.yaml'), 'utf8');
@@ -564,6 +620,54 @@ test('secure-write compiled server + client end-to-end bypass flow writes secret
       assert.equal(renderer.root.findAllByType(ModalStub).length, 0);
       assert.equal(registered.pills.size, 0);
       assert.equal(timelineItems[1].item.data.status, 'written');
+
+      // A multiline value exists in an editor only after explicit reveal. Closing
+      // the modal clears the draft and keeps the request available for decline.
+      const second = tool.execute(
+        tool.input.parse({
+          path: 'cert.pem',
+          mode: 'raw',
+          reason: 'Fixture',
+          fields: [{ id: 'pem', label: 'Certificate', multiline: true, required: false }],
+        }),
+        {
+          agent: {
+            id: 'agent-1',
+            workspaceId: 'ws-1',
+            provider: 'codex',
+            cwd: workspace,
+            title: 'Setup Agent',
+            background: false,
+            parentAgentId: null,
+            metadata: {},
+          },
+          paseo: mockPaseo,
+          signal: toolAc.signal,
+        },
+      );
+      for (let i = 0; i < 40 && !button('以明文编辑多行内容'); i++) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      }
+      assert.equal(renderer.root.findAllByType(mockUi.TextInput).length, 0);
+      assert.ok(button('安全写入').props.disabled);
+      await press('以明文编辑多行内容');
+      const editor = renderer.root.findByType(mockUi.TextInput);
+      assert.ok(editor.props.multiline);
+      await act(async () => {
+        editor.props.onChangeText('test\ndata');
+        editor.props.onBlur();
+      });
+      assert.equal(renderer.root.findAllByType(mockUi.TextInput).length, 0);
+      assert.ok(!button('安全写入').props.disabled);
+      await act(async () => renderer.root.findByType(ModalStub).props.onOpenChange(false));
+      await act(async () => renderer.root.findByType(mockUi.SidebarRow).props.onPress());
+      assert.ok(button('安全写入').props.disabled);
+      await press('拒绝');
+      assert.equal((await second).structuredContent.status, 'cancelled');
+      assert.equal(toasts.at(-1).msg, '已拒绝请求');
+      assert.equal(registered.pills.size, 0);
 
       // Verify compact mobile layout avoids Yoga column flex:1 collapse and stacks footer/header cleanly
       const TimelineComp = registered.timelineRenderers[0].Component;
@@ -594,6 +698,13 @@ test('secure-write compiled server + client end-to-end bypass flow writes secret
           }),
         );
       });
+      assert.deepEqual(
+        compactTimelineRenderer.root
+          .findAllByType(mockRN.Pressable)
+          .map((b) => b.props.accessibilityLabel),
+        ['写入项'],
+        'A stale timeline item only allows inspecting the targets',
+      );
       const columnRows = compactTimelineRenderer.root
         .findAllByType(mockRN.View)
         .filter((v) => v.props.style?.flexDirection === 'column');

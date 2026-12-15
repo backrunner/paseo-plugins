@@ -8,12 +8,12 @@ import {
 } from '@getpaseo/plugin/client/ui';
 import { Text, View } from 'react-native';
 import {
-  DEFAULT_CONFIG,
   secureWriteSettings,
   type NewFileMode,
   type PathPolicy,
   type SecureWriteConfig,
 } from '../shared/contracts';
+import { typography } from './typography';
 import { messages } from './messages';
 import type { SecureWriteClientStore } from './store';
 
@@ -26,23 +26,24 @@ export function createSettingsScreen(store: SecureWriteClientStore) {
     if (settings.status === 'loading') {
       return (
         <View style={{ padding: 16 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: typography(theme).base }}>
             {t('settingsLoading')}
           </Text>
         </View>
       );
     }
 
-    if (settings.status === 'error') {
+    if (settings.status === 'error' || settings.status === 'invalid') {
       return (
         <View style={{ padding: 16 }}>
-          <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>{settings.error}</Text>
+          <Text style={{ color: theme.colors.statusDanger, fontSize: typography(theme).base }}>
+            {settings.error}
+          </Text>
         </View>
       );
     }
 
-    const current: SecureWriteConfig =
-      settings.status === 'ready' ? settings.values : DEFAULT_CONFIG;
+    const current = settings.values;
     const revision = settings.revision;
 
     const patch = async (partial: Partial<SecureWriteConfig>) => {
@@ -51,7 +52,7 @@ export function createSettingsScreen(store: SecureWriteClientStore) {
       if (ok) {
         store.setAutoPopup(next.autoPopup);
       } else {
-        toast.error(settings.saveError ?? t('settingsSaveError'));
+        toast.error(t('settingsSaveError'));
       }
     };
 
@@ -63,7 +64,6 @@ export function createSettingsScreen(store: SecureWriteClientStore) {
       <>
         <SettingsSelect<PathPolicy>
           label={t('settingsPathPolicyLabel')}
-          hint={t('settingsPathPolicyHint')}
           value={current.pathPolicy}
           disabled={settings.saving}
           options={[
@@ -74,7 +74,6 @@ export function createSettingsScreen(store: SecureWriteClientStore) {
         />
         <SettingsSelect<NewFileMode>
           label={t('settingsFileModeLabel')}
-          hint={t('settingsFileModeHint')}
           value={current.newFileMode}
           disabled={settings.saving}
           options={[
@@ -90,28 +89,24 @@ export function createSettingsScreen(store: SecureWriteClientStore) {
       <>
         <SettingsSwitch
           label={t('settingsAutoPopupLabel')}
-          hint={t('settingsAutoPopupHint')}
           value={current.autoPopup}
           disabled={settings.saving}
           onValueChange={(value) => void patch({ autoPopup: value })}
         />
         <SettingsSwitch
           label={t('settingsNotifyLabel')}
-          hint={t('settingsNotifyHint')}
           value={current.notifyOnRequest}
           disabled={settings.saving}
           onValueChange={(value) => void patch({ notifyOnRequest: value })}
         />
         <SettingsSwitch
           label={t('settingsBackgroundLabel')}
-          hint={t('settingsBackgroundHint')}
           value={current.allowBackgroundAgents}
           disabled={settings.saving}
           onValueChange={(value) => void patch({ allowBackgroundAgents: value })}
         />
         <SettingsSelect<string>
           label={t('settingsTimeoutLabel')}
-          hint={t('settingsTimeoutHint')}
           value={timeoutValue}
           disabled={settings.saving}
           options={[
@@ -141,12 +136,6 @@ export function createSettingsScreen(store: SecureWriteClientStore) {
             behaviorControls
           )}
         </SettingsSection>
-
-        {settings.saveError ? (
-          <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
-            {settings.saveError}
-          </Text>
-        ) : null}
       </View>
     );
   };

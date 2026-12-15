@@ -66,9 +66,12 @@ test('SecureWriteClientStore modal coordinator elects exactly one host by priori
   const unregSidebar = store.registerHost('sidebar', undefined, sidebarId);
   assert.equal(store.getSnapshot().winningHostId, sidebarId);
 
-  // Matching timeline host wins over sidebar
+  // A late timeline must not steal the modal and discard the partially entered secret.
   const timelineMatchId = store.allocateHostId('timeline');
   const unregMatch = store.registerHost('timeline', 'agent-1', timelineMatchId);
+  assert.equal(store.getSnapshot().winningHostId, sidebarId);
+  store.dismissModal();
+  store.openModal('req-1');
   assert.equal(store.getSnapshot().winningHostId, timelineMatchId);
 
   // Non-matching timeline host does NOT beat matching timeline host

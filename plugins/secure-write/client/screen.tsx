@@ -2,12 +2,13 @@ import { useTranslation, type PluginScreenProps } from '@getpaseo/plugin/client'
 import { Icon, ScrollView } from '@getpaseo/plugin/client/ui';
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { Pressable, Text, View, type TextStyle, type ViewStyle } from 'react-native';
+import { typography } from './typography';
 import { messages } from './messages';
 import { SecureWriteForm } from './modal';
 import type { SecureWriteClientStore } from './store';
 
 export function createPromptScreen(store: SecureWriteClientStore) {
-  return function SecureWritePromptScreen({ theme, layout, params }: PluginScreenProps) {
+  return function SecureWritePromptScreen({ theme, layout, params, host }: PluginScreenProps) {
     const { t } = useTranslation(messages);
     const snap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
     const [selectedId, setSelectedId] = useState<string | null>(params.requestId ?? null);
@@ -24,8 +25,10 @@ export function createPromptScreen(store: SecureWriteClientStore) {
     const activeRequest =
       snap.requests.find((r) => r.requestId === selectedId) ?? snap.requests[0] ?? null;
 
+    const tabNames = snap.requests.map((req) => req.displayPath.split(/[\\/]/).pop());
     const styles = useMemo(() => {
       const c = theme.colors;
+      const font = typography(theme);
       return {
         screen: {
           flex: 1,
@@ -37,38 +40,28 @@ export function createPromptScreen(store: SecureWriteClientStore) {
         } satisfies ViewStyle,
         column: {
           gap: 16,
-          maxWidth: 720,
+          maxWidth: 560,
           width: '100%',
           alignSelf: 'center',
         } satisfies ViewStyle,
         emptyCard: {
-          padding: 24,
-          borderRadius: 12,
-          backgroundColor: c.surface1,
-          borderWidth: 1,
-          borderColor: c.border,
+          paddingVertical: 36,
           alignItems: 'center',
           gap: 10,
         } satisfies ViewStyle,
         emptyTitle: {
           color: c.foreground,
-          fontSize: 16,
+          fontSize: font.base,
           fontWeight: '600',
-          textAlign: 'center',
-        } satisfies TextStyle,
-        emptyBody: {
-          color: c.foregroundMuted,
-          fontSize: 13,
-          lineHeight: 20,
           textAlign: 'center',
         } satisfies TextStyle,
         tabRow: {
           flexDirection: 'row',
           flexWrap: 'wrap',
-          gap: 8,
+          gap: 6,
         } satisfies ViewStyle,
         tabChip: {
-          paddingHorizontal: 10,
+          paddingHorizontal: 9,
           paddingVertical: layout.compact ? 8 : 6,
           minHeight: layout.compact ? 36 : 30,
           maxWidth: '100%',
@@ -77,13 +70,8 @@ export function createPromptScreen(store: SecureWriteClientStore) {
           borderWidth: 1,
         } satisfies ViewStyle,
         tabChipText: {
-          fontSize: 12,
-          fontWeight: '600',
-        } satisfies TextStyle,
-        countLabel: {
-          color: c.foregroundMuted,
-          fontSize: 12,
-          fontWeight: '600',
+          fontSize: font.small,
+          fontWeight: '500',
         } satisfies TextStyle,
       };
     }, [theme, layout.compact]);
@@ -100,50 +88,50 @@ export function createPromptScreen(store: SecureWriteClientStore) {
               <View style={styles.emptyCard}>
                 <Icon name="ShieldCheck" size={28} color={theme.colors.foregroundMuted} />
                 <Text style={styles.emptyTitle}>{t('screenEmptyTitle')}</Text>
-                <Text style={styles.emptyBody}>{t('screenEmptyBody')}</Text>
               </View>
             ) : (
               <>
                 {snap.requests.length > 1 ? (
-                  <View style={{ gap: 8 }}>
-                    <Text style={styles.countLabel}>
-                      {t('screenPendingCount', { count: snap.requests.length })}
-                    </Text>
-                    <View style={styles.tabRow}>
-                      {snap.requests.map((req) => {
-                        const active = req.requestId === activeRequest.requestId;
-                        return (
-                          <Pressable
-                            key={req.requestId}
-                            accessibilityRole="button"
-                            onPress={() => setSelectedId(req.requestId)}
+                  <View style={styles.tabRow}>
+                    {snap.requests.map((req, index) => {
+                      const name = tabNames[index];
+                      const duplicate = tabNames.indexOf(name) !== tabNames.lastIndexOf(name);
+                      const active = req.requestId === activeRequest.requestId;
+                      return (
+                        <Pressable
+                          key={req.requestId}
+                          accessibilityRole="button"
+                          accessibilityLabel={`${req.agentTitle || req.agentProvider} · ${req.displayPath}`}
+                          accessibilityState={{ selected: active }}
+                          onPress={() => setSelectedId(req.requestId)}
+                          style={{
+                            ...styles.tabChip,
+                            backgroundColor: active ? theme.colors.surface1 : theme.colors.surface0,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
                             style={{
-                              ...styles.tabChip,
-                              backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
-                              borderColor: active ? theme.colors.accent : theme.colors.border,
+                              ...styles.tabChipText,
+                              color: active
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
                             }}
                           >
-                            <Text
-                              numberOfLines={1}
-                              style={{
-                                ...styles.tabChipText,
-                                color: active
-                                  ? theme.colors.accentForeground
-                                  : theme.colors.foreground,
-                              }}
-                            >
-                              {req.displayPath}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
+                            {duplicate ? `${index + 1} · ${name}` : name}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
                   </View>
                 ) : null}
 
                 <SecureWriteForm
                   key={activeRequest.requestId}
                   request={activeRequest}
+                  store={store}
+                  host={host}
                   theme={theme}
                   layout={layout}
                 />

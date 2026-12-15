@@ -6,13 +6,26 @@ import { SecureWriteModalHost } from './modal';
 import type { SecureWriteClientStore } from './store';
 
 export function createSidebarItem(store: SecureWriteClientStore) {
-  return function SecureWriteSidebarItem({ theme, layout }: PluginSidebarItemProps) {
+  return function SecureWriteSidebarItem({
+    theme,
+    layout,
+    host,
+    openScreen,
+  }: PluginSidebarItemProps) {
     const { t } = useTranslation(messages);
     const snap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
     const count = snap.requests.length;
 
     if (count === 0) {
-      return <SecureWriteModalHost store={store} kind="sidebar" theme={theme} layout={layout} />;
+      return (
+        <SecureWriteModalHost
+          store={store}
+          kind="sidebar"
+          host={host}
+          theme={theme}
+          layout={layout}
+        />
+      );
     }
 
     return (
@@ -23,10 +36,17 @@ export function createSidebarItem(store: SecureWriteClientStore) {
           active={snap.activeModalRequestId !== null}
           onPress={() => {
             const first = snap.requests[0];
-            if (first) store.openModal(first.requestId);
+            if (count > 1) openScreen({ screenId: 'prompt' });
+            else if (first) store.openModal(first.requestId);
           }}
         />
-        <SecureWriteModalHost store={store} kind="sidebar" theme={theme} layout={layout} />
+        <SecureWriteModalHost
+          store={store}
+          kind="sidebar"
+          host={host}
+          theme={theme}
+          layout={layout}
+        />
       </>
     );
   };

@@ -3,6 +3,7 @@ import { Icon, useToast } from '@getpaseo/plugin/client/ui';
 import { useMemo, useState, useSyncExternalStore } from 'react';
 import { Pressable, Text, View, type TextStyle, type ViewStyle } from 'react-native';
 import { listPendingRpc, rejectSecretRpc, type TimelineItemData } from '../shared/contracts';
+import { typography } from './typography';
 import { messages } from './messages';
 import { SecureWriteModalHost } from './modal';
 import type { SecureWriteClientStore } from './store';
@@ -12,6 +13,7 @@ export function createTimelineCard(store: SecureWriteClientStore) {
     agentId,
     item,
     theme,
+    host,
     layout,
   }: PluginTimelineItemProps<TimelineItemData>) {
     const { t } = useTranslation(messages);
@@ -22,20 +24,23 @@ export function createTimelineCard(store: SecureWriteClientStore) {
 
     const [declining, setDeclining] = useState(false);
     const [opening, setOpening] = useState(false);
+    const [expanded, setExpanded] = useState(false);
 
     const data = item.data;
+    const targets = data.targetKeys.filter((key) => key !== '(file content)');
     const liveRequest = snap.requests.find((r) => r.requestId === data.requestId);
-    const isPending = data.status === 'pending' || Boolean(liveRequest);
+    const isPending = data.status === 'pending' && (!snap.synced || Boolean(liveRequest));
 
     const styles = useMemo(() => {
       const c = theme.colors;
+      const font = typography(theme);
       const monoFont = layout.platform === 'ios' ? 'Menlo' : 'monospace';
-      const borderColor = isPending ? c.accent : c.border;
+      const borderColor = c.border;
 
       return {
         card: {
           paddingHorizontal: 12,
-          paddingVertical: 10,
+          paddingVertical: isPending ? 10 : 7,
           borderRadius: 10,
           backgroundColor: c.surface1,
           borderWidth: 1,
@@ -57,20 +62,15 @@ export function createTimelineCard(store: SecureWriteClientStore) {
           minWidth: 0,
         } satisfies ViewStyle,
         statusText: {
-          fontSize: 12,
+          fontSize: font.small,
           fontWeight: '600',
           color:
             data.status === 'written' ? c.statusSuccess : isPending ? c.accent : c.foregroundMuted,
         } satisfies TextStyle,
         pathText: {
           color: c.foreground,
-          fontSize: 12,
+          fontSize: font.small,
           fontFamily: monoFont,
-          flexShrink: 1,
-        } satisfies TextStyle,
-        mutedText: {
-          color: c.foregroundMuted,
-          fontSize: 12,
           flexShrink: 1,
         } satisfies TextStyle,
         actions: {
@@ -94,7 +94,7 @@ export function createTimelineCard(store: SecureWriteClientStore) {
         } satisfies ViewStyle,
         primaryBtnText: {
           color: c.accentForeground,
-          fontSize: 12,
+          fontSize: font.small,
           fontWeight: '600',
         } satisfies TextStyle,
         secondaryBtn: {
@@ -111,7 +111,7 @@ export function createTimelineCard(store: SecureWriteClientStore) {
         } satisfies ViewStyle,
         secondaryBtnText: {
           color: c.foreground,
-          fontSize: 12,
+          fontSize: font.small,
           fontWeight: '500',
         } satisfies TextStyle,
       };
@@ -136,9 +136,9 @@ export function createTimelineCard(store: SecureWriteClientStore) {
             ? t('timelineCancelled')
             : data.status === 'expired'
               ? t('timelineExpired')
-              : t('timelineAborted');
-
-    const keysDisplay = data.targetKeys.filter((k) => k !== '(file content)').join(', ');
+              : data.status === 'pending'
+                ? t('timelineEnded')
+                : t('timelineAborted');
 
     const handleOpenDialog = async () => {
       if (opening) return;
@@ -151,11 +151,10 @@ export function createTimelineCard(store: SecureWriteClientStore) {
         const res = await listPending({});
         store.applySnapshot(res.requests);
         const found = res.requests.find((r) => r.requestId === data.requestId);
-        if (found) {
-          store.openModal(found.requestId);
-        }
+        if (found) store.openModal(found.requestId);
+        else toast.show(t('requestEnded'), { variant: 'info' });
       } catch {
-        // Ignore transient errors.
+        toast.error(t('connectionError'));
       } finally {
         setOpening(false);
       }
@@ -165,10 +164,15 @@ export function createTimelineCard(store: SecureWriteClientStore) {
       if (declining) return;
       setDeclining(true);
       try {
-        await rejectSecret({ requestId: data.requestId });
-        toast.show(t('toastDeclined'), { variant: 'info' });
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : 'Could not decline');
+        const result = await rejectSecret({ requestId: data.requestId });
+        if (result.status === 'busy') {
+          toast.error(t('requestBusy'));
+          return;
+        }
+        store.removeRequest(data.requestId);
+        toast.show(t(result.ok ? 'toastDeclined' : 'requestEnded'), { variant: 'info' });
+      } catch {
+        toast.error(t('connectionError'));
       } finally {
         setDeclining(false);
       }
@@ -183,9 +187,20 @@ export function createTimelineCard(store: SecureWriteClientStore) {
             <Text selectable style={styles.pathText}>
               {data.displayPath}
             </Text>
-            {keysDisplay ? <Text style={styles.mutedText}>({keysDisplay})</Text> : null}
-            {data.status === 'written' ? (
-              <Text style={styles.mutedText}>· {t('timelineHiddenTag')}</Text>
+            {targets.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t('timelineTargets')}
+                accessibilityState={{ expanded }}
+                hitSlop={8}
+                onPress={() => setExpanded(!expanded)}
+              >
+                <Icon
+                  name={expanded ? 'ChevronUp' : 'ChevronDown'}
+                  size={15}
+                  color={theme.colors.foregroundMuted}
+                />
+              </Pressable>
             ) : null}
           </View>
 
@@ -197,7 +212,6 @@ export function createTimelineCard(store: SecureWriteClientStore) {
                 onPress={() => void handleOpenDialog()}
                 style={{ ...styles.primaryBtn, opacity: opening || declining ? 0.6 : 1 }}
               >
-                <Icon name="KeyRound" size={12} color={theme.colors.accentForeground} />
                 <Text style={styles.primaryBtnText}>{t('timelineOpenDialog')}</Text>
               </Pressable>
 
@@ -215,13 +229,22 @@ export function createTimelineCard(store: SecureWriteClientStore) {
           ) : null}
         </View>
 
-        <SecureWriteModalHost
-          store={store}
-          kind="timeline"
-          agentId={agentId}
-          theme={theme}
-          layout={layout}
-        />
+        {expanded && targets.length ? (
+          <Text selectable style={{ ...styles.pathText, color: theme.colors.foregroundMuted }}>
+            {targets.join(' · ')}
+          </Text>
+        ) : null}
+
+        {isPending ? (
+          <SecureWriteModalHost
+            store={store}
+            kind="timeline"
+            agentId={agentId}
+            host={host}
+            theme={theme}
+            layout={layout}
+          />
+        ) : null}
       </View>
     );
   };

@@ -1,7 +1,13 @@
 {
   "id": "secure-write",
   "name": "Secure Write",
-  "description": "Prompt users to securely enter API keys and secrets and write them directly to files, completely bypassing agent context.",
+  "description": "Write secrets directly to files without sharing them in chat.",
+  "translations": {
+    "zh-CN": {
+      "name": "安全写入",
+      "description": "密钥直接写入文件，不进入对话记录。"
+    }
+  },
   "requirements": {
     "paseo": ">=0.18.0"
   }

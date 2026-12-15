@@ -22,6 +22,7 @@ export interface ClientStoreSnapshot {
   autoPopup: boolean;
   winningHostId: string | null;
   revision: number;
+  synced: boolean;
 }
 
 export class SecureWriteClientStore {
@@ -34,6 +35,7 @@ export class SecureWriteClientStore {
   private readonly listeners = new Set<() => void>();
   private hostSeq = 0;
   private revision = 0;
+  private synced = false;
   private snapshot: ClientStoreSnapshot;
 
   constructor() {
@@ -48,6 +50,16 @@ export class SecureWriteClientStore {
     // If the dedicated full-page Prompt screen is mounted, do not stack a Modal over it.
     for (const host of this.hosts.values()) {
       if (host.kind === 'screen') return null;
+    }
+
+    // Keep a mounted form in place when another timeline row arrives mid-entry.
+    const mounted = this.snapshot?.winningHostId;
+    if (
+      mounted &&
+      this.snapshot.activeModalRequestId === req.requestId &&
+      this.hosts.has(mounted)
+    ) {
+      return mounted;
     }
 
     let bestTimelineMatch: RegisteredModalHost | null = null;
@@ -80,6 +92,7 @@ export class SecureWriteClientStore {
       autoPopup: this.autoPopup,
       winningHostId: this.computeWinningHostId(),
       revision: this.revision,
+      synced: this.synced,
     };
   }
 
@@ -140,7 +153,14 @@ export class SecureWriteClientStore {
     return this.snapshot.winningHostId === hostId;
   }
 
+  removeRequest(requestId: string): void {
+    if (this.getRequest(requestId)) {
+      this.applySnapshot(this.requests.filter((r) => r.requestId !== requestId));
+    }
+  }
+
   applySnapshot(nextRequests: readonly PendingRequest[]): void {
+    this.synced = true;
     const liveIds = new Set(nextRequests.map((r) => r.requestId));
 
     // Prune dismissed/seen entries for resolved requests to avoid unbounded growth.
@@ -194,6 +214,7 @@ export class SecureWriteClientStore {
   }
 
   clear(): void {
+    this.synced = false;
     this.requests = [];
     this.activeModalRequestId = null;
     this.seenIds.clear();
@@ -312,8 +333,7 @@ export function connectClientStore(
     }
   };
 
-  void syncSettings();
-  connectSubscription();
+  void syncSettings().then(connectSubscription);
 
   return () => {
     lifetime.abort();
