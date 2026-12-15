@@ -1,0 +1,12 @@
+{
+  "id": "session-git",
+  "name": "Session Git",
+  "description": "Show the current Git branch and switch local branches when agents are idle.",
+  "translations": {
+    "zh-CN": {
+      "name": "会话 Git",
+      "description": "在输入框上方显示当前分支，点击查看工作树或在 Agent 空闲时切换本地分支。"
+    }
+  },
+  "requirements": { "paseo": ">=0.21.1" }
+}

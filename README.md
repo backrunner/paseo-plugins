@@ -6,6 +6,7 @@ Paseo 社区插件 monorepo，与 Paseo 官方项目无隶属关系。已有插�
 | --- | --- | --- | --- |
 | SubscriptionEvo | 0.2.0 | 定时消息与新对话、额度恢复与临时错误续跑 | [使用与验证](docs/subscription-evo-implementation.md) |
 | Session Reference | 0.2.0 | 引用已有会话，支持输入框远程搜索、浏览器预览与按需读取历史 | [使用与安装](docs/session-reference.md) |
+| Session Git | 0.1.0 | 输入框上方显示分支名，点击查看工作树或在空闲时切换本地分支（Paseo 0.21.1+） | [插件说明](plugins/session-git/OVERVIEW.zh-CN.md) |
 | Media Preview | 0.2.0 | 在工作区文件标签页预览音频、视频与 3D 模型（支持播放与视角键盘快捷键） | [使用与安装](plugins/media-preview/README.md) |
 | Secure Write | 0.1.0 | 弹窗安全输入密钥并直接写文件，完全绕过 Agent 上下文 | [插件说明](plugins/secure-write/OVERVIEW.zh-CN.md) |
 | Agent Goal | 0.1.0 | 跨 Codex、Claude Code、Antigravity 等多提供方的现代化目标与里程碑进度追踪面板 | [插件说明](plugins/agent-goal/OVERVIEW.zh-CN.md) |
