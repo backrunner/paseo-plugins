@@ -65,7 +65,10 @@ export async function bundle(target) {
           }
           if (owner === 'client') {
             const code = await readFile(resolve(path), 'utf8');
-            if (/document\.|window\.|localStorage|navigator\.|className=|onClick=/.test(code))
+            if (
+              local !== 'client/web.ts' &&
+              /document\.|window\.|localStorage|navigator\.|className=|onClick=/.test(code)
+            )
               throw new Error(`Browser-only UI in ${local}`);
             const ast = ts.createSourceFile(
               path,

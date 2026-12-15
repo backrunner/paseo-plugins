@@ -9,9 +9,11 @@ import {
 import { WorkspaceRowBadge } from '@getpaseo/plugin/client/ui';
 import { QueuePanel } from './client/panel';
 import { AutomationSettings } from './client/settings';
+import { UsagePricingSettings } from './client/pricing-settings';
 import { useOnHostOnline } from './client/connection';
 import { registerEntries } from './client/entries';
 import { registerLaunches, useLaunchCounts } from './client/launches';
+import { registerUsage } from './client/usage-screen';
 import { messages } from './client/messages';
 import {
   clearClientState,
@@ -66,6 +68,12 @@ export default function contribute(client: PluginClientContext) {
     title: messages.message('automation'),
     icon: 'SlidersHorizontal',
     Component: AutomationSettings,
+  });
+  client.addSettingsScreen({
+    id: 'pricing',
+    title: messages.message('pricing'),
+    icon: 'Receipt',
+    Component: UsagePricingSettings,
   });
   client.addAgentPanel({
     id: 'queue',
@@ -152,7 +160,9 @@ export default function contribute(client: PluginClientContext) {
       : () => {};
   const removeEntries = registerEntries(client);
   const removeLaunches = registerLaunches(client);
+  const removeUsage = registerUsage(client);
   return () => {
+    removeUsage();
     removeLaunches();
     removeEntries();
     removeNotifications();

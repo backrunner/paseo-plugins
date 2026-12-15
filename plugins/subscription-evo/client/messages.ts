@@ -8,11 +8,13 @@ export const messages = defineTranslations({
       retry: 'Manage retries',
       later: 'Send later',
       pending: 'Queue · {{count}}',
-      automation: 'Continuation settings',
+      automation: 'Auto-resume',
       launch: 'Schedule start',
       launches: 'Scheduled conversations',
       scheduledCount: 'Scheduled · {{count}}',
       workspaceBadge: 'Evo queue & starts',
+      usage: 'Token usage',
+      pricing: 'Pricing & data',
     },
     'zh-CN': {
       queue: 'Evo 队列',
@@ -25,6 +27,8 @@ export const messages = defineTranslations({
       launches: '定时新对话',
       scheduledCount: '定时新对话 · {{count}}',
       workspaceBadge: 'Evo 定时与队列',
+      usage: 'Token 用量',
+      pricing: '单价与数据',
     },
   },
 });

@@ -87,6 +87,7 @@ async function clientFixture({
   composer,
   launches: initialLaunches,
   agents: initialAgents,
+  usageResponse,
 } = {}) {
   const translationSdk = pluginRequire('@getpaseo/plugin/client');
   const { PluginTranslationRuntime, PluginTranslationProvider } = pluginRequire(
@@ -127,6 +128,7 @@ async function clientFixture({
   let fail = false,
     request;
   const mutations = [],
+    usageRequests = [],
     copied = [],
     launchRequests = [],
     policyRequests = [],
@@ -152,6 +154,7 @@ async function clientFixture({
   };
   const state = { version: 1, revision: 0, jobs: [], policies: {}, events: [] };
   const rpc = async (contract, input) => {
+    if (contract.name.startsWith('usage.')) usageRequests.push({ name: contract.name, input });
     if (contract.name === 'launch.list') {
       if (currentViewFailure) throw new Error('Host disconnected');
       return {
@@ -200,6 +203,137 @@ async function clientFixture({
       state.policies[input.agentId] = structuredClone(input.values);
       state.revision++;
       return { ok: true };
+    }
+    if (contract.name === 'usage.summary') {
+      return {
+        connected,
+        todayTokens: 120_000,
+        todayCostUsd: 1.42,
+        maxQuotaUsedPct: 24,
+        lastUpdatedAt: Date.now(),
+      };
+    }
+    if (contract.name === 'usage.dashboard') {
+      if (currentViewFailure) throw new Error('Usage unavailable');
+      if (usageResponse) return usageResponse(input);
+      return {
+        connected,
+        period: input.period ?? 'day',
+        offset: input.offset ?? 0,
+        rangeLabel: '2026-12-15',
+        rangeStartMs: Date.now() - 86_400_000,
+        rangeEndMs: Date.now(),
+        summary: {
+          uncachedInputTokens: 20_000,
+          cachedInputTokens: 90_000,
+          outputTokens: 10_000,
+          totalTokens: 120_000,
+          costUsd: 1.42,
+          reportedCostUsd: 0.9,
+          cacheHitRate: 0.818,
+          turns: 4,
+          activeModels: 2,
+          activeProviders: 2,
+        },
+        series: [
+          {
+            key: '2026-12-15T10',
+            label: '10:00',
+            uncachedInputTokens: 20_000,
+            cachedInputTokens: 90_000,
+            outputTokens: 10_000,
+            totalTokens: 120_000,
+            costUsd: 1.42,
+            turns: 4,
+            byProvider: {
+              claude: { tokens: 80_000, costUsd: 0.9 },
+              codex: { tokens: 40_000, costUsd: 0.52 },
+            },
+          },
+        ],
+        byProvider: [
+          {
+            provider: 'claude',
+            uncachedInputTokens: 5_000,
+            cachedInputTokens: 70_000,
+            outputTokens: 5_000,
+            totalTokens: 80_000,
+            costUsd: 0.9,
+            reportedCostUsd: 0.9,
+            cacheHitRate: 0.93,
+            turns: 2,
+            sharePct: 63.4,
+          },
+        ],
+        byModel: [
+          {
+            provider: 'claude',
+            model: 'claude-opus-5-5',
+            uncachedInputTokens: 5_000,
+            cachedInputTokens: 70_000,
+            outputTokens: 5_000,
+            totalTokens: 80_000,
+            costUsd: 0.9,
+            reportedCostUsd: 0.9,
+            cacheHitRate: 0.93,
+            turns: 2,
+            sharePct: 63.4,
+          },
+        ],
+        quotas: [
+          {
+            windowKey: 'claude:acct::five_hour',
+            reportId: 'claude:acct',
+            sourceId: 'claude',
+            sourceLabel: 'Claude',
+            accountLabel: null,
+            planLabel: 'Max 5x',
+            windowId: 'five_hour',
+            windowLabel: 'Session',
+            shortLabel: '5h',
+            durationSeconds: 18_000,
+            usedPct: 24,
+            remainingPct: 76,
+            resetsAt: new Date(Date.now() + 7_200_000).toISOString(),
+            fetchedAt: Date.now(),
+            estimatedBudgetUsd: 60,
+            estimatedRemainingUsd: 45.6,
+            confidence: 'medium',
+            sampleCount: 4,
+            rejectedExternalCount: 0,
+            lastCalibratedAt: Date.now(),
+            windowStartMs: Date.now() - 10_800_000,
+            windowLocalCostUsd: 14.4,
+            windowLocalTokens: 500_000,
+            burnRateUsdPerHour: 4.8,
+            burnRatePctPerHour: 8,
+            etaToLimitMs: 34_200_000,
+            projectedPctAtReset: 40,
+            externalDriftDetected: false,
+            modelShares: [
+              {
+                provider: 'claude',
+                model: 'claude-opus-5-5',
+                tokens: 500_000,
+                costUsd: 14.4,
+                estimatedQuotaPct: 24,
+              },
+            ],
+          },
+        ],
+        availableProviders: ['claude', 'codex'],
+        availableModels: ['claude-opus-5-5', 'gpt-6.3-astra'],
+        pricingOverrides: [],
+        lastUpdatedAt: Date.now(),
+        trackingSinceMs: Date.now() - 86_400_000,
+      };
+    }
+    if (contract.name === 'usage.pricing.save') {
+      if (fail) throw new Error('Write failed');
+      return { ok: true, rules: input.rules };
+    }
+    if (contract.name === 'usage.manage') {
+      return { ok: true, exportedJson: '{}' };
     }
     if (contract.name === 'queue.counts') {
       if (countFailure) throw new Error('Host unavailable');
@@ -326,9 +460,12 @@ async function clientFixture({
       'SettingsSwitch',
       'SettingsInput',
       'SettingsSelect',
+      'SettingsAction',
+      'ExternalLink',
       'SidebarRow',
       'WorkspaceRowBadge',
       'Icon',
+      'ProviderIcon',
       'Action',
     ].map((name) => [name, primitive(name)]),
   );
@@ -349,11 +486,18 @@ async function clientFixture({
   ui.copyText = async (value) => {
     copied.push(value);
   };
-  ui.FlatList = ({ ListHeaderComponent, data = [], renderItem, keyExtractor }) =>
+  ui.FlatList = ({
+    ListHeaderComponent,
+    ListEmptyComponent,
+    data = [],
+    renderItem,
+    keyExtractor,
+  }) =>
     React.createElement(
       'FlatList',
       null,
       ListHeaderComponent,
+      data.length ? null : ListEmptyComponent,
       renderItem
         ? data.map((item, index) =>
             React.createElement(
@@ -420,6 +564,7 @@ async function clientFixture({
     openPanel() {
       openedPanels++;
     },
+    openSettings: (id) => openedSettings.push(id),
     openScreen: (value) => {
       openedScreen = value;
     },
@@ -433,15 +578,19 @@ async function clientFixture({
         ? composerItems.get('schedule-launch')
         : target === 'launch-screen'
           ? screens.get('launches')
-          : target === 'sidebar-footer'
-            ? sidebarFooterItems.get('launches')
-            : target === 'workspace-badge'
-              ? workspaceRowBadges.get('workspace-badge')
-              : target === 'settings'
-                ? settingsScreens.get('automation')
-                : target === 'panel'
-                  ? panel
-                  : pills.find((p) => p.id === target).button.behavior.Content;
+          : target === 'usage-screen'
+            ? screens.get('usage')
+            : target === 'sidebar-footer'
+              ? sidebarFooterItems.get('launches')
+              : target === 'usage-footer'
+                ? sidebarFooterItems.get('usage')
+                : target === 'workspace-badge'
+                  ? workspaceRowBadges.get('workspace-badge')
+                  : target === 'settings' || target === 'pricing'
+                    ? settingsScreens.get(target === 'settings' ? 'automation' : 'pricing')
+                    : target === 'panel'
+                      ? panel
+                      : pills.find((p) => p.id === target).button.behavior.Content;
     return React.createElement(
       query.QueryClientProvider,
       { client: queryClient },
@@ -530,6 +679,7 @@ async function clientFixture({
     pills,
     commands,
     launchRequests,
+    usageRequests,
     policyRequests,
     launches,
     agents,
@@ -1476,6 +1626,232 @@ test('disconnect and startup show calm reconnecting status instead of error or s
     f.setHostStatus('online');
     await f.reopen('queue');
     assert.ok(!texts().includes('Host disconnected, reconnecting…'));
+  } finally {
+    await f.dispose();
+  }
+});
+
+function usageTexts(f) {
+  return f.renderer.root
+    .findAllByType('Text')
+    .map((n) => [n.props.children].flat().join(''))
+    .join('\n');
+}
+
+test('usage sidebar, summary, quota disclosure and direct pricing navigation', async () => {
+  const footer = await clientFixture({ surface: 'usage-footer', locale: 'zh-CN' });
+  try {
+    const row = () => footer.renderer.root.findByType('Pressable');
+    assert.equal(row().props.accessibilityLabel, 'Token 用量');
+    assert.equal(row().props['aria-selected'], false);
+    assert.equal(row().props.style({ pressed: false }).minHeight, 28);
+    assert.equal(row().findByType('Icon').props.size, 16);
+    const texts = row().findAllByType('Text');
+    assert.deepEqual(
+      texts.map((text) => text.props.children),
+      ['Token 用量', '≈$1.42'],
+    );
+    assert.ok(texts.every((text) => text.props.style.fontSize === 12));
+    await act(async () => row().props.onPress());
+    assert.equal(footer.openedScreen()?.screenId, 'usage');
+    footer.theme.fontSize = { sm: 13 };
+    await footer.retarget('a');
+    assert.equal(row().props['aria-selected'], true);
+    assert.ok(
+      row()
+        .findAllByType('Text')
+        .every((text) => text.props.style.fontSize === 13),
+    );
+  } finally {
+    await footer.dispose();
+  }
+
+  const compact = await clientFixture({ surface: 'usage-footer', compact: true });
+  try {
+    const row = compact.renderer.root.findByType('SidebarRow');
+    assert.equal(row.props.icon, 'BarChart3');
+    assert.equal(row.props.label, 'Token usage');
+    await act(async () => row.props.onPress());
+    assert.equal(compact.openedScreen()?.screenId, 'usage');
+  } finally {
+    await compact.dispose();
+  }
+
+  const screen = await clientFixture({ surface: 'usage-screen', locale: 'zh-CN' });
+  try {
+    const texts = usageTexts(screen);
+    assert.match(texts, /当前订阅额度/);
+    assert.doesNotMatch(texts, /模式 A|估算可信度|未缓存输入/);
+    assert.match(texts, /claude-opus-5-5/);
+    assert.match(texts, /\$1\.42/);
+    const quota = screen.renderer.root
+      .findAllByType('Pressable')
+      .find((node) =>
+        node.findAllByType('Text').some((child) => String(child.props.children).endsWith('会话')),
+      );
+    await act(async () => quota.props.onPress());
+    assert.match(usageTexts(screen), /估算可信度/);
+    assert.match(usageTexts(screen), /\$45\.60 \/ \$60\.00/);
+    await screen.press('单价与数据');
+    assert.deepEqual(screen.openedSettings, ['pricing']);
+  } finally {
+    await screen.dispose();
+  }
+});
+
+test('usage ranks and percentages use the selected metric across every model, including those beyond the preview', async () => {
+  const rows = Array.from({ length: 14 }, (_, i) => ({
+    provider: 'demo',
+    model: 'test-' + i,
+    totalTokens: i === 13 ? 700 : 100,
+    costUsd: i === 0 ? 7 : i === 13 ? 0 : 1,
+    cachedInputTokens: 0,
+    uncachedInputTokens: 100,
+    outputTokens: 0,
+    turns: 1,
+    cacheHitRate: 0,
+    reportedCostUsd: 0,
+    unpricedTokens: i === 13 ? 700 : 0,
+  }));
+  const f = await clientFixture({
+    surface: 'usage-screen',
+    compact: true,
+    dark: true,
+    usageResponse: () => ({
+      connected: true,
+      rangeLabel: '2026-12-16',
+      summary: { totalTokens: 2000, costUsd: 19, unpricedTokens: 700, turns: 14, cacheHitRate: 0 },
+      series: [],
+      byModel: rows,
+      quotas: [],
+      availableProviders: ['demo'],
+      availableModels: rows.map((r) => r.model),
+    }),
+  });
+  try {
+    assert.match(usageTexts(f), /test-13\n700\n35%/);
+    assert.doesNotMatch(usageTexts(f), /test-12\n/);
+    await f.press('Cost');
+    assert.match(usageTexts(f), /test-0\n\$7\.00\n36\.8%/);
+    const expand = f.renderer.root
+      .findAllByType('Pressable')
+      .find((node) =>
+        node.findAllByType('Text').some((child) => child.props.children === 'Show all 14 models'),
+      );
+    await act(async () => expand.props.onPress());
+    assert.match(usageTexts(f), /test-13\nUnpriced\n—/);
+    await f.press('Filter');
+    const selectors = () => f.renderer.root.findAllByType('SettingsSelect');
+    assert.equal(selectors()[1].props.options.length, 15);
+    await act(async () => selectors()[1].props.onValueChange('test-13'));
+    assert.equal(f.usageRequests.at(-1).input.model, 'test-13');
+    await act(async () => selectors()[0].props.onValueChange('demo'));
+    assert.equal(f.usageRequests.at(-1).input.model, undefined);
+    assert.equal(f.usageRequests.at(-1).input.provider, 'demo');
+    await f.press('Clear filters');
+    await f.press('Previous period');
+    assert.equal(f.usageRequests.at(-1).input.offset, -1);
+    await f.press('Week');
+    assert.equal(f.usageRequests.at(-1).input.offset, 0);
+    assert.equal(f.usageRequests.at(-1).input.period, 'week');
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('usage shows a single recovery action on failure and opens host setup if disconnected', async () => {
+  const f = await clientFixture({
+    surface: 'usage-screen',
+    viewFailure: true,
+    connected: false,
+    usageResponse: () => ({ connected: false, rangeLabel: '', byModel: [], quotas: [] }),
+  });
+  try {
+    assert.match(usageTexts(f), /Couldn’t load usage/);
+    f.setViewFailure(false);
+    await f.press('Retry');
+    assert.doesNotMatch(usageTexts(f), /No usage|No quota reports/);
+    await f.press('Connect to host');
+    assert.equal(f.openedScreen().screenId, 'launches');
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('built-in pricing stays collapsed, searches local prices and resets on close', async () => {
+  const f = await clientFixture({ surface: 'pricing' });
+  const open = () =>
+    act(async () =>
+      f.renderer.root
+        .findAllByType('SettingsAction')
+        .find((node) => node.props.actionLabel === 'View')
+        .props.onPress(),
+    );
+  const search = () => f.renderer.root.findByType('TextInput');
+  try {
+    assert.equal(f.renderer.root.findAllByType('FlatList').length, 0);
+    await open();
+    assert.equal(f.renderer.root.findByType('ModalContent').props.scrollable, false);
+    assert.match(
+      f.renderer.root.findByType('ExternalLink').props.href,
+      /^https:\/\/github.com\/BerriAI\/litellm\/blob\/[a-f0-9]{40}\/model_prices_and_context_window\.json$/,
+    );
+    await act(async () => search().props.onChangeText('Codex/GPT-5.4'));
+    const result = usageTexts(f);
+    assert.match(result, /OpenAI\ngpt-5\.4\n/);
+    assert.doesNotMatch(result, /GitHub Copilot|Anthropic/);
+    await act(async () => search().props.onChangeText('definitely-not-a-model'));
+    assert.match(usageTexts(f), /No matching models/);
+    await act(async () => f.renderer.root.findByType('Modal').props.onOpenChange(false));
+    assert.equal(f.renderer.root.findAllByType('TextInput').length, 0);
+    await open();
+    assert.equal(search().props.value, '');
+    assert.ok(f.usageRequests.every((r) => r.name === 'usage.dashboard'));
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('pricing validates empty amounts, preserves failed edits and confirms data changes', async () => {
+  const f = await clientFixture({ surface: 'pricing' });
+  const action = async (label) =>
+    act(async () =>
+      f.renderer.root
+        .findAllByType('SettingsAction')
+        .find((n) => n.props.actionLabel === label)
+        .props.onPress(),
+    );
+  const field = (label) =>
+    f.renderer.root.findAllByType('TextInput').find((n) => n.props.accessibilityLabel === label);
+  try {
+    assert.equal(f.renderer.root.findAllByType('TextInput').length, 0);
+    await action('Add');
+    await act(async () => field('Model keyword').props.onChangeText('demo-model'));
+    await f.press('Save');
+    assert.match(usageTexts(f), /Enter all three prices/);
+    assert.equal(f.usageRequests.filter((r) => r.name === 'usage.pricing.save').length, 0);
+    await act(async () => {
+      field('Input').props.onChangeText('1.5');
+      field('Cached').props.onChangeText('0');
+      field('Output').props.onChangeText('6');
+    });
+    f.setFail(true);
+    await f.press('Save');
+    assert.match(usageTexts(f), /Couldn’t save/);
+    assert.equal(field('Input').props.value, '1.5');
+    f.setFail(false);
+    await f.press('Save');
+    assert.equal(f.usageRequests.at(-1).input.rules[0].cachedInputPerMillion, 0);
+    await action('Edit');
+    assert.equal(field('Output').props.value, '6');
+    await f.press('Cancel');
+    for (const label of ['Reset', 'Clear']) {
+      await action(label);
+      await f.press('Cancel');
+    }
+    assert.equal(f.usageRequests.filter((r) => r.name === 'usage.manage').length, 0);
+    await action('Copy JSON');
+    assert.deepEqual(f.copied, ['{}']);
   } finally {
     await f.dispose();
   }
