@@ -28,8 +28,19 @@ test('the host accepts newer releases for all three plugins and retains the supp
   }
 });
 
-test('server bundle initializes, exposes typed RPCs, stays inert until bound, and cleans up', async () => {
-  const contribute = await evaluate('server');
+test('server bundle starts discovery without an RPC and stays inert until verified', async () => {
+  let attempts = 0;
+  const contribute = await evaluate('server', (name) => {
+    if (name !== 'node:fs/promises') return pluginRequire(name);
+    return {
+      ...pluginRequire(name),
+      // Never inspect the developer's real daemon in this offline bundle test.
+      async realpath() {
+        attempts++;
+        throw new Error('Daemon not ready');
+      },
+    };
+  });
   const handlers = new Map(),
     hooks = new Map();
   let subscribed = false;
@@ -53,9 +64,11 @@ test('server bundle initializes, exposes typed RPCs, stays inert until bound, an
     },
   });
   await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 1);
   const read = handlers.get('queue.view');
   const view = await read.handler({ agentId: 'simulation' });
   assert.equal(view.connected, false);
+  assert.equal(view.connectionStatus, 'connecting');
   assert.equal(view.state.jobs.length, 0);
   assert.ok(read.contract.output.safeParse(view).success);
   await assert.rejects(handlers.get('queue.add').handler({}), /Connect/);

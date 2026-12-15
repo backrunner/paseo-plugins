@@ -131,6 +131,110 @@ function clientFactory() {
   };
 }
 
+test('startup waits for the supervisor and reuses one verified read-only connection', async (t) => {
+  const home = await temporaryHome(t);
+  const mock = clientFactory();
+  const pid = join(home, 'paseo.pid');
+  await writeFile(pid, JSON.stringify({ listen: null, serverId: null }));
+  for (const expected of [null, 'simulation']) {
+    await assert.rejects(LocalBridge.open(home, expected, mock.factory), /not ready/);
+  }
+  const listen = '127.0.0.1:42424';
+  await writeFile(pid, JSON.stringify({ listen }));
+  await assert.rejects(LocalBridge.open(home, null, mock.factory), /identity is not ready/);
+  assert.equal(mock.clients.length, 0);
+  await writeFile(pid, JSON.stringify({ listen, serverId: 'simulation' }));
+  const bridge = await LocalBridge.open(home, null, mock.factory);
+  assert.equal(bridge.home, await realpath(home));
+  assert.equal(bridge.serverId, 'simulation');
+  await bridge.probe();
+  await bridge.snapshot('a');
+  assert.equal(mock.clients.length, 1);
+  assert.deepEqual(mock.clients[0].options.sessionPermissions, ['daemon.read', 'workspace.read']);
+  await bridge.close();
+  assert.equal(mock.closes(), 1);
+});
+
+test('startup rejects a mismatched saved binding or handshake before accessing the queue', async (t) => {
+  const home = await temporaryHome(t);
+  const mock = clientFactory();
+  await writeFile(
+    join(home, 'paseo.pid'),
+    JSON.stringify({
+      listen: '127.0.0.1:42424',
+      serverId: 'other',
+    }),
+  );
+  await assert.rejects(LocalBridge.open(home, 'simulation', mock.factory), /Wrong daemon/);
+  await writeFile(join(home, 'server-id'), 'simulation\n');
+  await assert.rejects(LocalBridge.open(home, null, mock.factory), /Wrong daemon/);
+  assert.equal(mock.clients.length, 0);
+  await writeFile(join(home, 'server-id'), 'other\n');
+  await assert.rejects(LocalBridge.open(home, null, mock.factory), /identity mismatch/);
+  assert.equal(mock.closes(), 1);
+  assert.equal(mock.sent.length, 0);
+});
+
+test('an idle reader reconnects on transport loss even without a subscription error', async (t) => {
+  const home = await temporaryHome(t);
+  const mock = clientFactory();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let disconnect!: () => void;
+  let attached!: () => void;
+  let subscribed = new Promise<void>((resolve) => {
+    attached = resolve;
+  });
+  let watchers = 0;
+  const factory: typeof createHostClient = (endpoint, options) => {
+    const client = mock.factory(endpoint, options);
+    let online = true;
+    client.getConnectionState = () => ({ status: online ? 'connected' : 'disconnected' });
+    client.subscribeConnectionStatus = (listener) => {
+      watchers++;
+      listener(client.getConnectionState());
+      disconnect = () => {
+        online = false;
+        listener({ status: 'disconnected' });
+      };
+      return () => {
+        watchers--;
+      };
+    };
+    client.observeAgents = () =>
+      ({
+        subscribe() {
+          attached();
+          return () => {};
+        },
+        async release() {},
+      }) as unknown as ReturnType<DaemonClient['observeAgents']>;
+    return client;
+  };
+  const bridge = await LocalBridge.open(home, 'simulation', factory);
+  bridge.observeAgents({ onSnapshot() {}, onUpsert() {}, onRemove() {} });
+  await subscribed;
+  subscribed = new Promise<void>((resolve) => {
+    attached = resolve;
+  });
+  disconnect();
+  assert.equal(bridge.readerDisconnected, true);
+  assert.equal(watchers, 0);
+  t.mock.timers.tick(999);
+  await assert.rejects(bridge.probe(), /reconnecting/);
+  await assert.rejects(bridge.cachedUsageList(), /reconnecting/);
+  assert.equal(mock.clients.length, 1);
+  t.mock.timers.tick(1);
+  await subscribed;
+  assert.equal(mock.clients.length, 2);
+  assert.equal(watchers, 1);
+  assert.equal(bridge.readerDisconnected, false);
+  disconnect();
+  await bridge.close();
+  t.mock.timers.tick(60000);
+  assert.equal(mock.clients.length, 2);
+  assert.equal(watchers, 0);
+});
+
 test('adapter accepts compatible releases, including newer minor and major versions', async (t) => {
   const home = await temporaryHome(t);
   const evoManifest = JSON.parse(

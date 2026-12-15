@@ -1,12 +1,8 @@
-import type {
-  PluginHandlerContext,
-  PluginServerContext,
-  PluginSettingsState,
-} from '@getpaseo/plugin/server';
+import type { PluginServerContext, PluginSettingsState } from '@getpaseo/plugin/server';
 import { join } from 'node:path';
 import * as rpc from './shared/contracts';
 import { freshState, LaunchSummary } from './shared/model';
-import { inspectBinding, LocalBridge } from './server/bridge';
+import { connectionRetryDelay, inspectBinding, LocalBridge } from './server/bridge';
 import { Store } from './server/store';
 import { Engine } from './server/engine';
 import type { Notifier } from './server/usage';
@@ -15,7 +11,9 @@ import { TelemetryCollector } from './server/telemetry';
 import { buildUsageDashboard, buildUsageSummary } from './shared/calibration';
 import { freshTelemetryState } from './shared/usage-model';
 
-type StartupFailure = { fatal: boolean; code: string; message: string };
+type ConnectionSettings = PluginSettingsState<typeof rpc.connection.schema>;
+type Binding = { home: string; serverId: string };
+type StartupFailure = { fatal: false } | { fatal: true; code: string; message: string };
 
 function classifyBindingError(cause: unknown): StartupFailure {
   const message = cause instanceof Error ? cause.message : '';
@@ -38,13 +36,13 @@ function classifyBindingError(cause: unknown): StartupFailure {
   ) {
     return { fatal: true, code: 'daemon-incompatible', message };
   }
-  return { fatal: false, code: 'connection', message };
+  return { fatal: false };
 }
 
 function classifyStoreError(cause: unknown): StartupFailure {
   const code = (cause as NodeJS.ErrnoException | undefined)?.code;
   if (code === 'ELOCKED') {
-    return { fatal: false, code: 'storage-lock', message: 'Queue storage lock is busy.' };
+    return { fatal: false };
   }
   return {
     fatal: true,
@@ -68,116 +66,119 @@ export default function contribute(server: PluginServerContext) {
   let error: string | null = null;
   let errorCode: string | null = null;
   let home = '';
-  let target: { home: string; serverId: string } | null = null;
-  let autoBound: { home: string; serverId: string } | null = null;
+  let target: Binding | null = null;
+  let autoBound: Binding | null = null;
   let hasEverConnected = false;
   let closed = false;
   let generation = 0;
   let retryAttempt = 0;
-  let lastAttemptAt = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let configuration: Promise<void> = Promise.resolve();
-  let autoProbing: Promise<void> | null = null;
-  let lastAutoProbeAt = 0;
 
   const clearRetry = () => {
-    if (retryTimer) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
-    }
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
   };
 
-  const scheduleAttempt = (token: number) => {
-    configuration = configuration
-      .catch(() => {})
-      .then(async () => {
-        if (closed || token !== generation || !target || engine) return;
-        lastAttemptAt = Date.now();
-        let binding: { home: string; serverId: string };
+  const isCurrent = (token: number) => !closed && token === generation;
+
+  // Only the startup loop owns retries. Reads from the app must never shorten the backoff.
+  const failed = (token: number, failure: StartupFailure, state?: ConnectionSettings) => {
+    if (!isCurrent(token)) return;
+    clearRetry();
+    if (failure.fatal) {
+      connectionStatus = 'error';
+      errorCode = failure.code;
+      error = failure.message;
+      return;
+    }
+    const delay = connectionRetryDelay(retryAttempt++);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      scheduleAttempt(token, state);
+    }, delay);
+    retryTimer.unref?.();
+  };
+
+  const scheduleAttempt = (token: number, state?: ConnectionSettings) => {
+    configuration = configuration.then(async () => {
+      if (!isCurrent(token) || engine) return;
+      if (!state) {
         try {
-          binding = await inspectBinding(target.home);
-          if (binding.serverId !== target.serverId) throw new Error('Wrong daemon');
-        } catch (cause) {
-          if (closed || token !== generation) return;
-          const failure = classifyBindingError(cause);
-          if (failure.fatal) {
-            connectionStatus = 'error';
-            errorCode = failure.code;
-            error = failure.message;
-            clearRetry();
-            return;
-          }
-          connectionStatus = hasEverConnected ? 'reconnecting' : 'connecting';
-          error = null;
-          errorCode = null;
-          retryAttempt++;
-          const delay = Math.min(15_000, 1000 * 2 ** Math.min(retryAttempt - 1, 4));
-          clearRetry();
-          retryTimer = setTimeout(() => {
-            retryTimer = null;
-            scheduleAttempt(token);
-          }, delay);
-          retryTimer.unref?.();
+          state = await settings.read();
+        } catch {
+          failed(token, { fatal: false });
           return;
         }
-        if (closed || token !== generation) return;
-        let store: Store | null = null;
-        try {
-          store = new Store(join(binding.home, 'subscription-evo'));
-          await store.open();
-          if (closed || token !== generation) {
-            await store.close();
-            return;
-          }
-          home = binding.home;
-          const bridge = new LocalBridge(home, binding.serverId);
-          engine = new Engine(store, bridge, Date.now, Math.random, notifier);
-          engine.start();
-          const telemetryStore = new TelemetryStore(join(binding.home, 'subscription-evo'));
-          await telemetryStore.open();
-          if (closed || token !== generation) {
-            await telemetryStore.close();
-            return;
-          }
-          telemetry = new TelemetryCollector(telemetryStore, bridge);
-          bridge.setUsageSink((entries) => {
-            telemetry?.ingestUsageReports(entries);
-          });
-          telemetry.start();
-          hasEverConnected = true;
-          connectionStatus = 'connected';
-          error = null;
-          errorCode = null;
-          retryAttempt = 0;
-          clearRetry();
-        } catch (cause) {
-          await store?.close();
-          if (closed || token !== generation) return;
-          const failure = classifyStoreError(cause);
-          if (failure.fatal) {
-            connectionStatus = 'error';
-            errorCode = failure.code;
-            error = failure.message;
-            clearRetry();
-            return;
-          }
-          connectionStatus = hasEverConnected ? 'reconnecting' : 'connecting';
-          error = null;
-          errorCode = null;
-          retryAttempt++;
-          const delay = Math.min(15_000, 1000 * 2 ** Math.min(retryAttempt - 1, 4));
-          clearRetry();
-          retryTimer = setTimeout(() => {
-            retryTimer = null;
-            scheduleAttempt(token);
-          }, delay);
-          retryTimer.unref?.();
+        if (!isCurrent(token)) return;
+      }
+      if (
+        state.status !== 'ready' ||
+        Boolean(state.values.home) !== Boolean(state.values.serverId)
+      ) {
+        failed(token, {
+          fatal: true,
+          code: 'settings-invalid',
+          message: 'Connection settings are invalid',
+        });
+        return;
+      }
+
+      // Paseo launches the plugin in its daemon's environment. Never fall through to
+      // a second home if that daemon is still starting or an explicit binding fails.
+      const saved = state.values.home ? state.values : null;
+      const requested = saved ?? autoBound;
+      let bridge: LocalBridge;
+      try {
+        bridge = await LocalBridge.open(
+          requested?.home ?? (process.env.PASEO_HOME || '~/.paseo'),
+          requested?.serverId ?? null,
+        );
+      } catch (cause) {
+        failed(token, classifyBindingError(cause), state);
+        return;
+      }
+      if (!isCurrent(token)) {
+        await bridge.close();
+        return;
+      }
+      target = saved ?? { home: bridge.home, serverId: bridge.serverId };
+      autoBound = saved ? null : target;
+      const directory = join(bridge.home, 'subscription-evo');
+      const store = new Store(directory);
+      const telemetryStore = new TelemetryStore(directory);
+      try {
+        await store.open();
+        if (isCurrent(token)) await telemetryStore.open();
+        if (!isCurrent(token)) {
+          await Promise.all([telemetryStore.close(), store.close(), bridge.close()]);
+          return;
         }
-      });
+        home = bridge.home;
+        engine = new Engine(store, bridge, Date.now, Math.random, notifier);
+        telemetry = new TelemetryCollector(telemetryStore, bridge);
+        bridge.setUsageSink((entries) => {
+          telemetry?.ingestUsageReports(entries);
+        });
+        telemetry.start();
+        engine.start();
+        hasEverConnected = true;
+        connectionStatus = 'connected';
+        retryAttempt = 0;
+      } catch (cause) {
+        await (telemetry ? telemetry.stop() : telemetryStore.close());
+        telemetry = null;
+        if (engine) await engine.stop();
+        else await Promise.all([store.close(), bridge.close()]);
+        engine = null;
+        failed(token, classifyStoreError(cause), state);
+      }
+    });
     return configuration;
   };
 
-  const configure = (state: PluginSettingsState<typeof rpc.connection.schema>) => {
+  const configure = (state: ConnectionSettings) => {
+    if (closed) return;
     if (
       state.status === 'ready' &&
       state.values.home &&
@@ -187,121 +188,36 @@ export default function contribute(server: PluginServerContext) {
       target?.serverId === state.values.serverId &&
       (target.home === state.values.home || home === state.values.home)
     ) {
+      // The UI persisted our auto-detected binding. Keep the current scheduler and lock.
       autoBound = null;
-      target = { home: state.values.home, serverId: state.values.serverId };
+      target = state.values;
       return configuration;
     }
     const token = ++generation;
     clearRetry();
-    engine?.fence();
-    engine?.launches.stop();
-    configuration = configuration
-      .catch(() => {})
-      .then(async () => {
-        const old = engine;
-        const oldTelemetry = telemetry;
-        engine = null;
-        telemetry = null;
-        await oldTelemetry?.stop();
-        await old?.stop();
-        if (closed || token !== generation) return;
-        home = '';
-        error = null;
-        errorCode = null;
-        retryAttempt = 0;
-        if (state.status !== 'ready') {
-          target = null;
-          autoBound = null;
-          connectionStatus = 'error';
-          errorCode = 'settings-invalid';
-          error = 'Connection settings are invalid';
-          return;
-        }
-        if (state.values.home && state.values.serverId) {
-          autoBound = null;
-          target = { home: state.values.home, serverId: state.values.serverId };
-          connectionStatus = hasEverConnected ? 'reconnecting' : 'connecting';
-          return;
-        }
-        if (autoBound) {
-          target = autoBound;
-          connectionStatus = hasEverConnected ? 'reconnecting' : 'connecting';
-          return;
-        }
-        target = null;
-        connectionStatus = 'unconfigured';
-      });
-    scheduleAttempt(token);
-    return configuration;
-  };
-
-  const maybeAutoBind = async (
-    paseo: PluginHandlerContext['paseo'] | undefined,
-    agentId?: string,
-  ) => {
-    if (closed || engine || target || connectionStatus !== 'unconfigured' || !paseo) return;
-    if (autoProbing) {
-      await autoProbing;
-      return;
-    }
-    if (Date.now() - lastAutoProbeAt < 5000) return;
-    lastAutoProbeAt = Date.now();
-    const startGen = generation;
-    autoProbing = (async () => {
-      try {
-        let selfServerId: string | undefined;
-        try {
-          selfServerId = (await paseo.hosts?.list?.())?.self?.serverId;
-        } catch {
-          // Fall back to agent reference serverId on older hosts.
-        }
-        if (!selfServerId && agentId) {
-          try {
-            selfServerId = paseo.agents?.ref?.(agentId)?.address?.serverId;
-          } catch {
-            // Ignore; stay unconfigured.
-          }
-        }
-        if (!selfServerId || closed || startGen !== generation || target) return;
-        const candidates = [
-          ...new Set(
-            [process.env.PASEO_HOME, '~/.paseo'].filter((value): value is string =>
-              Boolean(value?.trim()),
-            ),
-          ),
-        ];
-        for (const candidate of candidates) {
-          try {
-            const binding = await inspectBinding(candidate);
-            if (binding.serverId !== selfServerId) continue;
-            if (closed || startGen !== generation || target) return;
-            autoBound = binding;
-            target = binding;
-            connectionStatus = 'connecting';
-            retryAttempt = 0;
-            await scheduleAttempt(startGen);
-            return;
-          } catch {
-            // Try next candidate or leave unconfigured.
-          }
-        }
-      } finally {
-        autoProbing = null;
-      }
-    })();
-    await autoProbing;
-  };
-
-  const kickRetryIfWaiting = async () => {
-    if (!closed && target && !engine && retryTimer && Date.now() - lastAttemptAt >= 1000) {
-      clearRetry();
-      await scheduleAttempt(generation);
-    }
+    const old = engine;
+    const oldTelemetry = telemetry;
+    old?.fence();
+    old?.launches.stop();
+    engine = null;
+    telemetry = null;
+    target = null;
+    autoBound = null;
+    home = '';
+    error = null;
+    errorCode = null;
+    retryAttempt = 0;
+    connectionStatus = hasEverConnected ? 'reconnecting' : 'connecting';
+    configuration = configuration.then(async () => {
+      await oldTelemetry?.stop();
+      await old?.stop();
+    });
+    return scheduleAttempt(token, state);
   };
 
   const statusSnapshot = () => {
     if (engine && !engine.store.fault) {
-      if (engine.reconnecting) {
+      if (engine.reconnecting || engine.bridge.readerDisconnected) {
         return {
           connected: true,
           connectionStatus: 'reconnecting' as const,
@@ -341,24 +257,9 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const unsubscribe = settings.subscribe(configure);
-  const initialRead = settings
-    .read()
-    .then((state) => {
-      if (generation === 0) return configure(state);
-    })
-    .catch(() => {
-      if (generation === 0) {
-        connectionStatus = 'error';
-        errorCode = 'settings-read-failed';
-        error = 'Unable to read connection settings';
-      }
-    });
+  if (generation === 0) scheduleAttempt(generation);
 
-  const requireEngine = async (paseo?: PluginHandlerContext['paseo'], agentId?: string) => {
-    await initialRead;
-    await configuration;
-    await maybeAutoBind(paseo, agentId);
-    await kickRetryIfWaiting();
+  const requireEngine = async () => {
     await configuration;
     if (!engine || closed) {
       if (connectionStatus === 'connecting' || connectionStatus === 'reconnecting') {
@@ -377,11 +278,7 @@ export default function contribute(server: PluginServerContext) {
       throw new Error('The directory belongs to a different host');
     return binding;
   });
-  server.handle(rpc.view, async ({ agentId }, context) => {
-    await initialRead;
-    await configuration;
-    await maybeAutoBind(context?.paseo, agentId);
-    await kickRetryIfWaiting();
+  server.handle(rpc.view, async ({ agentId }) => {
     await configuration;
     const status = statusSnapshot();
     return {
@@ -390,10 +287,8 @@ export default function contribute(server: PluginServerContext) {
       now: Date.now(),
     };
   });
-  server.handle(rpc.counts, async (_input, context) => {
-    await initialRead;
+  server.handle(rpc.counts, async () => {
     await configuration;
-    await maybeAutoBind(context?.paseo);
     const counts: Record<string, number> = Object.create(null);
     for (const job of engine?.store.state.jobs ?? []) {
       if (['queued', 'dispatching', 'unknown'].includes(job.status))
@@ -401,11 +296,7 @@ export default function contribute(server: PluginServerContext) {
     }
     return counts;
   });
-  server.handle(rpc.launchList, async (_input, context) => {
-    await initialRead;
-    await configuration;
-    await maybeAutoBind(context?.paseo);
-    await kickRetryIfWaiting();
+  server.handle(rpc.launchList, async () => {
     await configuration;
     const status = statusSnapshot();
     return {
@@ -422,10 +313,8 @@ export default function contribute(server: PluginServerContext) {
       autoDetected: status.autoDetected,
     };
   });
-  server.handle(rpc.launchCounts, async (_input, context) => {
-    await initialRead;
+  server.handle(rpc.launchCounts, async () => {
     await configuration;
-    await maybeAutoBind(context?.paseo);
     const counts: Record<string, { count: number; needsReview: boolean }> = Object.create(null);
     for (const launch of engine?.store.state.launches ?? []) {
       if (launch.status === 'started' || launch.status === 'canceled') continue;
@@ -436,10 +325,8 @@ export default function contribute(server: PluginServerContext) {
     }
     return counts;
   });
-  server.handle(rpc.launchRead, async ({ id }, context) => {
-    const launch = (await requireEngine(context?.paseo)).store.state.launches.find(
-      (item) => item.id === id,
-    );
+  server.handle(rpc.launchRead, async ({ id }) => {
+    const launch = (await requireEngine()).store.state.launches.find((item) => item.id === id);
     if (!launch) throw new Error('Scheduled conversation unavailable');
     return launch;
   });
@@ -449,32 +336,14 @@ export default function contribute(server: PluginServerContext) {
       throw new Error('The directory belongs to a different host');
     return binding;
   });
-  server.handle(rpc.launchSubmit, async (input, context) =>
-    (await requireEngine(context?.paseo)).launches.submit(input),
-  );
-  server.handle(rpc.launchEdit, async (input, context) =>
-    (await requireEngine(context?.paseo)).launches.edit(input),
-  );
-  server.handle(rpc.add, async (input, context) =>
-    (await requireEngine(context?.paseo, input.agentId)).add(input),
-  );
-  server.handle(rpc.submit, async (input, context) =>
-    (await requireEngine(context?.paseo, input.agentId)).submit(input),
-  );
-  server.handle(rpc.edit, async (input, context) =>
-    (await requireEngine(context?.paseo, input.agentId)).edit(input),
-  );
-  server.handle(rpc.revise, async (input, context) =>
-    (await requireEngine(context?.paseo, input.agentId)).revise(input),
-  );
-  server.handle(rpc.policy, async (input, context) =>
-    (await requireEngine(context?.paseo, input.agentId)).save(input),
-  );
-  server.handle(rpc.usageDashboard, async (input, context) => {
-    await initialRead;
-    await configuration;
-    await maybeAutoBind(context?.paseo);
-    await kickRetryIfWaiting();
+  server.handle(rpc.launchSubmit, async (input) => (await requireEngine()).launches.submit(input));
+  server.handle(rpc.launchEdit, async (input) => (await requireEngine()).launches.edit(input));
+  server.handle(rpc.add, async (input) => (await requireEngine()).add(input));
+  server.handle(rpc.submit, async (input) => (await requireEngine()).submit(input));
+  server.handle(rpc.edit, async (input) => (await requireEngine()).edit(input));
+  server.handle(rpc.revise, async (input) => (await requireEngine()).revise(input));
+  server.handle(rpc.policy, async (input) => (await requireEngine()).save(input));
+  server.handle(rpc.usageDashboard, async (input) => {
     await configuration;
     const status = statusSnapshot();
     if (!telemetry) {
@@ -499,24 +368,22 @@ export default function contribute(server: PluginServerContext) {
       tzOffsetMinutes: input.tzOffsetMinutes,
     });
   });
-  server.handle(rpc.usageSummary, async (input, context) => {
-    await initialRead;
+  server.handle(rpc.usageSummary, async (input) => {
     await configuration;
-    await maybeAutoBind(context?.paseo);
     const status = statusSnapshot();
     if (!telemetry) {
       return buildUsageSummary(freshTelemetryState(), false, Date.now(), input.tzOffsetMinutes);
     }
     return telemetry.summary(status.connected, input.tzOffsetMinutes);
   });
-  server.handle(rpc.usagePricingSave, async (input, context) => {
-    await requireEngine(context?.paseo);
+  server.handle(rpc.usagePricingSave, async (input) => {
+    await requireEngine();
     if (!telemetry) throw new Error('Telemetry store unavailable');
     const rules = await telemetry.savePricing(input.rules);
     return { ok: true, rules };
   });
-  server.handle(rpc.usageManage, async (input, context) => {
-    await requireEngine(context?.paseo);
+  server.handle(rpc.usageManage, async (input) => {
+    await requireEngine();
     if (!telemetry) throw new Error('Telemetry store unavailable');
     return telemetry.manage(input.action);
   });
@@ -559,9 +426,7 @@ export default function contribute(server: PluginServerContext) {
     unsubscribe();
     remove.forEach((off) => off());
     engine?.fence();
-    await initialRead.catch(() => {});
     await configuration.catch(() => {});
-    await autoProbing?.catch(() => {});
     await telemetry?.stop();
     telemetry = null;
     await engine?.stop();

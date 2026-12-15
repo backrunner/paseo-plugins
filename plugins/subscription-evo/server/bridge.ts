@@ -19,6 +19,7 @@ export interface AgentObservationHandlers {
   onRemove(agentId: string): void;
 }
 export interface Bridge {
+  readonly readerDisconnected?: boolean;
   probe?(): Promise<void>;
   snapshot(id: string): Promise<Agent>;
   usage(id: string): Promise<QuotaReport[]>;
@@ -67,13 +68,21 @@ export class SendNotStarted extends Error {}
 /** The connected daemon explicitly rejected the send request (not a transport drop). */
 export class SendRejected extends Error {}
 
+export const connectionRetryDelay = (attempt: number) =>
+  Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4));
+
 export async function inspectLocal(homeInput: string) {
   const home = await realpath(
     resolve(homeInput.replace(/^~(?=\/|$)/, homedir()) || join(homedir(), '.paseo')),
   );
-  const lock = JSON.parse(await readFile(join(home, 'paseo.pid'), 'utf8')) as { listen?: string };
+  const lock = JSON.parse(await readFile(join(home, 'paseo.pid'), 'utf8')) as {
+    listen?: string | null;
+    serverId?: string | null;
+  };
   const endpoint = lock.listen;
-  if (!endpoint || !/^(127\.0\.0\.1|\[::1\]):\d+$/.test(endpoint))
+  // The supervisor publishes the endpoint only after the worker (including plugins) is ready.
+  if (endpoint == null) throw new Error('Local daemon is not ready');
+  if (typeof endpoint !== 'string' || !/^(127\.0\.0\.1|\[::1\]):\d+$/.test(endpoint))
     throw new Error('Only the selected local daemon is supported');
   const info = await lstat(join(home, 'local-credential'));
   if (
@@ -82,7 +91,7 @@ export async function inspectLocal(homeInput: string) {
     (process.platform !== 'win32' && (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))
   )
     throw new Error('Unsafe local credential file');
-  return { home, endpoint };
+  return { home, endpoint, serverId: lock.serverId };
 }
 type ClientFactory = typeof createHostClient;
 async function connect(
@@ -108,6 +117,7 @@ async function connect(
       return token;
     },
     connectTimeoutMs: 5000,
+    // A new supervisor endpoint or grant requires a fresh identity and permission check.
     reconnect: { enabled: false },
   });
   try {
@@ -140,6 +150,7 @@ export async function inspectBinding(homeInput: string, factory: ClientFactory =
 export class LocalBridge implements Bridge, LaunchBridge {
   private reader: DaemonClient | null = null;
   private openingReader: Promise<DaemonClient> | null = null;
+  private readerRetryPending = false;
   private writers = new Set<DaemonClient>();
   private observerCleanups = new Set<() => void>();
   private usageSink: ((entries: UsageReportEntry[]) => void) | null = null;
@@ -149,12 +160,46 @@ export class LocalBridge implements Bridge, LaunchBridge {
     readonly serverId: string,
     private readonly factory: ClientFactory = createHostClient,
   ) {}
+  /** Keep the verified reader for the queue and telemetry instead of probing twice. */
+  static async open(
+    home: string,
+    expectedId: string | null,
+    factory: ClientFactory = createHostClient,
+  ) {
+    const local = await inspectLocal(home);
+    // The persisted ID belongs to this home even while the supervisor is replacing
+    // its worker. An explicit binding stays pinned to the ID the user verified.
+    const serverId =
+      expectedId ??
+      (await readFile(join(local.home, 'server-id'), 'utf8')
+        .then((id) => id.trim())
+        .catch((error) => {
+          // Paseo can run with an in-memory ID when persistence is unavailable.
+          if (error.code === 'ENOENT') return local.serverId;
+          throw error;
+        }));
+    if (typeof serverId !== 'string' || !serverId.trim())
+      throw new Error('Local daemon identity is not ready');
+    if (local.serverId && local.serverId !== serverId) throw new Error('Wrong daemon');
+    const bridge = new LocalBridge(local.home, serverId, factory);
+    const { client } = await connect(local.home, local.endpoint, serverId, false, factory);
+    bridge.reader = client;
+    return bridge;
+  }
   setUsageSink(sink: ((entries: UsageReportEntry[]) => void) | null) {
     this.usageSink = sink;
+  }
+  get readerDisconnected() {
+    return (
+      this.readerRetryPending ||
+      (this.reader !== null && this.reader.getConnectionState().status !== 'connected')
+    );
   }
   private async readClient() {
     if (this.stopped) throw new Error('Connection stopped');
     if (this.reader?.getConnectionState().status === 'connected') return this.reader;
+    // Queue probes and cached usage reads share the observer's retry window.
+    if (this.readerRetryPending && !this.openingReader) throw new Error('Reader is reconnecting');
     this.openingReader ??= this.openReader().finally(() => {
       this.openingReader = null;
     });
@@ -319,11 +364,14 @@ export class LocalBridge implements Bridge, LaunchBridge {
   observeAgents(handlers: AgentObservationHandlers): () => void {
     let active = true;
     let unsub: (() => void) | null = null;
+    let stopStatus: (() => void) | null = null;
     let releaseSub: (() => Promise<void>) | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let retryAttempt = 0;
 
     const detach = () => {
+      stopStatus?.();
+      stopStatus = null;
       unsub?.();
       unsub = null;
       const r = releaseSub;
@@ -333,10 +381,12 @@ export class LocalBridge implements Bridge, LaunchBridge {
 
     const scheduleReconnect = () => {
       if (!active || this.stopped || retryTimer) return;
-      retryAttempt++;
-      const delay = Math.min(30_000, 1500 * 2 ** Math.min(retryAttempt - 1, 4));
+      detach();
+      const delay = connectionRetryDelay(retryAttempt++);
+      this.readerRetryPending = this.reader?.getConnectionState().status !== 'connected';
       retryTimer = setTimeout(() => {
         retryTimer = null;
+        this.readerRetryPending = false;
         void attach();
       }, delay);
       retryTimer.unref?.();
@@ -348,6 +398,12 @@ export class LocalBridge implements Bridge, LaunchBridge {
       try {
         const client = await this.readClient();
         if (!active || this.stopped) return;
+        // Paseo drops subscription snapshots on transport loss without emitting
+        // a subscription error. Reopen and verify the reader even on an idle queue.
+        if (client.getConnectionState().status !== 'connected') return scheduleReconnect();
+        stopStatus = client.subscribeConnectionStatus(({ status }) => {
+          if (status === 'disconnected' || status === 'disposed') scheduleReconnect();
+        });
         const sub = client.observeAgents();
         releaseSub = () => sub.release?.() ?? Promise.resolve();
         unsub = sub.subscribe({
@@ -364,11 +420,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
               handlers.onRemove(event.payload.agentId);
             }
           },
-          error: () => {
-            if (!active || this.stopped) return;
-            detach();
-            scheduleReconnect();
-          },
+          error: scheduleReconnect,
         });
       } catch {
         scheduleReconnect();
@@ -382,6 +434,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
+        this.readerRetryPending = false;
       }
       detach();
       this.observerCleanups.delete(stop);
