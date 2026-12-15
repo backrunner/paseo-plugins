@@ -11,13 +11,14 @@
     "verify:goal": "pnpm --filter @paseo-plugins/agent-goal typecheck && pnpm --filter @paseo-plugins/agent-goal test && node --test scripts/agent-goal.test.mjs",
     "verify:visuals": "pnpm --filter @paseo-plugins/ai-visuals typecheck && pnpm --filter @paseo-plugins/ai-visuals test",
     "check:reference-live": "node scripts/check-session-reference.mjs",
-    "verify:evo": "pnpm --filter @paseo-plugins/subscription-evo typecheck && pnpm --filter @paseo-plugins/subscription-evo test && node --test scripts/bundles.test.mjs scripts/dev-plugin.test.mjs",
-    "format:evo": "prettier --write 'plugins/subscription-evo/**/*.{ts,tsx,json}' 'scripts/{bundles,dev-plugin,check-upstream-compiler}*.mjs'",
+    "verify:evo": "pnpm --filter @paseo-plugins/subscription-evo typecheck && pnpm --filter @paseo-plugins/subscription-evo test && node --test scripts/bundles.test.mjs scripts/dev-plugin.test.mjs scripts/update-evo-prices.test.mjs",
+    "format:evo": "prettier --write 'plugins/subscription-evo/**/*.{ts,tsx,json}' 'scripts/{bundles,update-evo-prices,dev-plugin,check-upstream-compiler}*.mjs'",
     "format": "prettier --write 'plugins/**/*.{ts,tsx,json}' 'scripts/*.mjs' package.json pnpm-workspace.yaml",
     "format:check": "prettier --check 'plugins/**/*.{ts,tsx,json}' 'scripts/*.mjs' package.json pnpm-workspace.yaml",
     "plugin:install": "node scripts/dev-plugin.mjs install",
     "plugin:update": "node scripts/dev-plugin.mjs update",
-    "plugin:check-compiler": "node scripts/check-upstream-compiler.mjs"
+    "plugin:check-compiler": "node scripts/check-upstream-compiler.mjs",
+    "prices:update": "node scripts/update-evo-prices.mjs"
   },
   "devDependencies": {
     "esbuild": "0.25.12",

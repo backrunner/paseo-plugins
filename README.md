@@ -32,6 +32,12 @@ pnpm verify:evo
 
 `verify:evo` 只检查 SubscriptionEvo，运行类型检查、模拟调度器、适配器、存储、界面及安装命令测试。测试使用临时目录和模拟客户端，不连接 Paseo，不调用模型。`pnpm verify` 可用于全 monorepo 检查。
 
+### 更新 SubscriptionEvo 内置单价
+
+运行 `pnpm prices:update`，检查 `plugins/subscription-evo/shared/prices.generated.ts` 的差异，再运行 `pnpm verify:evo`。脚本读取 [LiteLLM 价格目录](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) 最近一次修改的提交，提取所选服务商的对话模型基础文本单价，统一为美元/百万 Token。服务商范围在 `scripts/update-evo-prices.mjs` 中维护。快照随插件分发，日常计量无需联网。
+
+`pnpm prices:update --check` 只比对上游与本地版本。加上 `--ref <PRICE_REVISION>` 可按快照中的完整提交 SHA 复核或重新生成。遇到同一服务商和模型的报价冲突时，脚本会提示并跳过该模型。无效单价、目录不完整或请求失败时保留原文件。
+
 ## 安装和更新开发版
 
 以下操作留给人工执行。将 `/absolute/path/to/paseo-home` 替换为你选定的 daemon home；可以先选择独立开发实例。命令没有默认目标，也不读取 `PASEO_HOST` 来决定目标。
