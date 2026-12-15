@@ -111,14 +111,17 @@ export default function contribute(client: PluginClientContext) {
       const input = parseSend(args);
       if (commandRequests.get(key)?.payload !== args)
         commandRequests.set(key, { payload: args, id: requestId() });
+      const request = commandRequests.get(key)!;
       await rpc(api.add, {
         agentId: agent.id,
-        requestId: commandRequests.get(key)!.id,
+        requestId: request.id,
         allowDelivery: true,
         ...input,
       });
-      drafts.delete(key);
-      commandRequests.delete(key);
+      if (commandRequests.get(key) === request) {
+        if (drafts.get(key) === `/evo-send ${args}`) drafts.delete(key);
+        commandRequests.delete(key);
+      }
       queueChanged();
     },
   });

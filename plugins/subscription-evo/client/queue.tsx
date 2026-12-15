@@ -351,8 +351,13 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
   const { locale } = useTranslation(messages);
   const [more, setMore] = useState(false);
   const [full, setFull] = useState(false);
-  const isQueued = job.status === 'queued';
-  const state = job.paused && job.source === 'user' ? 'edit-to-schedule' : job.wait;
+  const recovering = job.status === 'queued' && Boolean(job.recoveryAttempts);
+  const isQueued = job.status === 'queued' && !recovering;
+  const state = recovering
+    ? 'outcome-unknown'
+    : job.paused && job.source === 'user'
+      ? 'edit-to-schedule'
+      : job.wait;
   const status = !['time', 'queued'].includes(state)
     ? c(...(reasons[state] ?? [state, state]))
     : '';
@@ -466,7 +471,7 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
               onPress={() => action('withdraw')}
             />
           ) : null}
-          {job.status === 'unknown' ? (
+          {job.status === 'unknown' || recovering ? (
             <QueueAction
               {...base}
               title={c('检查后移出队列', 'Dismiss after review')}

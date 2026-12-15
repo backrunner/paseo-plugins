@@ -97,6 +97,8 @@ async function clientFixture({
   hostStatus = 'online',
   surface = 'schedule',
   locale = 'en',
+  provider = 'codex',
+  conversations = [{ id: 'a', workspaceId: 'w', provider }],
   composer,
   launches: initialLaunches,
   agents: initialAgents,
@@ -211,7 +213,7 @@ async function clientFixture({
       return { launch: structuredClone(item) };
     }
     if (contract.name === 'policy.save') {
-      policyRequests.push(input);
+      policyRequests.push(structuredClone(input));
       if (fail === true) throw new Error('Simulated disconnect');
       state.policies[input.agentId] = structuredClone(input.values);
       state.revision++;
@@ -432,7 +434,7 @@ async function clientFixture({
         subscription: {
           subscribe: (value) => {
             observer = value;
-            value.snapshot({ entries: [{ agent: { id: 'a', workspaceId: 'w' } }] });
+            value.snapshot({ entries: conversations.map((agent) => ({ agent })) });
           },
         },
       }),
@@ -442,7 +444,7 @@ async function clientFixture({
   const sdk = {
     defineTranslations: translationSdk.defineTranslations,
     useTranslation: translationSdk.useTranslation,
-    useAgent: (_id, select) => select({ provider: 'codex' }),
+    useAgent: (_id, select) => select({ provider }),
     useAgents: ({ where } = {}) => agents.filter((a) => !where || where(a)),
     useHosts: () => [{ serverId: 'h', label: 'Host', status: currentHostStatus }],
     useComposer: () => composer,
@@ -482,6 +484,8 @@ async function clientFixture({
       'Action',
     ].map((name) => [name, primitive(name)]),
   );
+  ui.SettingsSection = (props) =>
+    React.createElement('SettingsSection', props, props.trailing, props.children);
   ui.Modal = Object.assign(
     function MockModal(props) {
       return props.visible === false ? null : React.createElement('Modal', props, props.children);
@@ -683,7 +687,7 @@ async function clientFixture({
     refresh: async (failCounts = false) => {
       countFailure = failCounts;
       await act(async () => {
-        observer.snapshot({ entries: [{ agent: { id: 'a', workspaceId: 'w' } }] });
+        observer.snapshot({ entries: conversations.map((agent) => ({ agent })) });
         await queryClient.invalidateQueries({ queryKey: ['evo-queue'] });
         await new Promise((resolve) => setTimeout(resolve, 20));
       });
@@ -1122,7 +1126,9 @@ test('continuation is configured only in plugin settings and opening settings ne
     await f.invokeSlash('evo-retry');
     assert.deepEqual(f.openedSettings, ['automation']);
     await f.reopen('settings');
-    assert.equal(f.renderer.root.findAllByType('SettingsSwitch').length, 4);
+    assert.equal(f.renderer.root.findAllByType('SettingsSwitch').length, 2);
+    assert.equal(f.renderer.root.findAllByType('SettingsInput').length, 0);
+    assert.equal(f.renderer.root.findAllByType('SettingsAction').length, 0);
     assert.ok(
       f.renderer.root.findAllByType('SettingsSwitch').every((n) => n.props.value === false),
     );
@@ -1253,12 +1259,13 @@ test('dispatching and uncertain outcomes do not offer edit or withdrawal', async
   try {
     await enterMessage(f, 'original');
     await f.press('Schedule message');
-    for (const status of ['dispatching', 'unknown']) {
+    for (const status of ['dispatching', 'unknown', 'queued']) {
       f.state.jobs[0].status = status;
+      if (status === 'queued') f.state.jobs[0].recoveryAttempts = 1;
       await f.refresh();
       assert.ok(!buttons(f).includes('Edit'));
       assert.ok(!buttons(f).includes('Withdraw'));
-      assert.equal(buttons(f).includes('Dismiss after review'), status === 'unknown');
+      assert.equal(buttons(f).includes('Dismiss after review'), status !== 'dispatching');
     }
   } finally {
     await f.dispose();
@@ -1320,7 +1327,7 @@ test('scheduled delivery shows quota waiting states without pause controls or re
       !texts().includes('Continuation paused for this session'),
       'Paused continuation banner should not clutter normal queue when automation is off',
     );
-    f.state.policies.a = { automatic: true, paused: true, notice: 'manual-input' };
+    f.state.policies.a = { automatic: true, retry: true, paused: true, notice: 'manual-input' };
     await f.refresh();
     assert.ok(texts().includes('Continuation paused for this session'));
     for (const job of f.state.jobs) {
@@ -1418,32 +1425,247 @@ test('composer draft pull populates compose message from active agent composer',
   }
 });
 
-test('continuation settings validate numeric bounds inline and save without subscription selection', async () => {
-  const f = await clientFixture();
+const setting = (f, type, label) =>
+  f.renderer.root.findAllByType(type).find((n) => n.props.label === label)?.props;
+const toggleRule = (f, label, value) =>
+  act(async () => setting(f, 'SettingsSwitch', label).onValueChange(value));
+const ruleInput = (f, label) =>
+  f.renderer.root.findAllByType('TextInput').find((n) => n.props.accessibilityLabel === label)
+    ?.props;
+const editRule = (f, label, text) => act(async () => ruleInput(f, label).onChangeText(text));
+const saveDisabled = (f) =>
+  f.renderer.root
+    .findAllByType('Pressable')
+    .find((n) => n.props.accessibilityLabel === 'Save settings').props.disabled;
+
+test('auto-resume picker searches recent conversations and keeps edits isolated across switches and remounts', async () => {
+  const conversations = [
+    { id: 'a', title: 'Review', provider: 'claude', cwd: '/dev/Alpha' },
+    {
+      id: 'b',
+      title: 'Release',
+      provider: 'codex',
+      cwd: 'C:\\dev\\Beta',
+      updatedAt: '2026-11-15T10:30Z',
+    },
+    { id: 'c', title: 'Archived', provider: 'codex', archivedAt: '2026-11-15T10:30Z' },
+    { id: 'd', title: 'Hidden', provider: 'codex', internal: true },
+    ...Array.from({ length: 4 }, (_, i) => ({
+      id: 'copy-' + i,
+      title: 'Same title',
+      provider: 'claude',
+      cwd: '/dev/tools',
+    })),
+  ];
+  const f = await clientFixture({ surface: 'settings', conversations, compact: true });
+  try {
+    const search = 'Search conversations, projects or providers';
+    const review = 'Review · Claude · Alpha';
+    const release = 'Release · Codex · Beta';
+    assert.ok(buttons(f).indexOf(release) < buttons(f).indexOf(review));
+    assert.ok(buttons(f).includes('Show more conversations'));
+    await f.press('Show more conversations');
+    assert.ok(buttons(f).includes('Same title · Claude · tools · copy-3'));
+    assert.ok(!buttons(f).some((s) => s?.includes('Hidden') || s?.includes('Archived')));
+    await editRule(f, search, 'CoPy-3');
+    assert.ok(!buttons(f).includes(review));
+    assert.ok(buttons(f).includes('Same title · Claude · tools · copy-3'));
+    await editRule(f, search, 'no matches');
+    assert.ok(!buttons(f).includes(release));
+    await f.press('Clear search');
+    await editRule(f, search, 'alpha');
+    await f.press(review);
+    await toggleRule(f, 'Retry temporary errors', true);
+    await f.press('Message and attempts');
+    await editRule(f, 'Continuation message', 'local draft');
+    await f.press('Switch conversation');
+    await f.press(release);
+    assert.equal(setting(f, 'SettingsSwitch', 'Retry temporary errors').value, false);
+    await toggleRule(f, 'Continue after quota recovery', true);
+    assert.equal(saveDisabled(f), true);
+    await f.press('Switch conversation');
+    await f.press('Cancel');
+    assert.equal(setting(f, 'SettingsSwitch', 'Continue after quota recovery').value, true);
+    await f.press('Switch conversation');
+    await f.press(review);
+    await f.reopen('settings');
+    assert.equal(ruleInput(f, 'Continuation message').value, 'local draft');
+    assert.equal(f.policyRequests.length, 0);
+    await f.press('Save settings');
+    assert.equal(f.policyRequests.length, 1);
+    assert.equal(f.policyRequests[0].agentId, 'a');
+    assert.equal(f.policyRequests[0].values.continueText, 'local draft');
+    await f.press('Switch conversation');
+    await f.press(release);
+    assert.equal(setting(f, 'SettingsSwitch', 'Continue after quota recovery').value, true);
+    await f.press('Discard changes');
+    await f.reopen('settings');
+    assert.equal(setting(f, 'SettingsSwitch', 'Continue after quota recovery').value, false);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('auto-resume presets replace invalid custom delays and the stepper enforces both bounds', async () => {
+  const f = await clientFixture({ provider: 'claude' });
   try {
     await f.invokeSlash('evo-retry');
     await f.reopen('settings');
-    assert.equal(buttons(f).includes('Quota subscription'), false);
-    const quotaSwitch = f.renderer.root
-      .findAllByType('SettingsSwitch')
-      .find((n) => n.props.label === 'Continue after quota recovery');
-    assert.ok(quotaSwitch);
-    await act(async () => quotaSwitch.props.onValueChange(true));
+    await toggleRule(f, 'Continue after quota recovery', true);
+    await f.press('Custom');
+    await editRule(f, 'Delay after recovery (minutes)', '5-1');
+    assert.equal(saveDisabled(f), true);
+    await f.press('2–5 min');
+    assert.equal(saveDisabled(f), false);
+    await f.press('Message and attempts');
+    const disabled = (label) =>
+      f.renderer.root.findAllByType('Pressable').find((n) => n.props.accessibilityLabel === label)
+        .props.disabled;
+    for (let i = 0; i < 4; i++) await f.press('Decrease limit');
+    assert.equal(disabled('Decrease limit'), true);
+    for (let i = 0; i < 9; i++) await f.press('Increase limit');
+    assert.equal(disabled('Increase limit'), true);
+    await f.press('Message and attempts');
+    assert.equal(ruleInput(f, 'Continuation message'), undefined);
     await f.press('Save settings');
-    assert.equal(f.policyRequests.length, 1);
-    assert.equal(f.policyRequests[0].values.quotaResume, true);
-    assert.equal('quotaReportId' in f.policyRequests[0].values, false);
+    assert.equal(f.policyRequests[0].values.maxRetries, 10);
+    assert.deepEqual(f.policyRequests[0].values.delay, { min: 2, max: 5 });
+  } finally {
+    await f.dispose();
+  }
+});
 
-    const retriesField = f.renderer.root
-      .findAllByType('SettingsInput')
-      .find((n) => n.props.label === 'Maximum consecutive recovery attempts');
-    assert.ok(retriesField);
-    await act(async () => retriesField.props.onChangeText('0'));
-    assert.equal(retriesField.props.error, 'Enter a whole number from 1 to 10');
-    const saveBtn = f.renderer.root
+test('quota-only auto-resume needs explicit Codex confirmation and validates minutes and shared limits', async () => {
+  const f = await clientFixture();
+  try {
+    f.state.policies.a = {
+      automatic: false,
+      paused: true,
+      retry: true,
+      nativeGoalOff: true,
+      notice: 'manual-input',
+    };
+    await f.invokeSlash('evo-retry');
+    await f.reopen('settings');
+    assert.ok(!buttons(f).includes('Resume after review'));
+    assert.equal(setting(f, 'SettingsSwitch', 'Retry temporary errors').value, false);
+    await toggleRule(f, 'Continue after quota recovery', true);
+    assert.equal(saveDisabled(f), true);
+    await act(async () => setting(f, 'SettingsAction', 'Native Codex /goal').onPress());
+    assert.equal(saveDisabled(f), false);
+    const delay = 'Delay after recovery (minutes)';
+    assert.equal(ruleInput(f, delay), undefined);
+    await f.press('Custom');
+    for (const value of ['5-2', '', '1441', '1.2', '-1']) {
+      await editRule(f, delay, value);
+      assert.ok(
+        f.renderer.root
+          .findAllByType('Text')
+          .some((n) => String(n.props.children).includes('whole minutes')),
+      );
+      assert.equal(saveDisabled(f), true);
+    }
+    await editRule(f, delay, '0 – 4');
+    await f.press('Message and attempts');
+    await f.press('Decrease limit');
+    await f.press('Decrease limit');
+    await editRule(f, 'Continuation message', ' '.repeat(2));
+    assert.equal(saveDisabled(f), true);
+    await editRule(f, 'Continuation message', 'x'.repeat(4001));
+    assert.equal(saveDisabled(f), true);
+    await editRule(f, 'Continuation message', '  go on  ');
+    assert.equal(saveDisabled(f), false);
+    await f.press('Save settings');
+    assert.deepEqual(f.policyRequests[0].values, {
+      automatic: true,
+      retry: false,
+      quotaResume: true,
+      paused: false,
+      nativeGoalOff: true,
+      delay: { min: 0, max: 4 },
+      maxRetries: 3,
+      continueText: 'go on',
+    });
+    assert.equal(f.state.jobs.length, 0);
+    await editRule(f, delay, 'bad');
+    await toggleRule(f, 'Continue after quota recovery', false);
+    assert.equal(ruleInput(f, delay), undefined);
+    assert.equal(ruleInput(f, 'Continuation message'), undefined);
+    assert.equal(saveDisabled(f), false, 'Hidden fields cannot prevent disabling');
+    await f.press('Save settings');
+    assert.equal(f.policyRequests[1].values.automatic, false);
+    assert.equal(f.policyRequests[1].values.nativeGoalOff, false);
+    assert.deepEqual(f.policyRequests[1].values.delay, { min: 0, max: 4 });
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('retry alone has no quota or Codex controls on Claude and hidden invalid fields never block saving', async () => {
+  const f = await clientFixture({ provider: 'claude', locale: 'zh-CN', dark: true, compact: true });
+  try {
+    await f.invokeSlash('evo-retry');
+    await f.reopen('settings');
+    await toggleRule(f, '临时错误后重试', true);
+    assert.equal(ruleInput(f, '恢复后等待（分钟）'), undefined);
+    assert.ok(buttons(f).includes('继续消息与次数'));
+    assert.equal(f.renderer.root.findAllByType('SettingsAction').length, 0);
+    await toggleRule(f, '额度恢复后继续', true);
+    await f.press('自定义');
+    await editRule(f, '恢复后等待（分钟）', 'abc');
+    await toggleRule(f, '额度恢复后继续', false);
+    f.state.revision++;
+    await f.refresh();
+    await f.press('保存设置');
+    assert.equal(f.policyRequests[0].revision, 1);
+    assert.deepEqual(f.policyRequests[0].values, {
+      automatic: true,
+      retry: true,
+      quotaResume: false,
+      paused: false,
+      nativeGoalOff: false,
+      delay: { min: 2, max: 5 },
+      maxRetries: 5,
+      continueText: 'continue',
+    });
+    await toggleRule(f, '额度恢复后继续', true);
+    await f.press('不等待');
+    await f.press('保存设置');
+    assert.deepEqual(f.policyRequests[1].values.delay, { min: 0, max: 0 });
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('continuation drafts survive failures and cannot overwrite or silently lift a new pause', async () => {
+  const f = await clientFixture();
+  try {
+    f.state.policies.a = { automatic: true, retry: true, nativeGoalOff: true };
+    await f.invokeSlash('evo-retry');
+    await f.reopen('settings');
+    await f.press('Message and attempts');
+    await editRule(f, 'Continuation message', 'saved later');
+    f.setFail(true);
+    await f.press('Save settings');
+    assert.equal(ruleInput(f, 'Continuation message').value, 'saved later');
+    f.setFail(false);
+    f.state.policies.a.paused = true;
+    f.state.policies.a.notice = 'retry-budget';
+    f.state.revision++;
+    await f.refresh();
+    assert.equal(saveDisabled(f), true);
+    await f.press('Reload settings');
+    await f.press('Message and attempts');
+    await editRule(f, 'Continuation message', 'after review');
+    const resume = f.renderer.root
       .findAllByType('Pressable')
-      .find((n) => n.props.accessibilityLabel === 'Save settings');
-    assert.equal(saveBtn.props.disabled, true);
+      .find((n) => n.props.accessibilityLabel === 'Resume after review');
+    assert.equal(resume.props.disabled, true);
+    await f.press('Save and stay paused');
+    assert.equal(f.policyRequests.at(-1).values.paused, true);
+    await f.press('Resume after review');
+    assert.equal(f.policyRequests.at(-1).values.paused, false);
+    assert.equal(f.policyRequests.at(-1).values.continueText, 'after review');
   } finally {
     await f.dispose();
   }
@@ -2002,5 +2224,75 @@ test('composer entries automatically retry agent subscription after initial star
     assert.ok(pills.some((p) => p.id === 'schedule' && p.agentId === 'a1'));
   } finally {
     cleanup();
+  }
+});
+
+test('a launch awaiting receipt recovery offers stopping retries and keeps the submitted prompt locked', async () => {
+  const f = await clientFixture({
+    surface: 'launch-screen',
+    launches: [
+      {
+        id: 'recovery',
+        requestId: 'r',
+        serverId: 'h',
+        agentId: 'a',
+        workspaceId: 'w',
+        workspaceName: 'Test',
+        text: 'submitted',
+        preview: 'submitted',
+        at: Date.now() - 1000,
+        revision: 2,
+        status: 'scheduled',
+        problem: 'connection',
+        recoveryAttempts: 1,
+      },
+    ],
+  });
+  try {
+    assert.ok(!buttons(f).includes('Edit'));
+    assert.ok(!buttons(f).includes('Withdraw'));
+    await f.press('Stop retries');
+    assert.equal(f.launches[0].status, 'canceled');
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('an earlier slash reply cannot erase the retry ID of a newer unconfirmed request', async () => {
+  const f = await clientFixture();
+  try {
+    const ids = [];
+    const invoke = (args, send) =>
+      f.slash.get('evo-send').onSubmit({
+        args,
+        agent: { id: 'a' },
+        paseo: { agents: { ref: () => ({ address: { serverId: 'h' } }) } },
+        openPanel: () => {},
+        rpc: (_contract, input) => {
+          ids.push(input.requestId);
+          return send();
+        },
+      });
+    let done;
+    const first = invoke(
+      'idle -- first',
+      () =>
+        new Promise((resolve) => {
+          done = resolve;
+        }),
+    );
+    await assert.rejects(
+      invoke('idle -- second', async () => {
+        throw new Error('lost response');
+      }),
+      /lost response/,
+    );
+    done();
+    await first;
+    await invoke('idle -- second', async () => ({ id: 'second' }));
+    assert.notEqual(ids[0], ids[1]);
+    assert.equal(ids[1], ids[2]);
+  } finally {
+    await f.dispose();
   }
 });

@@ -5,6 +5,8 @@ import {
   useState,
   useSyncExternalStore,
   type ReactNode,
+  type Dispatch,
+  type SetStateAction,
 } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -25,19 +27,11 @@ import {
   TextInput,
   SettingsCard,
   SettingsSection,
-  SettingsSwitch,
-  SettingsInput,
   copyText,
   useToast,
 } from '@getpaseo/plugin/client/ui';
 import * as api from '../shared/contracts';
-import {
-  freshPolicy,
-  Policy,
-  Trigger as TriggerSchema,
-  type Job,
-  type Trigger,
-} from '../shared/model';
+import { freshPolicy, Trigger as TriggerSchema, type Job, type Trigger } from '../shared/model';
 import {
   drafts,
   requestId,
@@ -61,6 +55,13 @@ import {
   statusColors,
   useCopy,
 } from './messages';
+import {
+  continuationDraft,
+  ContinuationFields,
+  hasContinuation,
+  validateContinuation,
+  type ContinuationDraft,
+} from './continuation';
 import { SendMode } from './send-mode';
 import { QueueHeader, QueueList, QueueAction } from './queue';
 
@@ -195,7 +196,14 @@ export function QueuePanel(props: PluginAgentPanelProps) {
     </Boundary>
   );
 }
-export function AutomationEditor(props: PluginSurfaceProps & { agentId: string }) {
+type RuleEditor = {
+  provider: string;
+  draft: ContinuationDraft | null;
+  update: Dispatch<SetStateAction<ContinuationDraft | null>>;
+};
+export function AutomationEditor(
+  props: PluginSurfaceProps & { agentId: string; editor: RuleEditor },
+) {
   return (
     <Boundary key={`${props.host.id}:${props.agentId}`} color={props.theme.colors.foreground}>
       <Panel {...props} surface="embedded" initialSection="rules" fixedSection="rules" />
@@ -208,6 +216,7 @@ type PanelProps = Pick<PluginAgentPanelProps, 'theme' | 'layout' | 'host'> & {
   surface?: PanelSurface;
   initialSection?: Section;
   fixedSection?: 'rules';
+  editor?: RuleEditor;
 };
 function Popover(props: PluginButtonContentProps & { initialSection: Section }) {
   if (props.context !== 'agent') return null;
@@ -240,13 +249,15 @@ function Panel({
   surface = 'panel',
   initialSection = 'queue',
   fixedSection,
+  editor,
 }: PanelProps) {
   const c = useCopy();
   const { locale } = useTranslation(messages);
   const toast = useSafeToast();
   const queryClient = useQueryClient();
   const colors = statusColors(theme);
-  const provider = useAgent(agentId, (a) => a.provider);
+  const cachedProvider = useAgent(agentId, (a) => a.provider);
+  const codex = (editor?.provider ?? cachedProvider) === 'codex';
   const [composer] = useSafeComposers({ agentId });
   const paseo = usePaseo();
   const draftKey = `${paseo.agents.ref(agentId).address.serverId}:${agentId}`;
@@ -278,9 +289,9 @@ function Panel({
   const [min, setMin] = useState(savedDraft?.min ?? '2'),
     [max, setMax] = useState(savedDraft?.max ?? '5');
   const [editing, setEditing] = useState<Job | null>(savedEdit?.job ?? null);
-  const [rules, setRules] = useState<Policy | null>(null);
-  const [rulesRevision, setRulesRevision] = useState(0);
+  const rules = editor?.draft;
   const [rulesReload, setRulesReload] = useState(0);
+
   const focused = useSyncExternalStore(
     subscribeFocus,
     () => getFocus(draftKey),
@@ -341,7 +352,7 @@ function Panel({
         delay: { ...freshPolicy().delay, ...rawPolicy.delay },
       }
     : freshPolicy();
-  const currentRules = rules ?? policy;
+
   const jobs = state?.jobs ?? [];
   function loadDraft(draft?: EditorDraft) {
     setText(draft?.text ?? '');
@@ -475,10 +486,6 @@ function Panel({
       delay: { min: minNum, max: maxNum },
     });
   }
-  function rule<K extends keyof Policy>(key: K, value: Policy[K]) {
-    if (!rules) setRulesRevision(state?.revision ?? 0);
-    setRules({ ...currentRules, [key]: value });
-  }
   function submit() {
     return run(async () => {
       const value = { text: text.trim(), trigger: trigger() };
@@ -566,29 +573,6 @@ function Panel({
       ? relativeMinutes(atPreview.at, Date.now(), locale.startsWith('zh'))
       : null;
 
-  const delayRules = currentRules.delay ?? freshPolicy().delay;
-  const continueTextValue = currentRules.continueText ?? '';
-  const retriesError =
-    !Number.isInteger(currentRules.maxRetries) ||
-    currentRules.maxRetries < 1 ||
-    currentRules.maxRetries > 10
-      ? c('请输入 1–10 的整数', 'Enter a whole number from 1 to 10')
-      : null;
-  const minDelayError =
-    !Number.isInteger(delayRules.min) || delayRules.min < 0 || delayRules.min > 1440
-      ? c('请输入 0–1440 的整数', 'Enter a whole number from 0 to 1440')
-      : null;
-  const maxDelayError =
-    !Number.isInteger(delayRules.max) ||
-    delayRules.max < 0 ||
-    delayRules.max > 1440 ||
-    delayRules.max < delayRules.min
-      ? c('请输入不小于最小等待的 0–1440 整数', 'Enter a whole number >= min and <= 1440')
-      : null;
-  const rulesInvalid = Boolean(
-    retriesError || minDelayError || maxDelayError || !continueTextValue.trim(),
-  );
-
   const hostOffline =
     hostStatus === 'offline' || hostStatus === 'connecting' || hostStatus === 'idle';
   const serverStatus = query.data
@@ -616,7 +600,13 @@ function Panel({
         ? c('正在连接主机…', 'Connecting to host…')
         : c('主机连接已断开，正在重连…', 'Host disconnected, reconnecting…')
       : '';
-  const showContinuationStatus = section === 'rules' || policy.automatic;
+  const showContinuationStatus = hasContinuation(policy);
+  const currentRules = rules ?? continuationDraft(policy);
+  const validation = validateContinuation(currentRules, codex);
+  // Queue activity in another conversation also advances the store revision.
+  // Only reuse the latest revision when the policy we started from is intact.
+  const staleRules = !!rules && JSON.stringify(rules.base) !== JSON.stringify(policy);
+  const rulesDisabled = busy || isReconnecting || staleRules;
 
   const header =
     !fixedSection && (section === 'queue' || section === 'compose') ? (
@@ -720,7 +710,7 @@ function Panel({
         </SettingsSection>
       ) : query.data?.connected ? (
         <>
-          {showContinuationStatus && policy.notice ? (
+          {showContinuationStatus && policy.notice && !policy.paused ? (
             <View
               style={{
                 flexDirection: 'row',
@@ -751,16 +741,30 @@ function Panel({
                 borderColor: theme.colors.border,
               }}
             >
-              <Text style={{ ...hint, color: colors.warning, flex: 1, minWidth: 140 }}>
-                {c('本会话自动续跑已暂停', 'Continuation paused for this session')}
-              </Text>
+              <Icon name="CirclePause" size={16} color={colors.warning} />
+              <View style={{ flex: 1, minWidth: 120 }}>
+                <Text style={{ ...label, color: fg, fontWeight: '500' }}>
+                  {section === 'rules'
+                    ? [c('已暂停', 'Paused'), policy.notice && reason(policy.notice)]
+                        .filter(Boolean)
+                        .join(' · ')
+                    : c('本会话自动继续已暂停', 'Continuation paused for this session')}
+                </Text>
+                {section === 'rules' ? (
+                  <Text style={hint}>
+                    {c('恢复后仅处理新的中断。', 'Only future interruptions will trigger a retry.')}
+                  </Text>
+                ) : policy.notice ? (
+                  <Text style={hint}>{reason(policy.notice)}</Text>
+                ) : null}
+              </View>
               <QueueAction
                 theme={theme}
                 compact={layout.compact}
-                disabled={busy}
+                disabled={busy || isReconnecting || !!rules || (codex && !policy.nativeGoalOff)}
                 icon="Play"
                 title={c('检查后恢复', 'Resume after review')}
-                label={c('检查后恢复', 'Resume after review')}
+                label={c('恢复', 'Resume')}
                 onPress={() => {
                   void run(async () => {
                     await save({
@@ -768,7 +772,7 @@ function Panel({
                       revision: state!.revision,
                       values: { ...policy, paused: false },
                     });
-                    toast.show(c('已恢复本会话自动续跑', 'Continuation resumed'), {
+                    toast.show(c('已恢复本会话自动继续', 'Continuation resumed'), {
                       variant: 'success',
                     });
                   });
@@ -1098,102 +1102,85 @@ function Panel({
               />
             </>
           ) : null}
-          {section === 'rules' ? (
-            <View style={{ gap: 16 }}>
-              <SettingsSection
-                key={`${rulesReload}:${rules ? rulesRevision : state?.revision}`}
-                title={c('自动续跑', 'Automatic continuation')}
-              >
-                <HostCard>
-                  <SettingsSwitch
-                    label={c('自动发送', 'Automatic delivery')}
-                    value={currentRules.automatic}
-                    onValueChange={(v) => rule('automatic', v)}
-                  />
-                  {provider === 'codex' ? (
-                    <SettingsSwitch
-                      label={c('已关闭本会话的原生 /goal', 'Native /goal is off in this session')}
-                      value={currentRules.nativeGoalOff}
-                      onValueChange={(v) => rule('nativeGoalOff', v)}
-                    />
-                  ) : null}
-                  <SettingsSwitch
-                    label={c('临时错误后重试', 'Retry temporary errors')}
-                    value={currentRules.retry}
-                    onValueChange={(v) => rule('retry', v)}
-                  />
-                  <SettingsSwitch
-                    label={c('额度恢复后继续', 'Continue after quota recovery')}
-                    value={currentRules.quotaResume}
-                    onValueChange={(v) => rule('quotaResume', v)}
-                  />
-                  <SettingsInput
-                    label={c('继续文案', 'Continuation message')}
-                    initialValue={continueTextValue}
-                    error={
-                      !continueTextValue.trim()
-                        ? c('请输入继续文案', 'Enter a continuation message')
-                        : null
+          {section === 'rules' && editor ? (
+            <View style={{ gap: 12 }}>
+              <ContinuationFields
+                key={`${rulesReload}:${currentRules.base.delay.min}:${currentRules.base.delay.max}`}
+                theme={theme}
+                compact={layout.compact}
+                draft={currentRules}
+                validation={validation}
+                codex={codex}
+                disabled={rulesDisabled}
+                changed={!!rules}
+                onChange={(change) => {
+                  editor.update((previous) => {
+                    const base = continuationDraft(previous?.base ?? policy);
+                    const updated = { ...(previous ?? base), ...change };
+                    if (!updated.retry && !updated.quotaResume && !base.retry && !base.quotaResume)
+                      return null;
+                    return JSON.stringify(updated) === JSON.stringify(base) ? null : updated;
+                  });
+                }}
+              />
+              {staleRules ? (
+                <Text style={{ ...hint, color: colors.warning }}>
+                  {c(
+                    '会话状态或设置已变化，请重新载入后再修改。',
+                    'This conversation changed. Reload settings before editing.',
+                  )}
+                </Text>
+              ) : null}
+              {rules ? (
+                <View style={{ ...row, justifyContent: 'flex-end', marginBottom: 8 }}>
+                  <Button
+                    {...buttonProps}
+                    quiet
+                    title={
+                      staleRules
+                        ? c('重新载入设置', 'Reload settings')
+                        : c('放弃修改', 'Discard changes')
                     }
-                    onChangeText={(v) => rule('continueText', v)}
+                    action={() => {
+                      setError('');
+                      editor.update(null);
+                      setRulesReload((n) => n + 1);
+                    }}
                   />
-                  <SettingsInput
-                    label={c('最多连续恢复次数', 'Maximum consecutive recovery attempts')}
-                    initialValue={String(currentRules.maxRetries)}
-                    error={retriesError}
-                    onChangeText={(v) => rule('maxRetries', Number(v))}
-                  />
-                  <SettingsInput
-                    label={c('恢复后至少等待（分钟）', 'Minimum recovery delay (minutes)')}
-                    initialValue={String(delayRules.min)}
-                    error={minDelayError}
-                    onChangeText={(v) =>
-                      rule('delay', { ...delayRules, min: Number(v.trim() || NaN) })
-                    }
-                  />
-                  <SettingsInput
-                    label={c('恢复后最多等待（分钟）', 'Maximum recovery delay (minutes)')}
-                    initialValue={String(delayRules.max)}
-                    error={maxDelayError}
-                    onChangeText={(v) =>
-                      rule('delay', { ...delayRules, max: Number(v.trim() || NaN) })
-                    }
-                  />
-                </HostCard>
-                <View style={{ ...row, justifyContent: 'flex-end' }}>
-                  {rules ? (
-                    <Button
-                      {...buttonProps}
-                      quiet
-                      title={c('重新载入设置', 'Reload settings')}
-                      action={() => {
-                        void run(async () => {
-                          await query.refetch();
-                          setRules(null);
-                          setRulesReload((n) => n + 1);
-                        });
-                      }}
-                    />
-                  ) : null}
                   <Button
                     {...buttonProps}
                     primary
-                    fullWidth={layout.compact && !rules}
-                    title={c('保存设置', 'Save settings')}
-                    disabled={!rules || rulesInvalid}
+                    title={
+                      validation.paused
+                        ? c('保存并保持暂停', 'Save and stay paused')
+                        : c('保存设置', 'Save settings')
+                    }
+                    disabled={rulesDisabled || !validation.values}
                     action={() => {
+                      const values = validation.values;
+                      if (!values || rulesDisabled || !state) return;
                       void run(async () => {
-                        const values = Policy.parse(currentRules);
-                        await save({ agentId, revision: rulesRevision, values });
-                        setRules(null);
-                        toast.show(c('续跑设置已保存', 'Continuation settings saved'), {
-                          variant: 'success',
-                        });
+                        await save({ agentId, revision: state.revision, values });
+                        editor.update((latest) => (latest === rules ? null : latest));
+                        setRulesReload((n) => n + 1);
+                        toast.show(
+                          !values.automatic
+                            ? c('已关闭本会话自动继续', 'Auto-resume turned off')
+                            : values.paused
+                              ? c(
+                                  '设置已保存，自动继续仍暂停',
+                                  'Saved. Auto-resume is still paused.',
+                                )
+                              : showContinuationStatus
+                                ? c('自动继续设置已保存', 'Auto-resume settings saved')
+                                : c('已开启本会话自动继续', 'Auto-resume turned on'),
+                          { variant: 'success' },
+                        );
                       });
                     }}
                   />
                 </View>
-              </SettingsSection>
+              ) : null}
             </View>
           ) : null}
         </>

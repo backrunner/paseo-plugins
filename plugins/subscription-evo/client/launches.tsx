@@ -617,7 +617,15 @@ function LaunchCard({
         if (action === 'check' && result.status === 'unknown')
           setError(c('仍无法确认首条消息已发送', 'The first message could not be confirmed'));
         else if (action === 'cancel')
-          toast.show(c('已撤回定时新对话', 'Schedule withdrawn'), { variant: 'info' });
+          toast.show(
+            launch.recoveryAttempts
+              ? c(
+                  '已停止重试，请核对会话是否已启动',
+                  'Retries stopped. Check whether the conversation started.',
+                )
+              : c('已撤回定时新对话', 'Schedule withdrawn'),
+            { variant: 'info' },
+          );
         else if (action === 'check' && result.status === 'started')
           toast.show(c('已确认会话已启动', 'Conversation confirmed started'), {
             variant: 'success',
@@ -637,7 +645,9 @@ function LaunchCard({
     starting: c('正在启动', 'Starting'),
     started: c('已启动', 'Started'),
     unknown: c('确认中', 'Confirming'),
-    canceled: c('已撤回', 'Withdrawn'),
+    canceled: launch.recoveryAttempts
+      ? c('已停止重试', 'Retries stopped')
+      : c('已撤回', 'Withdrawn'),
   };
   const badgeColor =
     launch.status === 'started'
@@ -666,6 +676,9 @@ function LaunchCard({
     disabled: busy,
   };
   const editable = launch.status === 'scheduled' || launch.status === 'paused';
+  const cancelLabel = launch.recoveryAttempts
+    ? c('停止重试', 'Stop retries')
+    : c('撤回', 'Withdraw');
 
   return (
     <View style={styles.card}>
@@ -718,18 +731,20 @@ function LaunchCard({
       <View style={styles.row}>
         {editable ? (
           <>
-            <QueueAction
-              {...actionProps}
-              icon="Pencil"
-              title={c('编辑', 'Edit')}
-              label={c('编辑', 'Edit')}
-              onPress={() => void openEditor()}
-            />
+            {!launch.recoveryAttempts ? (
+              <QueueAction
+                {...actionProps}
+                icon="Pencil"
+                title={c('编辑', 'Edit')}
+                label={c('编辑', 'Edit')}
+                onPress={() => void openEditor()}
+              />
+            ) : null}
             <QueueAction
               {...actionProps}
               icon="X"
-              title={c('撤回', 'Withdraw')}
-              label={c('撤回', 'Withdraw')}
+              title={cancelLabel}
+              label={cancelLabel}
               onPress={() => void change('cancel')}
             />
           </>

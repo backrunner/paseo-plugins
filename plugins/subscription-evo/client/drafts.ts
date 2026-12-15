@@ -1,4 +1,5 @@
 import type { Job } from '../shared/model';
+import type { ContinuationDraft } from './continuation';
 
 /** Retain slash input when Paseo has already cleared the composer and RPC fails. */
 export const drafts = new Map<string, string>();
@@ -33,6 +34,29 @@ export function keepEditingDraft(key: string, job: Job, draft: EditorDraft) {
   editingDrafts.set(key, { job, draft });
 }
 export const settingsTargets = new Map<string, string>();
+
+// The settings surface can remount while the plugin is running. Unsaved
+// continuation edits stay in this client only, isolated by host and agent.
+const ruleDrafts = new Map<string, ReadonlyMap<string, ContinuationDraft>>();
+const noDrafts = new Map<string, ContinuationDraft>();
+const ruleListeners = new Set<() => void>();
+export function watchRuleDrafts(listener: () => void) {
+  ruleListeners.add(listener);
+  return () => {
+    ruleListeners.delete(listener);
+  };
+}
+export function rulesForHost(host: string): ReadonlyMap<string, ContinuationDraft> {
+  return ruleDrafts.get(host) ?? noDrafts;
+}
+export function updateRuleDraft(host: string, id: string, value: ContinuationDraft | null) {
+  const next = new Map(rulesForHost(host));
+  if (value) next.set(id, value);
+  else next.delete(id);
+  if (next.size) ruleDrafts.set(host, next);
+  else ruleDrafts.delete(host);
+  ruleListeners.forEach((listener) => listener());
+}
 export function keepEditorDraft(key: string, draft: EditorDraft) {
   if (!draft.text && !draft.request) {
     editorDrafts.delete(key);
@@ -62,6 +86,8 @@ export function clearClientState() {
   editorDrafts.clear();
   editingDrafts.clear();
   settingsTargets.clear();
+  ruleDrafts.clear();
+  ruleListeners.clear();
 }
 export const requestId = () =>
   `ui-${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
