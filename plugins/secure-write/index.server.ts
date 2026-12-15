@@ -1,6 +1,5 @@
 import { defineAgentTool, type PluginServerContext } from '@getpaseo/plugin/server';
 import {
-  DEFAULT_CONFIG,
   TIMELINE_KIND,
   listPendingRpc,
   pendingWatch,
@@ -18,7 +17,7 @@ const AGENT_PROMPT_GUIDANCE =
   'When the user needs to supply sensitive values (API keys, passwords, tokens, certificates) to be written into a local file (such as .env, JSON, YAML, TOML, or a key file), use the `secure_write_file` tool instead of asking the user to paste secrets into chat. Never read back, echo, or inspect secret values written by `secure_write_file`.';
 
 export default function contribute(server: PluginServerContext) {
-  let currentConfig: SecureWriteConfig = DEFAULT_CONFIG;
+  let currentConfig: SecureWriteConfig | null = null;
   let lastPaseo: {
     agents: {
       ref(id: string): {
@@ -36,24 +35,24 @@ export default function contribute(server: PluginServerContext) {
   } | null = null;
 
   const settings = server.registerSettings(secureWriteSettings);
-  const applySettings = (state: { status: string; values?: SecureWriteConfig }) => {
-    if (state.status === 'ready' && state.values) {
-      currentConfig = state.values;
-    }
-  };
-  void settings
+  let receivedUpdate = false;
+  const unsubscribeSettings = settings.subscribe((state) => {
+    receivedUpdate = true;
+    currentConfig = state.status === 'ready' ? state.values : null;
+  });
+  const initialSettings = settings
     .read()
-    .then(applySettings)
+    .then((state) => {
+      if (!receivedUpdate && state.status === 'ready') currentConfig = state.values;
+    })
     .catch(() => {});
-  const unsubscribeSettings = settings.subscribe(applySettings);
 
   const sendNotification = async (request: PendingRequest) => {
     if (typeof server.notifications?.send !== 'function') return;
-    const fieldsSummary = request.fields.map((f) => f.label).join(', ');
     const title = request.agentTitle
       ? `Secure Write · ${request.agentTitle}`
       : 'Secure Write request';
-    const body = `${request.displayPath} (${fieldsSummary})`;
+    const body = request.displayPath;
     await server.notifications.send({
       title,
       body,
@@ -68,9 +67,9 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const appendTimeline = async (agentId: string, data: TimelineItemData) => {
-    const append = lastPaseo?.agents.ref(agentId).timeline?.append;
-    if (typeof append !== 'function') return;
-    await append({
+    const timeline = lastPaseo?.agents.ref(agentId).timeline;
+    if (typeof timeline?.append !== 'function') return;
+    await timeline.append({
       type: 'plugin',
       id: `secure-write:${data.requestId}`,
       kind: TIMELINE_KIND,
@@ -129,7 +128,8 @@ export default function contribute(server: PluginServerContext) {
   const removeHook = server.addHook('agent.open.before', async ({ request }, { paseo }) => {
     lastPaseo = paseo;
     if (request.purpose === 'history') return;
-    if (request.background && !currentConfig.allowBackgroundAgents) return;
+    await initialSettings;
+    if (!currentConfig || (request.background && !currentConfig.allowBackgroundAgents)) return;
     const capabilities = (
       request as {
         capabilities?: {

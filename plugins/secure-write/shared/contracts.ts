@@ -160,6 +160,7 @@ export const pendingRequestSchema = z.object({
   sensitivePathKind: sensitivePathKindSchema,
   gitWarning: gitWarningSchema,
   fileExists: z.boolean(),
+  sharedRead: z.boolean().optional(),
   willOverwrite: z.boolean(),
   newFileMode: fileModeSchema,
   mode: writeModeSchema,
@@ -239,6 +240,7 @@ export const submitSecretResultSchema = z.discriminatedUnion('status', [
   z.object({
     status: z.literal('error'),
     error: z.string(),
+    code: z.enum(['busy', 'target_changed', 'write_failed']).optional(),
   }),
 ]);
 export type SubmitSecretResult = z.output<typeof submitSecretResultSchema>;
@@ -261,7 +263,7 @@ export const rejectSecretRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
-    status: z.enum(['cancelled', 'not_found']),
+    status: z.enum(['cancelled', 'not_found', 'busy']),
   }),
 });
 
@@ -274,7 +276,7 @@ export function parseJsonTargetPath(raw: string): string[] {
   let segments: string[];
   if (trimmed.startsWith('/')) {
     const parts = trimmed.slice(1).split('/');
-    if (parts.length === 0 || parts.some((p) => p.length === 0)) {
+    if (parts.some((p) => !p || /~(?![01])/.test(p))) {
       throw new Error(`Invalid JSON pointer path: "${raw}"`);
     }
     segments = parts.map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'));
@@ -302,12 +304,15 @@ export interface ValidatedTargetPlan {
 export function validateToolInputSemantics(
   input: SecureWriteToolInput,
 ): { ok: true; plan: ValidatedTargetPlan } | { ok: false; error: string } {
-  if (input.path.includes('\0')) {
-    return { ok: false, error: 'Target path must not contain null bytes.' };
+  if (!input.path.trim() || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(input.path)) {
+    return { ok: false, error: 'Target path must be nonempty and free of control characters.' };
   }
 
   const seenFieldIds = new Set<string>();
   for (const field of input.fields) {
+    if (Object.hasOwn(Object.prototype, field.id) || field.id === 'prototype') {
+      return { ok: false, error: `Reserved field id "${field.id}".` };
+    }
     if (seenFieldIds.has(field.id)) {
       return { ok: false, error: `Duplicate field id "${field.id}".` };
     }
@@ -353,7 +358,8 @@ export function validateToolInputSemantics(
         };
       }
       allPaths.push({ fieldId: field.id, raw, segments });
-      targets[field.id] = segments.join('.');
+      // Keep the pointer notation when a literal dot is part of a key.
+      targets[field.id] = raw;
       jsonSegments[field.id] = segments;
     }
     for (let i = 0; i < allPaths.length; i++) {

@@ -106,3 +106,22 @@ test('inspectTargetPath detects git tracked vs not-ignored vs ignored files', as
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('dangling parent links resolve outside the workspace before directories are created', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'secure-write-parent-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'workspace');
+  await mkdir(workspace);
+  await symlink('../outside', path.join(workspace, 'configs'), 'dir');
+  const target = await inspectTargetPath('configs/missing/.env', workspace, {
+    homedir: root,
+    skipGitCheck: true,
+  });
+  assert.equal(target.outsideWorkspace, true);
+  assert.equal(target.displayPath, '~/outside/missing/.env');
+  assert.equal(target.symlinkTarget, target.resolvedPath);
+  assert.equal(
+    (await inspectTargetPath('..config', workspace, { skipGitCheck: true })).outsideWorkspace,
+    false,
+  );
+});

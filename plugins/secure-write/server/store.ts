@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentToolResult, PluginHookAgent } from '@getpaseo/plugin/server';
 import {
-  DEFAULT_CONFIG,
   requiresRiskConfirmation,
   validateToolInputSemantics,
   type PendingRequest,
@@ -13,14 +12,18 @@ import {
   type ValidatedTargetPlan,
 } from '../shared/contracts';
 import { inspectTargetPath, type InspectedTargetPath } from './paths';
-import { executeSecureWrite, prepareWritePreview, redactSecretValues } from './writers';
+import { executeSecureWrite, prepareWritePreview, TargetChangedError } from './writers';
 
 interface InternalPendingRequest {
   summary: PendingRequest;
   input: SecureWriteToolInput;
   plan: ValidatedTargetPlan;
   inspected: InspectedTargetPath;
+  cwd: string;
+  background: boolean;
   submitting: boolean;
+  committing: boolean;
+  expire: () => void;
   timer: ReturnType<typeof setTimeout>;
   signal: AbortSignal;
   onAbort: () => void;
@@ -28,7 +31,7 @@ interface InternalPendingRequest {
 }
 
 export interface SecureWriteBrokerDeps {
-  getConfig: () => SecureWriteConfig;
+  getConfig: () => SecureWriteConfig | null;
   now?: () => number;
   homedir?: string;
   skipGitCheck?: boolean;
@@ -37,9 +40,10 @@ export interface SecureWriteBrokerDeps {
 }
 
 export class SecureWriteBroker {
+  private disposed = false;
   private readonly pending = new Map<string, InternalPendingRequest>();
   private readonly subscribers = new Set<(requests: PendingRequest[]) => void>();
-  private readonly getConfig: () => SecureWriteConfig;
+  private readonly getConfig: () => SecureWriteConfig | null;
   private readonly now: () => number;
   private readonly homedir?: string;
   private readonly skipGitCheck?: boolean;
@@ -86,7 +90,7 @@ export class SecureWriteBroker {
   private emitTimeline(
     summary: PendingRequest,
     status: RequestStatus,
-    extra?: { createdFile?: boolean; resolvedAt?: number },
+    extra?: { createdFile?: boolean; resolvedAt?: number; targetsWritten?: string[] },
   ): void {
     if (!this.onTimelineUpdate) return;
     const data: TimelineItemData = {
@@ -98,7 +102,7 @@ export class SecureWriteBroker {
       mode: summary.mode,
       reason: summary.reason,
       fieldLabels: summary.fields.map((f) => f.label),
-      targetKeys: summary.previewEntries.map((e) => e.key),
+      targetKeys: extra?.targetsWritten ?? summary.previewEntries.map((e) => e.key),
       createdFile: extra?.createdFile,
       createdAt: summary.createdAt,
       expiresAt: summary.expiresAt,
@@ -126,7 +130,10 @@ export class SecureWriteBroker {
       return { isError: true, text: semantic.error };
     }
 
-    const config = this.getConfig() ?? DEFAULT_CONFIG;
+    const config = this.getConfig();
+    if (!config || (context.agent.background && !config.allowBackgroundAgents)) {
+      return { isError: true, text: 'Secure Write is unavailable with the current settings.' };
+    }
 
     let inspected: InspectedTargetPath;
     try {
@@ -162,6 +169,7 @@ export class SecureWriteBroker {
         semantic.plan,
         inspected.resolvedPath,
         inspected.fileExists,
+        inspected.fileVersion,
       );
     } catch (error) {
       return {
@@ -170,7 +178,7 @@ export class SecureWriteBroker {
       };
     }
 
-    if (context.signal.aborted) {
+    if (context.signal.aborted || this.disposed) {
       return {
         isError: true,
         text: 'Secure write request was cancelled before prompting the user.',
@@ -199,6 +207,9 @@ export class SecureWriteBroker {
       fileExists: inspected.fileExists,
       willOverwrite: preview.willOverwrite,
       newFileMode: config.newFileMode,
+      sharedRead:
+        process.platform !== 'win32' &&
+        ((inspected.existingMode ?? Number.parseInt(config.newFileMode, 8)) & 0o044) !== 0,
       mode: input.mode,
       reason: input.reason,
       fields: input.fields,
@@ -217,6 +228,7 @@ export class SecureWriteBroker {
       };
 
       const onAbort = () => {
+        if (entry.committing) return;
         const removed = this.removeEntry(requestId);
         if (!removed) return;
         this.emitTimeline(removed.summary, 'aborted', { resolvedAt: this.now() });
@@ -230,7 +242,8 @@ export class SecureWriteBroker {
         });
       };
 
-      const timer = setTimeout(() => {
+      const expire = () => {
+        if (entry.committing) return;
         const removed = this.removeEntry(requestId);
         if (!removed) return;
         this.emitTimeline(removed.summary, 'expired', { resolvedAt: this.now() });
@@ -242,7 +255,8 @@ export class SecureWriteBroker {
             path: removed.summary.displayPath,
           },
         });
-      }, timeoutMs);
+      };
+      const timer = setTimeout(expire, timeoutMs);
       (timer as { unref?: () => void }).unref?.();
 
       context.signal.addEventListener('abort', onAbort, { once: true });
@@ -252,7 +266,11 @@ export class SecureWriteBroker {
         input,
         plan: semantic.plan,
         inspected,
+        cwd: context.agent.cwd,
+        background: context.agent.background,
         submitting: false,
+        committing: false,
+        expire,
         timer,
         signal: context.signal,
         onAbort,
@@ -274,17 +292,24 @@ export class SecureWriteBroker {
     confirmRisk?: boolean;
   }): Promise<SubmitSecretResult> {
     const entry = this.pending.get(input.requestId);
-    if (!entry) {
+    if (entry && this.now() >= entry.summary.expiresAt) entry.expire();
+    if (!entry || !this.pending.has(input.requestId)) {
       return {
         status: 'not_found',
         error: 'This secure write request is no longer active.',
       };
     }
 
-    if (entry.submitting) {
+    if (
+      [...this.pending.values()].some(
+        (pending) =>
+          pending.submitting && pending.inspected.resolvedPath === entry.inspected.resolvedPath,
+      )
+    ) {
       return {
         status: 'error',
-        error: 'This request is already being written.',
+        code: 'busy',
+        error: 'A write to this file is in progress.',
       };
     }
 
@@ -315,15 +340,44 @@ export class SecureWriteBroker {
       };
     }
 
-    if (nonEmptyCount === 0 && (entry.input.mode === 'dotenv' || entry.input.mode === 'json')) {
+    if (nonEmptyCount === 0) {
       return {
         status: 'validation_error',
         error: 'Enter at least one value, or decline the request.',
       };
     }
 
+    const checkActive = () => {
+      if (this.now() >= entry.summary.expiresAt) entry.expire();
+      if (!this.pending.has(input.requestId)) throw new Error('Request ended.');
+      const config = this.getConfig();
+      if (
+        !config ||
+        (entry.background && !config.allowBackgroundAgents) ||
+        (entry.summary.outsideWorkspace && config.pathPolicy === 'workspace-only') ||
+        (!entry.summary.fileExists && config.newFileMode !== entry.summary.newFileMode)
+      ) {
+        throw new TargetChangedError();
+      }
+    };
     entry.submitting = true;
     try {
+      checkActive();
+      const current = await inspectTargetPath(entry.input.path, entry.cwd, {
+        homedir: this.homedir,
+        skipGitCheck: this.skipGitCheck,
+      });
+      const approved = entry.inspected;
+      if (
+        current.realCwd !== approved.realCwd ||
+        current.resolvedPath !== approved.resolvedPath ||
+        current.fileVersion !== approved.fileVersion ||
+        current.gitWarning !== approved.gitWarning ||
+        current.symlinkTarget !== approved.symlinkTarget
+      ) {
+        throw new TargetChangedError();
+      }
+      checkActive();
       const outcome = await executeSecureWrite(
         entry.input,
         entry.plan,
@@ -332,25 +386,31 @@ export class SecureWriteBroker {
         {
           newFileMode: entry.summary.newFileMode,
           signal: entry.signal,
+          expectedVersion: approved.fileVersion,
+          beforeCommit: () => {
+            // Once the OS has the publish operation, only its result can settle this request.
+            checkActive();
+            entry.committing = true;
+          },
         },
       );
 
       // Remove only after the atomic write succeeds.
-      const removed = this.removeEntry(input.requestId);
-      const targetEntry = removed ?? entry;
+      this.removeEntry(input.requestId);
       const resolvedAt = this.now();
 
-      this.emitTimeline(targetEntry.summary, 'written', {
+      this.emitTimeline(entry.summary, 'written', {
         createdFile: outcome.createdFile,
+        targetsWritten: outcome.targetsWritten,
         resolvedAt,
       });
 
-      targetEntry.settle({
-        text: `Securely wrote ${outcome.fieldsWritten} secret field(s) to ${targetEntry.summary.displayPath} (${targetEntry.summary.mode} mode) directly from user input, bypassing agent context. Do NOT read back, print, or inspect the secret values written to this file.`,
+      entry.settle({
+        text: `Securely wrote ${outcome.fieldsWritten} secret field(s) to ${entry.summary.displayPath} (${entry.summary.mode} mode) directly from user input, bypassing agent context. Do NOT read back, print, or inspect the secret values written to this file.`,
         structuredContent: {
           status: 'written',
-          path: targetEntry.summary.displayPath,
-          mode: targetEntry.summary.mode,
+          path: entry.summary.displayPath,
+          mode: entry.summary.mode,
           targetsWritten: outcome.targetsWritten,
           fieldsWritten: outcome.fieldsWritten,
           createdFile: outcome.createdFile,
@@ -360,23 +420,40 @@ export class SecureWriteBroker {
 
       return {
         status: 'written',
-        path: targetEntry.summary.displayPath,
+        path: entry.summary.displayPath,
         createdFile: outcome.createdFile,
         fieldsWritten: outcome.fieldsWritten,
       };
     } catch (error) {
+      entry.committing = false;
       entry.submitting = false;
-      const rawMessage = error instanceof Error ? error.message : 'Failed to write file.';
-      return {
-        status: 'error',
-        error: redactSecretValues(rawMessage, input.values),
-      };
+      if (entry.signal.aborted || this.disposed) entry.onAbort();
+      if (this.now() >= entry.summary.expiresAt) entry.expire();
+      if (!this.pending.has(input.requestId)) {
+        return { status: 'not_found', error: 'This request is no longer active.' };
+      }
+      if (error instanceof TargetChangedError) {
+        this.removeEntry(input.requestId);
+        this.emitTimeline(entry.summary, 'aborted', { resolvedAt: this.now() });
+        entry.settle({
+          isError: true,
+          text: error.message,
+          structuredContent: {
+            status: 'aborted',
+            path: entry.summary.displayPath,
+          },
+        });
+        return { status: 'error', code: 'target_changed', error: error.message };
+      }
+      // Never forward arbitrary exception text from a write containing user input.
+      return { status: 'error', code: 'write_failed', error: 'Could not write the target file.' };
     }
   }
 
-  reject(requestId: string): { ok: boolean; status: 'cancelled' | 'not_found' } {
+  reject(requestId: string): { ok: boolean; status: 'cancelled' | 'not_found' | 'busy' } {
     const entry = this.pending.get(requestId);
-    if (!entry || entry.submitting) {
+    if (entry?.submitting) return { ok: false, status: 'busy' };
+    if (!entry) {
       return { ok: false, status: 'not_found' };
     }
     this.removeEntry(requestId);
@@ -393,19 +470,8 @@ export class SecureWriteBroker {
   }
 
   dispose(): void {
-    for (const requestId of [...this.pending.keys()]) {
-      const entry = this.removeEntry(requestId);
-      if (!entry) continue;
-      this.emitTimeline(entry.summary, 'aborted', { resolvedAt: this.now() });
-      entry.settle({
-        isError: true,
-        text: 'Secure Write plugin stopped before the request completed. No file was modified.',
-        structuredContent: {
-          status: 'aborted',
-          path: entry.summary.displayPath,
-        },
-      });
-    }
+    this.disposed = true;
+    for (const entry of this.pending.values()) entry.onAbort();
     this.subscribers.clear();
   }
 }

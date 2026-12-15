@@ -118,3 +118,23 @@ test('requiresRiskConfirmation flags outside-workspace or sensitive paths', () =
     true,
   );
 });
+
+test('field ids cannot shadow form state and JSON pointer previews retain literal dots', () => {
+  const input = (id: string) =>
+    secureWriteToolInputSchema.parse({
+      mode: 'json',
+      path: 'settings.json',
+      reason: 'Configuration',
+      fields: [{ id, label: 'Key', target: '/service.token' }],
+    });
+  for (const id of ['__proto__', 'constructor', 'toString']) {
+    assert.equal(validateToolInputSemantics(input(id)).ok, false);
+  }
+  const semantic = validateToolInputSemantics(input('token'));
+  assert.ok(semantic.ok);
+  assert.equal(semantic.plan.targets.token, '/service.token');
+  assert.throws(() => parseJsonTargetPath('/invalid~2path'), /Invalid/);
+  for (const path of ['  ', 'a\nb', 'config\u202e.txt']) {
+    assert.equal(validateToolInputSemantics({ ...input('key'), path }).ok, false);
+  }
+});

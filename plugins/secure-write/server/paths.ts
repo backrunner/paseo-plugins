@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { lstat, readlink, realpath, stat } from 'node:fs/promises';
+import { lstat, readlink, realpath } from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GitWarning, SensitivePathKind } from '../shared/contracts';
@@ -17,6 +18,7 @@ export interface InspectedTargetPath {
   fileExists: boolean;
   isDirectory: boolean;
   existingMode: number | null;
+  fileVersion: string | null;
 }
 
 export function expandUserPath(rawPath: string, cwd: string, homedir = os.homedir()): string {
@@ -38,66 +40,55 @@ export async function resolveCanonicalPath(
   maxSymlinkHops = 16,
 ): Promise<{ canonicalPath: string; symlinkTarget: string | null }> {
   let current = path.resolve(targetPath);
-  let firstSymlinkTarget: string | null = null;
-
-  for (let hop = 0; hop < maxSymlinkHops; hop++) {
+  const missing: string[] = [];
+  let hops = 0;
+  while (true) {
     try {
       const info = await lstat(current);
       if (info.isSymbolicLink()) {
-        const link = await readlink(current);
-        const next = path.resolve(path.dirname(current), link);
-        if (firstSymlinkTarget === null) {
-          firstSymlinkTarget = next;
-        }
-        current = next;
+        if (++hops > maxSymlinkHops) throw new Error('Too many levels of symbolic links.');
+        const parent = await realpath(path.dirname(current));
+        current = path.resolve(parent, await readlink(current));
         continue;
       }
-      const real = await realpath(current);
+      if (missing.length && !info.isDirectory()) {
+        throw new Error('A parent of the target path is not a directory.');
+      }
+      const canonicalPath = path.join(await realpath(current), ...missing);
       return {
-        canonicalPath: real,
-        symlinkTarget: firstSymlinkTarget ? real : null,
+        canonicalPath,
+        symlinkTarget: hops || canonicalPath !== path.resolve(targetPath) ? canonicalPath : null,
       };
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        throw error;
-      }
-      // Walk up until we find an existing ancestor to canonicalize.
-      const missingSegments: string[] = [];
-      let cursor = current;
-      while (true) {
-        const parent = path.dirname(cursor);
-        if (parent === cursor) {
-          return {
-            canonicalPath: path.join(cursor, ...missingSegments),
-            symlinkTarget: firstSymlinkTarget,
-          };
-        }
-        missingSegments.unshift(path.basename(cursor));
-        cursor = parent;
-        try {
-          const realAncestor = await realpath(cursor);
-          const resolved = path.join(realAncestor, ...missingSegments);
-          return {
-            canonicalPath: resolved,
-            symlinkTarget: firstSymlinkTarget ? resolved : null,
-          };
-        } catch (ancestorError) {
-          const ancestorCode = (ancestorError as NodeJS.ErrnoException).code;
-          if (ancestorCode !== 'ENOENT' && ancestorCode !== 'ENOTDIR') {
-            throw ancestorError;
-          }
-        }
-      }
+      // lstat each ancestor so a dangling directory link is never treated as a missing folder.
+      const parent = path.dirname(current);
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === current) throw error;
+      missing.unshift(path.basename(current));
+      current = parent;
     }
   }
+}
 
-  throw new Error(`Too many levels of symbolic links while resolving "${targetPath}".`);
+export function fileVersion(info: BigIntStats): string {
+  return [info.dev, info.ino, info.size, info.ctimeNs, info.mtimeNs, info.mode].join(':');
+}
+
+export async function inspectFile(targetPath: string) {
+  try {
+    const info = await lstat(targetPath, { bigint: true });
+    if (!info.isFile() && !info.isDirectory()) {
+      throw new Error('Secure Write requires a regular file.');
+    }
+    return info;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return null;
+  }
 }
 
 export function isPathInsideDirectory(targetPath: string, baseDir: string): boolean {
   const rel = path.relative(baseDir, targetPath);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 const SHELL_PROFILE_BASENAMES = new Set([
@@ -198,9 +189,12 @@ export async function detectGitWarning(
 ): Promise<GitWarning> {
   if (outsideWorkspace) return null;
   const rel = path.relative(realCwd, canonicalPath);
-  if (!rel || rel.startsWith('..')) return null;
+  if (!rel) return null;
 
-  const trackedCode = await runGit(['ls-files', '--error-unmatch', '--', rel], realCwd);
+  const trackedCode = await runGit(
+    ['--literal-pathspecs', 'ls-files', '--error-unmatch', '--', rel],
+    realCwd,
+  );
   if (trackedCode === 0) return 'tracked';
 
   const ignoreCode = await runGit(['check-ignore', '-q', '--', rel], realCwd);
@@ -228,20 +222,8 @@ export async function inspectTargetPath(
   const sensitivePathKind =
     classifySensitivePath(resolvedPath, homedir) ?? classifySensitivePath(resolvedPath, realHome);
 
-  let fileExists = false;
-  let isDirectory = false;
-  let existingMode: number | null = null;
-  try {
-    const info = await stat(resolvedPath);
-    fileExists = true;
-    isDirectory = info.isDirectory();
-    existingMode = info.mode & 0o777;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      throw error;
-    }
-  }
+  const info = await inspectFile(resolvedPath);
+  const isDirectory = info?.isDirectory() ?? false;
 
   const displayPath = formatDisplayPath(resolvedPath, realCwd, outsideWorkspace, realHome);
   const gitWarning =
@@ -259,8 +241,9 @@ export async function inspectTargetPath(
     outsideWorkspace,
     sensitivePathKind,
     gitWarning,
-    fileExists,
+    fileExists: info !== null,
     isDirectory,
-    existingMode,
+    existingMode: info ? Number(info.mode & 0o777n) : null,
+    fileVersion: info ? fileVersion(info) : null,
   };
 }

@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { link, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { fileVersion, inspectFile } from './paths';
 import type {
   NewFileMode,
   PreviewEntry,
@@ -41,11 +43,12 @@ export function formatDotenvValue(value: string): string {
 interface DotenvEntrySpan {
   key: string;
   prefix: string;
+  suffix: string;
   startLine: number;
   endLine: number;
 }
 
-function endsUnescapedQuote(segment: string, quote: '"' | "'"): boolean {
+function closingQuoteIndex(segment: string, quote: string): number {
   let escaped = false;
   for (let i = 0; i < segment.length; i++) {
     const ch = segment[i];
@@ -58,10 +61,10 @@ function endsUnescapedQuote(segment: string, quote: '"' | "'"): boolean {
       continue;
     }
     if (ch === quote) {
-      return true;
+      return i;
     }
   }
-  return false;
+  return -1;
 }
 
 export function scanDotenvEntries(content: string): {
@@ -87,16 +90,24 @@ export function scanDotenvEntries(content: string): {
     const rest = match[4].trimStart();
     let endLine = i;
 
-    if (rest.startsWith('"') || rest.startsWith("'")) {
-      const quote = rest[0] as '"' | "'";
-      let closed = endsUnescapedQuote(rest.slice(1), quote);
-      while (!closed && endLine + 1 < rawLines.length) {
-        endLine++;
-        closed = endsUnescapedQuote(rawLines[endLine], quote);
+    let tail = rest;
+    const quote = rest[0];
+    if (quote === '"' || quote === "'" || quote === '`') {
+      let segment = rest.slice(1);
+      let end = closingQuoteIndex(segment, quote);
+      while (end < 0 && endLine + 1 < rawLines.length) {
+        segment = rawLines[++endLine];
+        end = closingQuoteIndex(segment, quote);
+      }
+      if (end < 0) throw new Error('Unterminated quoted value in target .env file.');
+      tail = segment.slice(end + 1);
+      if (tail.trim() && !tail.trimStart().startsWith('#')) {
+        throw new Error('Unexpected content after a quoted .env value.');
       }
     }
-
-    entries.push({ key, prefix, startLine: i, endLine });
+    const comment = tail.indexOf('#');
+    const suffix = comment < 0 ? '' : ' ' + tail.slice(comment);
+    entries.push({ key, prefix, suffix, startLine: i, endLine });
     i = endLine;
   }
 
@@ -121,7 +132,7 @@ export function applyDotenvUpdates(
     const span = spansByStart.get(i);
     if (span && updateMap.has(span.key)) {
       const formatted = formatDotenvValue(updateMap.get(span.key)!);
-      outputLines.push(`${span.prefix}${span.key}=${formatted}`);
+      outputLines.push(`${span.prefix}${span.key}=${formatted}${span.suffix}`);
       updatedKeys.add(span.key);
       i = span.endLine;
       continue;
@@ -157,7 +168,7 @@ function inspectJsonPath(
   let cursor: Record<string, unknown> = root;
   for (let i = 0; i < segments.length - 1; i++) {
     const seg = segments[i];
-    if (!(seg in cursor)) {
+    if (!Object.hasOwn(cursor, seg)) {
       return { exists: false };
     }
     const next = cursor[seg];
@@ -170,7 +181,10 @@ function inspectJsonPath(
     cursor = next;
   }
   const leaf = segments[segments.length - 1];
-  return { exists: Object.prototype.hasOwnProperty.call(cursor, leaf) };
+  if (Object.hasOwn(cursor, leaf) && cursor[leaf] !== null && typeof cursor[leaf] === 'object') {
+    return { exists: true, conflictError: 'Cannot replace a JSON object or array with a secret.' };
+  }
+  return { exists: Object.hasOwn(cursor, leaf) };
 }
 
 export function applyJsonUpdates(
@@ -192,6 +206,8 @@ export function applyJsonUpdates(
 
   const indent = trimmed.length > 0 ? detectJsonIndent(existingContent) : 2;
   for (const { segments, value } of updates) {
+    const { conflictError } = inspectJsonPath(root, segments);
+    if (conflictError) throw new Error(conflictError);
     let cursor: Record<string, unknown> = root;
     for (let i = 0; i < segments.length - 1; i++) {
       const seg = segments[i];
@@ -247,13 +263,48 @@ export function applyRawContent(value: string, trailingNewline: boolean): string
   return `${value}\n`;
 }
 
+export class TargetChangedError extends Error {
+  constructor() {
+    super('Target changed since preview. Request a new preview before writing.');
+  }
+}
+
+async function readForMerge(
+  targetPath: string,
+  expectedVersion?: string | null,
+  signal?: AbortSignal,
+): Promise<string> {
+  const file = await open(
+    targetPath,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const info = await file.stat({ bigint: true });
+    if (
+      !info.isFile() ||
+      (expectedVersion !== undefined && fileVersion(info) !== expectedVersion)
+    ) {
+      throw new TargetChangedError();
+    }
+    const bytes = await file.readFile({ signal });
+    if (bytes.includes(0)) throw new Error('Cannot merge a binary file.');
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } finally {
+    await file.close();
+  }
+}
+
 export async function prepareWritePreview(
   input: SecureWriteToolInput,
   plan: ValidatedTargetPlan,
   resolvedPath: string,
   fileExists: boolean,
+  expectedVersion?: string | null,
 ): Promise<PreparedWritePreview> {
-  const existingContent = fileExists ? await readFile(resolvedPath, 'utf8') : '';
+  const existingContent =
+    fileExists && (input.mode === 'dotenv' || input.mode === 'json')
+      ? await readForMerge(resolvedPath, expectedVersion)
+      : '';
 
   if (input.mode === 'dotenv') {
     const existingKeys = new Set(scanDotenvEntries(existingContent).entries.map((e) => e.key));
@@ -340,71 +391,57 @@ export async function prepareWritePreview(
   };
 }
 
-export function redactSecretValues(
-  message: string,
-  values: Readonly<Record<string, string>>,
-): string {
-  let sanitized = message;
-  for (const val of Object.values(values)) {
-    if (val && val.length >= 4 && sanitized.includes(val)) {
-      sanitized = sanitized.split(val).join('[REDACTED]');
-    }
-  }
-  return sanitized;
+interface WriteOptions {
+  newFileMode: NewFileMode;
+  signal?: AbortSignal;
+  expectedVersion?: string | null;
+  beforeCommit?: () => void;
 }
 
-export async function writeFileAtomically(
+async function writeFileAtomically(
   targetPath: string,
   content: string,
-  options: {
-    createDirectories: boolean;
-    newFileMode: NewFileMode;
-    signal?: AbortSignal;
-  },
-): Promise<{ createdFile: boolean }> {
+  options: WriteOptions & { createDirectories: boolean; version: string | null; mode: number },
+): Promise<void> {
   const dir = path.dirname(targetPath);
-  if (options.createDirectories) {
-    await mkdir(dir, { recursive: true });
+  if (options.signal?.aborted) throw new Error('Write aborted.');
+  if (options.createDirectories) await mkdir(dir, { recursive: true });
+  if (options.expectedVersion !== undefined && (await realpath(dir)) !== dir) {
+    throw new TargetChangedError();
   }
 
-  let existingMode: number | null = null;
-  let createdFile = true;
-  try {
-    const info = await stat(targetPath);
-    if (info.isDirectory()) {
-      throw new Error('Target path is a directory, not a file.');
-    }
-    existingMode = info.mode & 0o777;
-    createdFile = false;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT') {
-      throw error;
-    }
-  }
-
-  const desiredMode = existingMode ?? Number.parseInt(options.newFileMode, 8);
-  const tmpName = `.${path.basename(targetPath)}.secure-write-${randomBytes(8).toString('hex')}.tmp`;
-  const tmpPath = path.join(dir, tmpName);
+  const tmpPath = path.join(dir, `.secure-write-${randomBytes(16).toString('hex')}.tmp`);
+  const tmp = await open(tmpPath, 'wx', 0o600);
   let renamed = false;
-
   try {
-    await writeFile(tmpPath, content, {
-      encoding: 'utf8',
-      mode: desiredMode,
-      flag: 'wx',
-      signal: options.signal,
-    });
-    await chmod(tmpPath, desiredMode);
-    await rename(tmpPath, targetPath);
-    renamed = true;
-  } finally {
-    if (!renamed) {
-      await unlink(tmpPath).catch(() => {});
+    try {
+      await tmp.writeFile(content, { encoding: 'utf8', signal: options.signal });
+      await tmp.chmod(options.mode);
+    } finally {
+      await tmp.close();
     }
+    if (options.expectedVersion !== undefined && (await realpath(dir)) !== dir) {
+      throw new TargetChangedError();
+    }
+    const current = await inspectFile(targetPath);
+    if ((current ? fileVersion(current) : null) !== options.version) throw new TargetChangedError();
+    if (options.signal?.aborted) throw new Error('Write aborted.');
+    options.beforeCommit?.();
+    if (options.version === null) {
+      // Publish a complete new file without replacing a file created after the check.
+      try {
+        await link(tmpPath, targetPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new TargetChangedError();
+        throw error;
+      }
+    } else {
+      await rename(tmpPath, targetPath);
+      renamed = true;
+    }
+  } finally {
+    if (!renamed) await unlink(tmpPath).catch(() => {});
   }
-
-  return { createdFile };
 }
 
 export async function executeSecureWrite(
@@ -412,26 +449,22 @@ export async function executeSecureWrite(
   plan: ValidatedTargetPlan,
   resolvedPath: string,
   values: Readonly<Record<string, string>>,
-  options: {
-    newFileMode: NewFileMode;
-    signal?: AbortSignal;
-  },
+  options: WriteOptions,
 ): Promise<SecureWriteOutcome> {
   const createDirectories = input.createDirectories !== false;
-  let existingContent = '';
-  let fileExists = false;
-  try {
-    existingContent = await readFile(resolvedPath, {
-      encoding: 'utf8',
-      signal: options.signal,
-    });
-    fileExists = true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT') {
-      throw error;
-    }
+  const info = await inspectFile(resolvedPath);
+  const fileExists = info !== null;
+  const version = info ? fileVersion(info) : null;
+  if (
+    info?.isDirectory() ||
+    (options.expectedVersion !== undefined && options.expectedVersion !== version)
+  ) {
+    throw new TargetChangedError();
   }
+  const existingContent =
+    fileExists && (input.mode === 'dotenv' || input.mode === 'json')
+      ? await readForMerge(resolvedPath, version, options.signal)
+      : '';
 
   let nextContent: string;
   const targetsWritten: string[] = [];
@@ -477,14 +510,15 @@ export async function executeSecureWrite(
     nextContent = applyRawContent(values[field.id] ?? '', input.trailingNewline !== false);
   }
 
-  const { createdFile } = await writeFileAtomically(resolvedPath, nextContent, {
+  await writeFileAtomically(resolvedPath, nextContent, {
+    ...options,
     createDirectories,
-    newFileMode: options.newFileMode,
-    signal: options.signal,
+    version,
+    mode: info ? Number(info.mode & 0o777n) : Number.parseInt(options.newFileMode, 8),
   });
 
   return {
-    createdFile,
+    createdFile: !fileExists,
     fieldsWritten: targetsWritten.length,
     targetsWritten,
   };

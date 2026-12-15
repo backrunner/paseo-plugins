@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -11,7 +11,6 @@ import {
   executeSecureWrite,
   formatDotenvValue,
   prepareWritePreview,
-  redactSecretValues,
 } from './writers';
 
 test('formatDotenvValue quotes special characters safely without corrupting secrets', () => {
@@ -131,9 +130,53 @@ test('executeSecureWrite writes atomically with 0600 permissions for new files a
   }
 });
 
-test('redactSecretValues scrubs any accidental secret occurrences from error strings', () => {
+test('dotenv preserves inline comments and refuses ambiguous quoted values', () => {
+  const updates = [{ key: 'A', value: 'sample' }];
   assert.equal(
-    redactSecretValues('Write failed near sk-secret-9999 on disk', { k: 'sk-secret-9999' }),
-    'Write failed near [REDACTED] on disk',
+    applyDotenvUpdates('A="a#b" # local\nB=keep\n', updates),
+    'A=sample # local\nB=keep\n',
   );
+  assert.throws(() => applyDotenvUpdates('A="unclosed\nB=keep\n', updates), /Unterminated/);
+  assert.throws(() => applyDotenvUpdates('A="broken\nB="keep"\n', updates), /Unexpected/);
+});
+
+test('JSON updates refuse to discard existing nested settings', () => {
+  for (const original of ['{"auth":{"url":"example"}}', '{"auth":["keep"]}']) {
+    assert.throws(
+      () => applyJsonUpdates(original, [{ segments: ['auth'], value: 'sample' }]),
+      /object or array/,
+    );
+  }
+});
+
+test('a cancelled publication removes its temporary file without replacing the original', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'secure-write-cleanup-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const target = path.join(dir, '.env');
+  await writeFile(target, 'B=keep\n');
+  const input = secureWriteToolInputSchema.parse({
+    path: '.env',
+    mode: 'dotenv',
+    reason: 'Fixture',
+    fields: [{ id: 'A', label: 'A' }],
+  });
+  const semantic = validateToolInputSemantics(input);
+  assert.ok(semantic.ok);
+  await assert.rejects(
+    executeSecureWrite(
+      input,
+      semantic.plan,
+      target,
+      { A: 'test' },
+      {
+        newFileMode: '0600',
+        beforeCommit: () => {
+          throw new Error('Cancelled');
+        },
+      },
+    ),
+    /Cancelled/,
+  );
+  assert.deepEqual(await readdir(dir), ['.env']);
+  assert.equal(await readFile(target, 'utf8'), 'B=keep\n');
 });
