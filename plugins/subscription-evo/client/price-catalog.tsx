@@ -150,12 +150,12 @@ export function PriceCatalog({
             flexWrap: 'wrap',
           }}
         >
-          <Text style={muted}>{c('基础价 · 美元/百万 Token', 'Base USD / 1M tokens')}</Text>
+          <Text style={muted}>{c('基础价（美元/百万 Token）', 'Base USD / 1M tokens')}</Text>
           <ExternalLink
             href={PRICE_SOURCE}
             accessibilityLabel={c('查看 LiteLLM 价格来源', 'View LiteLLM price source')}
           >
-            <Text style={[muted, { color: colors.foreground }]}>LiteLLM · {PRICE_DATE}</Text>
+            <Text style={[muted, { color: colors.foreground }]}>LiteLLM ({PRICE_DATE})</Text>
           </ExternalLink>
         </View>
         <View style={{ flex: 1, minHeight: 0 }}>

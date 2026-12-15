@@ -218,7 +218,7 @@ export const usageChartHtml = `<!doctype html>
               class: 'slot',
               tabindex: i === 0 ? 0 : -1,
               role: 'button',
-              'aria-label': pt.label + ' · ' + pt.totalLabel + ' tokens · ' + pt.costLabel,
+              'aria-label': [pt.label, pt.totalLabel + ' tokens', pt.costLabel].join(zh ? '，' : ', '),
             });
             el(group, 'rect', {
               class: 'highlight',

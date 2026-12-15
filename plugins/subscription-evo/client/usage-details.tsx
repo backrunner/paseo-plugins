@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { Pressable, Text, View, type TextStyle } from 'react-native';
 import type { PluginHostProps } from '@getpaseo/plugin/client';
-import { Icon, ProviderIcon } from '@getpaseo/plugin/client/ui';
+import { Icon, ProviderIcon, TextInput } from '@getpaseo/plugin/client/ui';
 import type {
   CalibratedWindowCard,
   UsageDashboardOutput,
@@ -29,10 +29,14 @@ export function usageStyles({ colors, fontSize }: Theme) {
 function Disclosure({
   theme,
   heading,
+  dense = false,
+  accessibilityLabel,
   children,
 }: {
   theme: Theme;
   heading: ReactNode;
+  dense?: boolean;
+  accessibilityLabel?: string;
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -41,6 +45,7 @@ function Disclosure({
     <View>
       <Pressable
         accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel}
         accessibilityState={{ expanded: open }}
         onPress={() => setOpen(!open)}
         onHoverIn={() => setHover(true)}
@@ -49,7 +54,7 @@ function Disclosure({
           flexDirection: 'row',
           alignItems: 'center',
           gap: 10,
-          paddingVertical: 12,
+          paddingVertical: dense ? 8 : 12,
           paddingHorizontal: 10,
           minHeight: 46,
           borderRadius: 8,
@@ -232,6 +237,39 @@ function percent(value: number) {
   return value > 0 && value < 0.1 ? '<0.1%' : Number(value.toFixed(1)) + '%';
 }
 
+function ShowAll({
+  theme,
+  expanded,
+  label,
+  onPress,
+}: {
+  theme: Theme;
+  expanded: boolean;
+  label: string;
+  onPress(): void;
+}) {
+  const [hover, setHover] = useState(false);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ expanded }}
+      onPress={onPress}
+      onHoverIn={() => setHover(true)}
+      onHoverOut={() => setHover(false)}
+      style={({ pressed }) => ({
+        minHeight: 44,
+        alignItems: 'center',
+        justifyContent: 'center',
+        borderRadius: 6,
+        backgroundColor: pressed || hover ? theme.colors.surface2 : theme.colors.surface1,
+      })}
+    >
+      <Text style={usageStyles(theme).body}>{label}</Text>
+    </Pressable>
+  );
+}
+
 export function ModelUsage({
   theme,
   data,
@@ -328,24 +366,16 @@ export function ModelUsage({
         })}
       </View>
       {sorted.length > limit ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ expanded: all }}
+        <ShowAll
+          theme={theme}
+          expanded={all}
           onPress={() => setAll(!all)}
-          style={({ pressed }) => ({
-            minHeight: 40,
-            alignItems: 'center',
-            justifyContent: 'center',
-            borderRadius: 6,
-            backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-          })}
-        >
-          <Text style={body}>
-            {all
+          label={
+            all
               ? c('收起', 'Show less')
-              : c(`查看全部 ${sorted.length} 个模型`, `Show all ${sorted.length} models`)}
-          </Text>
-        </Pressable>
+              : c(`查看全部 ${sorted.length} 个模型`, `Show all ${sorted.length} models`)
+          }
+        />
       ) : null}
     </View>
   );
@@ -375,81 +405,182 @@ const windowLabels = new Map([
   ['monthly', '每月'],
 ]);
 
-function QuotaRow({ theme, card, now }: { theme: Theme; card: CalibratedWindowCard; now: number }) {
-  const c = useCopy();
-  const windowLabel = card.windowLabel
-    .split(' · ')
-    .map((part) => c(windowLabels.get(part.toLowerCase()) ?? part, part))
-    .join(' · ');
-  const { body, muted, number } = usageStyles(theme);
-  const colors = statusColors(theme);
-  const tone =
-    card.usedPct >= 90 ? colors.danger : card.usedPct >= 70 ? colors.warning : theme.colors.accent;
+function labelParts(label: string) {
+  return label.split(/\s*[·•]\s*/).filter(Boolean);
+}
+
+function quotaStatus(card: CalibratedWindowCard, now: number) {
   const reset = card.resetsAt ? Date.parse(card.resetsAt) : NaN;
   const expired = reset <= now;
+  const atLimit = card.remainingPct <= 0;
+  const eta = card.etaToLimitMs;
+  const limitIn = !expired && !atLimit && eta !== null && eta > 0 && eta < reset - now ? eta : null;
+  // Keep the server's order within each urgency level across background refreshes.
+  const usageLevel = card.usedPct >= 90 ? 2 : card.usedPct >= 70 ? 1 : 0;
+  const priority = expired ? -1 : atLimit ? 4 : limitIn ? 3 : usageLevel;
+  return { reset, expired, atLimit, limitIn, priority, usageLevel };
+}
+
+function QuotaBreakdown({ theme, card }: { theme: Theme; card: CalibratedWindowCard }) {
+  const c = useCopy();
+  const { muted, number } = usageStyles(theme);
+  const showShare = card.modelShares.some((m) => m.estimatedQuotaPct !== null);
+  const [width, setWidth] = useState(0);
+  if (!card.modelShares.length) {
+    return (
+      <Detail
+        theme={theme}
+        label={c('本期 Paseo 用量', 'Paseo usage')}
+        value={`${tokens(card.windowLocalTokens)} tokens (${usd(card.windowLocalCostUsd)})`}
+      />
+    );
+  }
+  const stacked = width > 0 && width < (muted.fontSize ?? 12) * (showShare ? 28 : 24);
+  const values = (token: string, cost: string, share: string, header = false) => (
+    <View
+      style={{
+        flexDirection: 'row',
+        gap: 8,
+        ...(stacked ? {} : { width: showShare ? '56%' : '40%' }),
+      }}
+    >
+      {(showShare ? [token, cost, share] : [token, cost]).map((value, i) => (
+        <Text
+          key={i}
+          style={[
+            muted,
+            number,
+            {
+              flex: 1,
+              textAlign: stacked && i === 0 ? 'left' : 'right',
+              color: header ? theme.colors.foregroundMuted : theme.colors.foreground,
+            },
+          ]}
+        >
+          {value}
+        </Text>
+      ))}
+    </View>
+  );
+  const rowStyle = stacked
+    ? { gap: 3 }
+    : { flexDirection: 'row' as const, alignItems: 'baseline' as const, gap: 6 };
+  const name = [muted, stacked ? { color: theme.colors.foreground } : { flex: 1, minWidth: 0 }];
+  return (
+    <View
+      onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
+      style={{
+        gap: stacked ? 10 : 6,
+        paddingTop: 10,
+        borderTopWidth: 1,
+        borderColor: theme.colors.border,
+      }}
+    >
+      <View style={rowStyle}>
+        <Text style={name}>{c('本期 Paseo 用量', 'Paseo usage')}</Text>
+        {values('Tokens', c('费用', 'Cost'), c('预估占比', 'Est. share'), true)}
+      </View>
+      {card.modelShares.map((m) => (
+        <View key={JSON.stringify([m.provider, m.model])} style={rowStyle}>
+          <Text selectable style={name}>
+            {m.model}
+          </Text>
+          {values(
+            tokens(m.tokens),
+            usd(m.costUsd),
+            m.estimatedQuotaPct === null ? '—' : percent(m.estimatedQuotaPct),
+          )}
+        </View>
+      ))}
+      <View style={rowStyle}>
+        <Text style={name}>{c('合计', 'Total')}</Text>
+        {values(tokens(card.windowLocalTokens), usd(card.windowLocalCostUsd), '')}
+      </View>
+    </View>
+  );
+}
+
+type QuotaWindow = { card: CalibratedWindowCard; status: ReturnType<typeof quotaStatus> };
+
+function QuotaRow({ theme, card, now, status }: QuotaWindow & { theme: Theme; now: number }) {
+  const c = useCopy();
+  const windowLabel = labelParts(card.windowLabel)
+    .map((part) => c(windowLabels.get(part.toLowerCase()) ?? part, part))
+    .join(' ');
+  const { body, muted, number } = usageStyles(theme);
+  const colors = statusColors(theme);
+  const { reset, expired, atLimit, limitIn, usageLevel } = status;
+  const tone = expired
+    ? colors.muted
+    : atLimit || usageLevel === 2
+      ? colors.danger
+      : usageLevel === 1
+        ? colors.warning
+        : theme.colors.accent;
   const resetText = expired
     ? c('等待更新', 'Awaiting update')
     : Number.isFinite(reset)
       ? c(`${duration(reset - now, c)}后重置`, `Resets in ${duration(reset - now, c)}`)
       : c('重置时间未知', 'Reset time unknown');
+  const usage = (expired ? c('上次', 'Last') : c('已用', 'Used')) + ' ' + percent(card.usedPct);
+  const warning = limitIn
+    ? c(`预计 ${duration(limitIn, c)}后用尽`, `Limit in ~${duration(limitIn, c)}`)
+    : null;
   const confidence = {
-    none: '',
+    none: '—',
     low: c('低', 'Low'),
     medium: c('中', 'Medium'),
     high: c('高', 'High'),
   }[card.confidence];
-  const atLimit = card.remainingPct <= 0;
-  const eta = card.etaToLimitMs;
-  const risk = !expired && !atLimit && eta !== null && eta > 0 && eta < reset - now;
   return (
     <Disclosure
       theme={theme}
+      dense
+      accessibilityLabel={[
+        card.sourceLabel,
+        card.accountLabel,
+        card.planLabel,
+        windowLabel,
+        usage,
+        resetText,
+        warning,
+      ]
+        .flatMap((part) => (part ? labelParts(part) : []))
+        .join(c('，', ', '))}
       heading={
-        <View style={{ gap: 7 }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <ProviderIcon provider={card.sourceId} size={16} color={theme.colors.foreground} />
-            <Text style={[body, { flex: 1, fontWeight: '500' }]} numberOfLines={1}>
-              {card.sourceLabel} · {windowLabel}
+        <View style={{ gap: 4 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            <Text style={[body, { minWidth: '20%', maxWidth: '45%', flexShrink: 1 }]}>
+              {windowLabel}
             </Text>
-            <Text style={[body, number, { fontWeight: '500' }]}>
-              {expired ? c('上次', 'Last') : c('已用', 'Used')} {percent(card.usedPct)}
+            <View style={{ flex: 1 }}>
+              <Meter theme={theme} pct={card.usedPct} color={tone} />
+            </View>
+            <Text
+              style={[
+                body,
+                number,
+                { fontWeight: '500', textAlign: 'right', minWidth: (body.fontSize ?? 14) * 5 },
+              ]}
+            >
+              {usage}
             </Text>
           </View>
-          <Meter theme={theme} pct={card.usedPct} color={expired ? colors.muted : tone} />
           <View
             style={{
               flexDirection: 'row',
-              alignItems: 'center',
-              gap: 8,
               flexWrap: 'wrap',
+              justifyContent: 'space-between',
+              columnGap: 8,
               rowGap: 2,
             }}
           >
             <Text style={muted}>{resetText}</Text>
-            {risk ? (
-              <Text style={[muted, { color: colors.warning }]}>
-                {c(`预计 ${duration(eta, c)}后用尽`, `Limit in ~${duration(eta, c)}`)}
-              </Text>
-            ) : null}
-            {!risk && (card.accountLabel || card.planLabel) ? (
-              <Text style={[muted, { flex: 1, textAlign: 'right' }]} numberOfLines={1}>
-                {card.accountLabel || card.planLabel}
-              </Text>
-            ) : null}
+            {warning ? <Text style={[muted, { color: colors.warning }]}>{warning}</Text> : null}
           </View>
         </View>
       }
     >
-      {card.accountLabel || card.planLabel ? (
-        <Text selectable style={muted}>
-          {[card.planLabel, card.accountLabel].filter(Boolean).join(' · ')}
-        </Text>
-      ) : null}
-      <Detail
-        theme={theme}
-        label={c('报告时间', 'Reported')}
-        value={new Date(card.fetchedAt).toLocaleString()}
-      />
       {!expired ? (
         <>
           <Detail
@@ -457,6 +588,23 @@ function QuotaRow({ theme, card, now }: { theme: Theme; card: CalibratedWindowCa
             label={c('剩余额度', 'Remaining')}
             value={percent(card.remainingPct)}
           />
+          {card.burnRatePctPerHour !== null ? (
+            <Detail
+              theme={theme}
+              label={c('每小时用量', 'Hourly usage')}
+              value={
+                percent(card.burnRatePctPerHour) +
+                (card.burnRateUsdPerHour !== null ? ` (${usd(card.burnRateUsdPerHour)})` : '')
+              }
+            />
+          ) : null}
+          {card.projectedPctAtReset !== null && !atLimit && !limitIn ? (
+            <Detail
+              theme={theme}
+              label={c('重置前预计用量', 'Projected at reset')}
+              value={percent(card.projectedPctAtReset)}
+            />
+          ) : null}
           {card.estimatedBudgetUsd !== null && card.estimatedRemainingUsd !== null ? (
             <>
               <Detail
@@ -468,8 +616,8 @@ function QuotaRow({ theme, card, now }: { theme: Theme; card: CalibratedWindowCa
                 theme={theme}
                 label={c('估算可信度', 'Confidence')}
                 value={c(
-                  `${confidence} · ${card.sampleCount} 个样本`,
-                  `${confidence} · ${card.sampleCount} ${card.sampleCount === 1 ? 'sample' : 'samples'}`,
+                  `${confidence}（${card.sampleCount} 个样本）`,
+                  `${confidence} (${card.sampleCount} ${card.sampleCount === 1 ? 'sample' : 'samples'})`,
                 )}
               />
             </>
@@ -478,71 +626,146 @@ function QuotaRow({ theme, card, now }: { theme: Theme; card: CalibratedWindowCa
               {c('样本不足，暂无法估算额度。', 'More samples needed to estimate the budget.')}
             </Text>
           )}
-          <Detail
-            theme={theme}
-            label={c('本期 Paseo 用量', 'Paseo this window')}
-            value={tokens(card.windowLocalTokens) + ' tokens · ' + usd(card.windowLocalCostUsd)}
-          />
-          {card.burnRatePctPerHour !== null ? (
-            <Detail
-              theme={theme}
-              label={c('每小时用量', 'Hourly usage')}
-              value={
-                percent(card.burnRatePctPerHour) +
-                (card.burnRateUsdPerHour !== null ? ' · ' + usd(card.burnRateUsdPerHour) : '')
-              }
-            />
-          ) : null}
-          {card.projectedPctAtReset !== null && !atLimit && !risk ? (
-            <Detail
-              theme={theme}
-              label={c('重置前预计用量', 'Projected at reset')}
-              value={percent(card.projectedPctAtReset)}
-            />
-          ) : null}
+          <QuotaBreakdown theme={theme} card={card} />
           {card.externalDriftDetected ? (
             <Text style={muted}>
               {c('部分用量可能来自 Paseo 之外。', 'Some usage may be from outside Paseo.')}
             </Text>
           ) : null}
-          {card.modelShares.length > 0 ? (
-            <Text style={[body, { marginTop: 4, fontWeight: '500' }]}>
-              {c('模型用量与预估额度占比', 'Model usage and estimated quota share')}
-            </Text>
-          ) : null}
-          {card.modelShares.map((m) => (
-            <Detail
-              key={m.model}
-              theme={theme}
-              label={m.model}
-              value={
-                tokens(m.tokens) +
-                ' · ' +
-                usd(m.costUsd) +
-                (m.estimatedQuotaPct !== null ? ' · ' + percent(m.estimatedQuotaPct) : '')
-              }
-            />
-          ))}
         </>
       ) : null}
+      <Text style={[muted, number, { marginTop: expired ? 0 : 6 }]}>
+        {c('报告时间', 'Reported')} {new Date(card.fetchedAt).toLocaleString()}
+      </Text>
     </Disclosure>
   );
 }
 
+function quotaGroups(quotas: CalibratedWindowCard[], now: number) {
+  const groups = new Map<
+    string,
+    { key: string; first: CalibratedWindowCard; windows: QuotaWindow[]; priority: number }
+  >();
+  for (const card of quotas) {
+    const key = JSON.stringify([card.sourceId, card.reportId, card.accountLabel, card.planLabel]);
+    const group = groups.get(key) ?? { key, first: card, windows: [], priority: -1 };
+    const status = quotaStatus(card, now);
+    group.windows.push({ card, status });
+    group.priority = Math.max(group.priority, status.priority);
+    groups.set(key, group);
+  }
+  return [...groups.values()].sort((a, b) => b.priority - a.priority);
+}
+
+const previewLimit = 3;
+
 export function QuotaUsage({ theme, quotas }: { theme: Theme; quotas: CalibratedWindowCard[] }) {
   const c = useCopy();
-  const { title, muted } = usageStyles(theme);
+  const { title, body, muted } = usageStyles(theme);
+  const [search, setSearch] = useState('');
+  const [all, setAll] = useState(false);
   const now = Date.now();
+  const groups = quotaGroups(quotas, now);
+  const many = groups.length > previewLimit;
+  const query = many ? search.trim().toLowerCase() : '';
+  const visible = query
+    ? groups.filter(({ first }) =>
+        [first.sourceLabel, first.sourceId, first.accountLabel, first.planLabel].some(
+          (v) => v && labelParts(v).join(' ').toLowerCase().includes(query),
+        ),
+      )
+    : groups.slice(0, all ? undefined : previewLimit);
+  const searchLabel = c('搜索服务商或账号', 'Search providers or accounts');
+  const toggle = all
+    ? c('收起订阅', 'Show fewer subscriptions')
+    : c(`查看全部 ${groups.length} 个订阅`, `Show all ${groups.length} subscriptions`);
   return (
-    <View style={{ gap: 6 }}>
+    <View style={{ gap: 10 }}>
       <Text style={title}>{c('当前订阅额度', 'Current subscription limits')}</Text>
-      <View style={{ marginHorizontal: -10 }}>
-        {quotas.map((card) => (
-          <QuotaRow key={card.windowKey} theme={theme} card={card} now={now} />
-        ))}
-      </View>
-      {!quotas.length ? (
-        <Text style={muted}>{c('暂无订阅额度报告', 'No quota reports yet')}</Text>
+      {many ? (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            borderRadius: 7,
+            backgroundColor: theme.colors.surface1,
+            paddingLeft: 10,
+            gap: 8,
+          }}
+        >
+          <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
+          <TextInput
+            accessibilityLabel={searchLabel}
+            placeholder={searchLabel}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[body, { flex: 1, minWidth: 0, minHeight: 44, paddingVertical: 6 }]}
+            value={search}
+            onChangeText={setSearch}
+            autoCorrect={false}
+            autoCapitalize="none"
+          />
+          {search ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={c('清空搜索', 'Clear search')}
+              onPress={() => setSearch('')}
+              style={{ width: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}
+            >
+              <Icon name="X" size={15} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+      {visible.map(({ key, first, windows }, i) => (
+        <View
+          key={key}
+          style={{
+            borderTopColor: theme.colors.border,
+            borderTopWidth: i ? 1 : 0,
+            paddingTop: i ? 14 : 4,
+            gap: 3,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+              rowGap: 4,
+            }}
+          >
+            <ProviderIcon provider={first.sourceId} size={16} color={theme.colors.foreground} />
+            <Text style={[body, { fontWeight: '600', flexShrink: 1 }]}>
+              {labelParts(first.sourceLabel).join(' ')}
+            </Text>
+            {first.planLabel ? (
+              <Text style={[muted, { flexShrink: 1 }]}>
+                {labelParts(first.planLabel).join(' ')}
+              </Text>
+            ) : null}
+            {first.accountLabel ? (
+              <Text selectable style={[muted, { marginLeft: 'auto', flexShrink: 1 }]}>
+                {labelParts(first.accountLabel).join(' ')}
+              </Text>
+            ) : null}
+          </View>
+          <View style={{ marginHorizontal: -10 }}>
+            {windows.map((item) => (
+              <QuotaRow key={item.card.windowKey} theme={theme} {...item} now={now} />
+            ))}
+          </View>
+        </View>
+      ))}
+      {!visible.length ? (
+        <Text style={muted}>
+          {query
+            ? c('没有匹配的订阅', 'No matching subscriptions')
+            : c('暂无订阅额度报告', 'No quota reports yet')}
+        </Text>
+      ) : null}
+      {many && !query ? (
+        <ShowAll theme={theme} expanded={all} onPress={() => setAll(!all)} label={toggle} />
       ) : null}
     </View>
   );

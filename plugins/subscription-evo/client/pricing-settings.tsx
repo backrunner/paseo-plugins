@@ -127,7 +127,7 @@ function Pricing({ theme, layout, host }: PluginSurfaceProps) {
         </SettingsCard>
       ) : null}
       <SettingsSection
-        title={c('模型单价 · 美元 / 百万 Token', 'Model pricing · USD per 1M tokens')}
+        title={c('模型单价（美元/百万 Token）', 'Model pricing (USD per 1M tokens)')}
         info={
           <Text style={muted}>
             {c(
@@ -143,8 +143,8 @@ function Pricing({ theme, layout, host }: PluginSurfaceProps) {
               key={rule.id}
               label={[rule.provider, rule.match].filter(Boolean).join(' / ')}
               hint={c(
-                `输入 $${rule.inputPerMillion} · 缓存 $${rule.cachedInputPerMillion} · 输出 $${rule.outputPerMillion}`,
-                `Input $${rule.inputPerMillion} · Cached $${rule.cachedInputPerMillion} · Output $${rule.outputPerMillion}`,
+                `输入 $${rule.inputPerMillion}，缓存 $${rule.cachedInputPerMillion}，输出 $${rule.outputPerMillion}`,
+                `Input $${rule.inputPerMillion}, cached $${rule.cachedInputPerMillion}, output $${rule.outputPerMillion}`,
               )}
               actionLabel={c('编辑', 'Edit')}
               disabled={disabled}

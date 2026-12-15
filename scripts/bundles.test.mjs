@@ -1705,10 +1705,85 @@ test('usage sidebar, summary, quota disclosure and direct pricing navigation', a
     await act(async () => quota.props.onPress());
     assert.match(usageTexts(screen), /估算可信度/);
     assert.match(usageTexts(screen), /\$45\.60 \/ \$60\.00/);
+    assert.doesNotMatch(usageTexts(screen), /[·•]/);
+    assert.match(
+      usageTexts(screen),
+      /本期 Paseo 用量\nTokens\n费用\n预估占比\nclaude-opus-5-5\n500K\n\$14\.40\n24%/,
+    );
+    assert.equal(screen.renderer.root.findAllByType('TextInput').length, 0);
     await screen.press('单价与数据');
     assert.deepEqual(screen.openedSettings, ['pricing']);
   } finally {
     await screen.dispose();
+  }
+});
+
+test('quota groups keep accounts separate and prioritize live limits before filtering locally', async () => {
+  const now = Date.now();
+  const card = (provider, account, windowLabel, usedPct, overrides = {}) => ({
+    sourceLabel: provider,
+    sourceId: provider.toLowerCase(),
+    reportId: account,
+    windowKey: [provider, account, windowLabel].join(':'),
+    accountLabel: account,
+    planLabel: 'Pro',
+    usedPct,
+    remainingPct: 100 - usedPct,
+    windowLabel,
+    fetchedAt: now,
+    resetsAt: new Date(now + 7_200_000).toISOString(),
+    etaToLimitMs: null,
+    projectedPctAtReset: null,
+    burnRatePctPerHour: null,
+    burnRateUsdPerHour: null,
+    estimatedBudgetUsd: null,
+    estimatedRemainingUsd: null,
+    modelShares: [],
+    windowLocalTokens: 0,
+    windowLocalCostUsd: 0,
+    ...overrides,
+  });
+  const quotas = [
+    card('Archive', 'old', 'Monthly', 100, { resetsAt: new Date(now - 1000).toISOString() }),
+    card('Gemini', 'personal', 'Daily', 12),
+    card('Claude', 'home', 'Session', 10),
+    card('Claude', 'work', 'Weekly', 94),
+    card('Claude', 'home', 'Weekly · Fable', 24, { etaToLimitMs: 3_600_000 }),
+    card('Codex', 'team', '5 hours', 100),
+  ];
+  const f = await clientFixture({
+    surface: 'usage-screen',
+    compact: true,
+    dark: true,
+    usageResponse: () => ({ connected: true, rangeLabel: 'Today', byModel: [], quotas }),
+  });
+  const search = (value) =>
+    act(async () => {
+      f.renderer.root.findByType('TextInput').props.onChangeText(value);
+    });
+  const icons = () => f.renderer.root.findAllByType('ProviderIcon').map((n) => n.props.provider);
+  try {
+    assert.deepEqual(icons(), ['codex', 'claude', 'claude']);
+    assert.match(usageTexts(f), /Session[\s\S]+Weekly Fable[\s\S]+Limit in ~1h/);
+    assert.doesNotMatch(usageTexts(f), /[·•]|Archive|Gemini/);
+    await f.press('Show all 5 subscriptions');
+    assert.deepEqual(icons(), ['codex', 'claude', 'claude', 'gemini', 'archive']);
+    assert.match(usageTexts(f), /Last 100%\nAwaiting update/);
+    await f.press('Show fewer subscriptions');
+    await search('  GEMINI ');
+    assert.deepEqual(icons(), ['gemini']);
+    await search('Home');
+    assert.deepEqual(icons(), ['claude']);
+    assert.doesNotMatch(usageTexts(f), /work/);
+    await f.setLocale('zh-CN');
+    assert.match(usageTexts(f), /会话[\s\S]+每周 Fable[\s\S]+预计 1 小时后用尽/);
+    await search('unknown');
+    assert.match(usageTexts(f), /没有匹配的订阅/);
+    await f.press('清空搜索');
+    assert.deepEqual(icons(), ['codex', 'claude', 'claude']);
+    assert.equal(f.usageRequests.length, 1);
+  } finally {
+    await f.dispose();
   }
 });
 
