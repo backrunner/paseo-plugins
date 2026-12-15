@@ -11,6 +11,7 @@ export class TelemetryStore {
   state: TelemetryState = freshTelemetryState();
   private tail: Promise<unknown> = Promise.resolve();
   private dirty = false;
+  private duringSave: Array<(state: TelemetryState) => unknown> | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private opened = false;
@@ -48,6 +49,7 @@ export class TelemetryStore {
 
   mutate<T>(operation: (state: TelemetryState) => T, options: { immediate?: boolean } = {}): T {
     const result = operation(this.state);
+    this.duringSave?.push(operation);
     this.dirty = true;
     if (options.immediate) {
       this.clearTimer();
@@ -58,12 +60,37 @@ export class TelemetryStore {
     return result;
   }
 
-  async mutateAndFlush<T>(operation: (state: TelemetryState) => T): Promise<T> {
-    const result = operation(this.state);
-    this.dirty = true;
-    this.clearTimer();
-    await this.flush();
-    return result;
+  mutateAndFlush<T>(operation: (state: TelemetryState) => T): Promise<T> {
+    const task = this.tail.then(async () => {
+      if (!this.opened || this.closed) throw new Error('Telemetry storage closed');
+      const previous = this.state;
+      const wasDirty = this.dirty;
+      const next = structuredClone(previous);
+      const result = operation(next);
+      this.clearTimer();
+      this.state = next;
+      this.dirty = false;
+      this.duringSave = [];
+      try {
+        await this.persist();
+        return result;
+      } catch (error) {
+        // A failed explicit action must not be reported or retried as a success.
+        // Preserve live usage events that arrived while the write was in flight.
+        this.state = previous;
+        for (const apply of this.duringSave) apply(previous);
+        this.dirty = wasDirty || this.duringSave.length > 0;
+        if (this.dirty) this.scheduleFlush();
+        throw error;
+      } finally {
+        this.duringSave = null;
+      }
+    });
+    this.tail = task.then(
+      () => {},
+      () => {},
+    );
+    return task;
   }
 
   private scheduleFlush() {
@@ -87,37 +114,45 @@ export class TelemetryStore {
     const task = this.tail.then(async () => {
       if (!this.dirty) return;
       this.dirty = false;
-      pruneTelemetryState(this.state, this.now());
-      this.state.revision += 1;
-      let serialized = JSON.stringify(this.state);
-      if (Buffer.byteLength(serialized) > MAX_TELEMETRY_BYTES) {
-        // Emergency trim of fine-grained events while preserving daily/hourly aggregates
-        this.state.recentEvents = this.state.recentEvents.slice(-1500);
-        for (const key of Object.keys(this.state.quotaSnapshots)) {
-          this.state.quotaSnapshots[key] = this.state.quotaSnapshots[key]!.slice(-40);
-        }
-        serialized = JSON.stringify(this.state);
-      }
-      const path = join(this.directory, 'telemetry.json');
-      const temporary = join(this.directory, `telemetry.${randomUUID()}.tmp`);
       try {
-        const file = await open(temporary, 'wx', 0o600);
-        try {
-          await file.writeFile(serialized);
-          await file.sync();
-        } finally {
-          await file.close();
-        }
-        await rename(temporary, path);
-      } catch {
-        // Re-mark dirty so next flush retries; never crash host or stop queue engine.
+        await this.persist();
+      } catch (error) {
         this.dirty = true;
-      } finally {
-        await unlink(temporary).catch(() => {});
+        throw error;
       }
     });
     this.tail = task.catch(() => {});
     return task;
+  }
+
+  private async persist() {
+    pruneTelemetryState(this.state, this.now());
+    this.state.revision += 1;
+    let serialized = JSON.stringify(this.state);
+    if (Buffer.byteLength(serialized) > MAX_TELEMETRY_BYTES) {
+      // Emergency trim of fine-grained events while preserving daily/hourly aggregates
+      this.state.recentEvents = this.state.recentEvents.slice(-1500);
+      for (const key of Object.keys(this.state.quotaSnapshots)) {
+        this.state.quotaSnapshots[key] = this.state.quotaSnapshots[key]!.slice(-40);
+      }
+      serialized = JSON.stringify(this.state);
+    }
+    if (Buffer.byteLength(serialized) > MAX_TELEMETRY_BYTES)
+      throw new Error('Telemetry storage limit reached');
+    const path = join(this.directory, 'telemetry.json');
+    const temporary = join(this.directory, `telemetry.${randomUUID()}.tmp`);
+    try {
+      const file = await open(temporary, 'wx', 0o600);
+      try {
+        await file.writeFile(serialized);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await rename(temporary, path);
+    } finally {
+      await unlink(temporary).catch(() => {});
+    }
   }
 
   async close(): Promise<void> {

@@ -78,3 +78,23 @@ export function quotaState(reports: QuotaReport[], now: number, requiredWindows:
     windowIds,
   };
 }
+
+// A refresh can return a cached measurement taken before the failure.
+export function quotaReadingTime(fetchedAt: string, observedAt?: string) {
+  const fetched = Date.parse(fetchedAt);
+  if (observedAt === undefined) return fetched;
+  const observed = Date.parse(observedAt);
+  return observed > fetched + 30_000 ? NaN : Math.min(fetched, observed);
+}
+
+export function remainingCapacity(window: {
+  remainingPct?: number | null;
+  usedPct?: number | null;
+}) {
+  const { remainingPct, usedPct } = window;
+  for (const value of [remainingPct, usedPct])
+    if (value != null && (!Number.isFinite(value) || value < 0 || value > 100)) return null;
+  if (remainingPct != null && usedPct != null && Math.abs(remainingPct + usedPct - 100) > 0.01)
+    return null;
+  return remainingPct ?? (usedPct == null ? null : 100 - usedPct);
+}

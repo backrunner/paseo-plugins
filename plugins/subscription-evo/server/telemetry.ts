@@ -22,6 +22,7 @@ import {
   type UsagePeriod,
   type UsageSummaryOutput,
 } from '../shared/usage-model';
+import { quotaReadingTime, remainingCapacity } from '../shared/policy';
 import type { Agent, Bridge } from './bridge';
 import type { TelemetryStore } from './telemetry-store';
 
@@ -34,7 +35,6 @@ interface RawUsageSignature {
   cachedInputTokens: number;
   outputTokens: number;
   totalCostUsd: number;
-  contextWindowUsedTokens: number;
 }
 
 interface AgentUsageTracker {
@@ -57,7 +57,6 @@ function readRawSignature(usage: Agent['lastUsage']): RawUsageSignature | null {
   const cachedInputTokens = finiteNonNeg(usage.cachedInputTokens);
   const outputTokens = finiteNonNeg(usage.outputTokens);
   const totalCostUsd = finiteNonNeg(usage.totalCostUsd);
-  const contextWindowUsedTokens = finiteNonNeg(usage.contextWindowUsedTokens);
   if (inputTokens === 0 && cachedInputTokens === 0 && outputTokens === 0 && totalCostUsd === 0) {
     return null;
   }
@@ -66,7 +65,6 @@ function readRawSignature(usage: Agent['lastUsage']): RawUsageSignature | null {
     cachedInputTokens,
     outputTokens,
     totalCostUsd,
-    contextWindowUsedTokens,
   };
 }
 
@@ -75,8 +73,7 @@ function sameRawSignature(a: RawUsageSignature, b: RawUsageSignature): boolean {
     a.inputTokens === b.inputTokens &&
     a.cachedInputTokens === b.cachedInputTokens &&
     a.outputTokens === b.outputTokens &&
-    Math.abs(a.totalCostUsd - b.totalCostUsd) < 1e-9 &&
-    a.contextWindowUsedTokens === b.contextWindowUsedTokens
+    Math.abs(a.totalCostUsd - b.totalCostUsd) < 1e-9
   );
 }
 
@@ -88,27 +85,19 @@ export function extractQuotaWindows(entries: readonly UsageReportEntry[]): Incom
   const out: IncomingQuotaWindow[] = [];
   for (const entry of entries) {
     if (entry.report.status !== 'available') continue;
-    const fetchedAt = Date.parse(entry.fetchedAt);
-    const ts = Number.isFinite(fetchedAt) ? fetchedAt : Date.now();
+    const fetchedAt = quotaReadingTime(entry.fetchedAt, entry.report.observedAt);
+    if (!Number.isFinite(fetchedAt) || fetchedAt < 0 || !entry.id || !entry.sourceLabel) continue;
     for (const w of entry.report.windows) {
-      const usedPct =
-        typeof w.usedPct === 'number' && Number.isFinite(w.usedPct)
-          ? w.usedPct
-          : typeof w.remainingPct === 'number' && Number.isFinite(w.remainingPct)
-            ? 100 - w.remainingPct
-            : null;
-      if (usedPct === null || usedPct < 0 || usedPct > 100) continue;
-      const remainingPct =
-        typeof w.remainingPct === 'number' && Number.isFinite(w.remainingPct)
-          ? w.remainingPct
-          : Math.max(0, 100 - usedPct);
+      const remainingPct = remainingCapacity(w);
+      if (remainingPct === null || !w.id || !w.label) continue;
+      const usedPct = w.usedPct ?? 100 - remainingPct;
       out.push({
         reportId: entry.id,
         sourceId: entry.sourceId,
         sourceLabel: entry.sourceLabel,
         accountLabel: entry.account?.label ?? null,
         planLabel: entry.report.planLabel ?? null,
-        fetchedAt: ts,
+        fetchedAt,
         windowId: w.id,
         windowLabel: w.label,
         shortLabel: w.shortLabel ?? null,
@@ -200,7 +189,7 @@ export class TelemetryCollector {
     if (this.stopped || this.trackers.has(agentId)) return;
     try {
       const snap = await this.bridge.snapshot(agentId);
-      this.observeAgent(snap, { seedOnly: true });
+      if (!this.trackers.has(agentId)) this.observeAgent(snap, { seedOnly: true });
     } catch {
       // Ignore transient host errors.
     }
@@ -213,8 +202,15 @@ export class TelemetryCollector {
   async onTurnAfter(agentId: string, turnId?: string | null): Promise<void> {
     if (this.stopped) return;
     try {
+      const before = this.trackers.get(agentId)?.lastRaw;
       const snap = await this.bridge.snapshot(agentId);
-      this.observeAgent(snap, { seedOnly: false, turnId: turnId ?? null });
+      // A live update can arrive while the final read is in flight. Never
+      // overwrite that newer baseline or attribute a later turn to this hook.
+      if (
+        before === this.trackers.get(agentId)?.lastRaw &&
+        (!turnId || !snap.activeTurn || turnId === snap.activeTurn.turnId)
+      )
+        this.observeAgent(snap, { seedOnly: false, turnId: turnId ?? null });
     } catch {
       // Ignore transient host errors.
     }
@@ -277,7 +273,6 @@ export class TelemetryCollector {
             cachedInputTokens: 0,
             outputTokens: 0,
             totalCostUsd: 0,
-            contextWindowUsedTokens: 0,
           },
           lastNormalized: {
             uncachedInputTokens: 0,

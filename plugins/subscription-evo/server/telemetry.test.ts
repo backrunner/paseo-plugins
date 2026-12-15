@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { UsageReportEntry } from '@getpaseo/protocol/messages';
@@ -187,5 +187,96 @@ test('TelemetryCollector seeds existing agents without spikes, accumulates Codex
     await reloaded.stop();
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('stale turn snapshots and context-only updates never duplicate a billed model step', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-telemetry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TelemetryStore(dir);
+  await store.open();
+  const step = (n: number, used = n) =>
+    fakeAgent({
+      id: 'codex-1',
+      provider: 'codex',
+      model: 'test',
+      activeTurn: { turnId: '1', startedAt: null },
+      lastUsage: { inputTokens: n, outputTokens: 1, contextWindowUsedTokens: used },
+    });
+  const collector = new TelemetryCollector(store, { snapshot: async () => step(100) });
+  const pending = collector.onTurnBefore('codex-1');
+  collector.observeAgent(step(200));
+  await pending;
+  collector.observeAgent(step(200));
+  collector.observeAgent(step(200, 210));
+  const after = collector.onTurnAfter('codex-1', '1');
+  collector.observeAgent(step(300));
+  await after;
+  assert.deepEqual(
+    store.state.recentEvents.map((e) => e.uncachedInputTokens),
+    [200, 300],
+  );
+  await collector.stop();
+});
+
+test('inconsistent quota values cannot poison persisted usage history', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-telemetry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TelemetryStore(dir);
+  await store.open();
+  const collector = new TelemetryCollector(store, {
+    snapshot: async () => {
+      throw new Error('unused');
+    },
+  });
+  collector.observeAgent(
+    fakeAgent({ id: 'id', provider: 'claude', lastUsage: { inputTokens: 15, outputTokens: 5 } }),
+  );
+  const entry = {
+    id: 'report',
+    sourceId: 'claude',
+    sourceLabel: 'Claude',
+    fetchedAt: new Date().toISOString(),
+    report: {
+      status: 'available',
+      windows: [{ id: 'weekly', label: 'Weekly', usedPct: 10, remainingPct: 101 }],
+    },
+  };
+  collector.ingestUsageReports([entry as UsageReportEntry]);
+  await collector.stop();
+  const next = new TelemetryStore(dir);
+  await next.open();
+  assert.equal(next.state.recentEvents.length, 1);
+  assert.deepEqual(next.state.quotaSnapshots, {});
+  await next.close();
+});
+
+test('a failed explicit history clear cannot claim success or discard the previous counters', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-telemetry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TelemetryStore(dir);
+  await store.open();
+  const collector = new TelemetryCollector(store, {
+    snapshot: async () => {
+      throw new Error('unused');
+    },
+  });
+  collector.observeAgent(
+    fakeAgent({ id: 'id', provider: 'claude', lastUsage: { inputTokens: 15, outputTokens: 5 } }),
+  );
+  await store.flush();
+  await rename(dir, dir + '-moved');
+  try {
+    const clear = collector.manage('clear-history');
+    await Promise.resolve();
+    collector.observeAgent(
+      fakeAgent({ id: 'id', provider: 'claude', lastUsage: { inputTokens: 45, outputTokens: 10 } }),
+    );
+    await assert.rejects(clear);
+    assert.equal(store.state.recentEvents.length, 2);
+    assert.equal(collector.dashboard(true, { period: 'day' }).summary.totalTokens, 55);
+  } finally {
+    await rename(dir + '-moved', dir);
+    await collector.stop();
   }
 });
