@@ -10,6 +10,8 @@ import {
   LaunchInput,
   LaunchDetails,
 } from './model';
+import { ModelPriceRule } from './pricing';
+import { UsageDashboardOutput, UsagePeriod, UsageSummaryOutput } from './usage-model';
 
 export const ConnectionStatus = z.enum([
   'unconfigured',
@@ -159,4 +161,39 @@ export const policy = defineRpc({
     }),
   }),
   output: z.object({ ok: z.boolean() }),
+});
+export const usageDashboard = defineRpc({
+  name: 'usage.dashboard',
+  input: z.object({
+    period: UsagePeriod.default('day'),
+    offset: z.number().int().min(-24).max(0).optional(),
+    provider: z.string().max(80).optional(),
+    model: z.string().max(160).optional(),
+    tzOffsetMinutes: z.number().int().min(-840).max(840).optional(),
+  }),
+  output: UsageDashboardOutput,
+});
+export const usageSummary = defineRpc({
+  name: 'usage.summary',
+  input: z.object({
+    tzOffsetMinutes: z.number().int().min(-840).max(840).optional(),
+  }),
+  output: UsageSummaryOutput,
+});
+export const usagePricingSave = defineRpc({
+  name: 'usage.pricing.save',
+  input: z.object({
+    rules: z.array(ModelPriceRule).max(200),
+  }),
+  output: z.object({ ok: z.boolean(), rules: z.array(ModelPriceRule) }),
+});
+export const usageManage = defineRpc({
+  name: 'usage.manage',
+  input: z.object({
+    action: z.enum(['reset-calibration', 'clear-history', 'export']),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    exportedJson: z.string().optional(),
+  }),
 });

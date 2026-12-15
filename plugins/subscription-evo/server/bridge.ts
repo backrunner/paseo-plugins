@@ -13,10 +13,17 @@ import { SubmissionRejected } from './rejection';
 
 export type Agent = AgentSnapshotPayload;
 export type DeliveryMode = 'idle' | 'at';
+export interface AgentObservationHandlers {
+  onSnapshot(agents: Agent[]): void;
+  onUpsert(agent: Agent): void;
+  onRemove(agentId: string): void;
+}
 export interface Bridge {
   probe?(): Promise<void>;
   snapshot(id: string): Promise<Agent>;
   usage(id: string): Promise<QuotaReport[]>;
+  cachedUsageList?(): Promise<UsageReportEntry[]>;
+  observeAgents?(handlers: AgentObservationHandlers): () => void;
   hasMessage(id: string, messageId: string): Promise<boolean>;
   latestUserMessageIds(id: string): Promise<string[]>;
   send(
@@ -91,7 +98,7 @@ async function connect(
   const client = factory(endpoint, {
     clientId: `subscription-evo-${randomUUID()}`,
     clientType: 'cli',
-    appVersion: '0.18.2', // Version of the bundled client, independent of the host release.
+    appVersion: '0.21.1', // Version of the bundled client, independent of the host release.
     sessionPermissions: [...permissions],
     localCredential: () => {
       const lock = JSON.parse(readFileSync(join(home, 'paseo.pid'), 'utf8')) as { listen?: string };
@@ -134,12 +141,17 @@ export class LocalBridge implements Bridge, LaunchBridge {
   private reader: DaemonClient | null = null;
   private openingReader: Promise<DaemonClient> | null = null;
   private writers = new Set<DaemonClient>();
+  private observerCleanups = new Set<() => void>();
+  private usageSink: ((entries: UsageReportEntry[]) => void) | null = null;
   private stopped = false;
   constructor(
     readonly home: string,
     readonly serverId: string,
     private readonly factory: ClientFactory = createHostClient,
   ) {}
+  setUsageSink(sink: ((entries: UsageReportEntry[]) => void) | null) {
+    this.usageSink = sink;
+  }
   private async readClient() {
     if (this.stopped) throw new Error('Connection stopped');
     if (this.reader?.getConnectionState().status === 'connected') return this.reader;
@@ -283,6 +295,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
     const { reports } = await this.withReader((client) =>
       client.listUsageReports({ agentId: id, forceRefresh: true }),
     );
+    this.usageSink?.(reports);
     return reports.map((entry) => ({
       id: entry.id,
       fetchedAt: Date.parse(entry.fetchedAt),
@@ -296,6 +309,85 @@ export class LocalBridge implements Bridge, LaunchBridge {
             }))
           : [],
     }));
+  }
+  async cachedUsageList(): Promise<UsageReportEntry[]> {
+    const { reports } = await this.withReader((client) =>
+      client.listUsageReports({ forceRefresh: false }),
+    );
+    return reports;
+  }
+  observeAgents(handlers: AgentObservationHandlers): () => void {
+    let active = true;
+    let unsub: (() => void) | null = null;
+    let releaseSub: (() => Promise<void>) | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryAttempt = 0;
+
+    const detach = () => {
+      unsub?.();
+      unsub = null;
+      const r = releaseSub;
+      releaseSub = null;
+      if (r) void r().catch(() => {});
+    };
+
+    const scheduleReconnect = () => {
+      if (!active || this.stopped || retryTimer) return;
+      retryAttempt++;
+      const delay = Math.min(30_000, 1500 * 2 ** Math.min(retryAttempt - 1, 4));
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void attach();
+      }, delay);
+      retryTimer.unref?.();
+    };
+
+    const attach = async () => {
+      if (!active || this.stopped) return;
+      detach();
+      try {
+        const client = await this.readClient();
+        if (!active || this.stopped) return;
+        const sub = client.observeAgents();
+        releaseSub = () => sub.release?.() ?? Promise.resolve();
+        unsub = sub.subscribe({
+          snapshot: ({ entries }) => {
+            if (!active || this.stopped) return;
+            retryAttempt = 0;
+            handlers.onSnapshot(entries.map((e) => e.agent));
+          },
+          update: (event) => {
+            if (!active || this.stopped || event.type !== 'agent_update') return;
+            if (event.payload.kind === 'upsert') {
+              handlers.onUpsert(event.payload.agent);
+            } else {
+              handlers.onRemove(event.payload.agentId);
+            }
+          },
+          error: () => {
+            if (!active || this.stopped) return;
+            detach();
+            scheduleReconnect();
+          },
+        });
+      } catch {
+        scheduleReconnect();
+      }
+    };
+
+    void attach();
+
+    const stop = () => {
+      active = false;
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      detach();
+      this.observerCleanups.delete(stop);
+    };
+    this.observerCleanups.add(stop);
+    return stop;
   }
   private async history(id: string) {
     const page = await this.withReader((client) =>
@@ -374,6 +466,9 @@ export class LocalBridge implements Bridge, LaunchBridge {
   }
   async close() {
     this.stopped = true;
+    this.usageSink = null;
+    for (const stop of [...this.observerCleanups]) stop();
+    this.observerCleanups.clear();
     await Promise.allSettled([
       this.openingReader,
       this.reader?.close(),

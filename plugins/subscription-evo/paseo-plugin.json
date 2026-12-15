@@ -1,8 +1,14 @@
 {
   "id": "subscription-evo",
   "name": "SubscriptionEvo",
-  "description": "Queue messages and resume work after temporary errors or quota recovery.",
+  "description": "Schedule messages, resume work when quota resets, and track token usage.",
+  "translations": {
+    "zh-CN": {
+      "name": "SubscriptionEvo",
+      "description": "定时发送消息、额度恢复后自动续跑，查看 Token 用量和订阅额度。"
+    }
+  },
   "requirements": {
-    "paseo": ">=0.16.2 <0.17.0 || >=0.17.4"
+    "paseo": ">=0.21.1"
   }
 }

@@ -1,0 +1,252 @@
+import { z } from 'zod';
+import { ModelPriceRule } from './pricing';
+
+export const UsagePeriod = z.enum(['day', 'week', 'month']);
+export type UsagePeriod = z.infer<typeof UsagePeriod>;
+
+export const CostSourceSchema = z.enum(['reported', 'estimated', 'unpriced']);
+
+export const UsageEventRecord = z.object({
+  id: z.string().min(1),
+  ts: z.number().int().nonnegative(),
+  agentId: z.string().min(1),
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  turnId: z.string().nullable().optional(),
+  uncachedInputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  costUsd: z.number().finite().nonnegative(),
+  costSource: CostSourceSchema,
+  mode: z.enum(['delta', 'step']),
+});
+export type UsageEventRecord = z.infer<typeof UsageEventRecord>;
+
+export const UsageBucket = z.object({
+  unpricedTokens: z.number().int().nonnegative().optional(),
+  key: z.string().min(1),
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  uncachedInputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  costUsd: z.number().finite().nonnegative(),
+  reportedCostUsd: z.number().finite().nonnegative(),
+  turns: z.number().int().nonnegative(),
+  events: z.number().int().nonnegative(),
+});
+export type UsageBucket = z.infer<typeof UsageBucket>;
+
+export const QuotaSnapshotRecord = z.object({
+  id: z.string().min(1),
+  ts: z.number().int().nonnegative(),
+  fetchedAt: z.number().int().nonnegative(),
+  reportId: z.string().min(1),
+  sourceId: z.string().min(1),
+  sourceLabel: z.string().min(1),
+  accountLabel: z.string().nullable().optional(),
+  planLabel: z.string().nullable().optional(),
+  windowId: z.string().min(1),
+  windowLabel: z.string().min(1),
+  shortLabel: z.string().nullable().optional(),
+  durationSeconds: z.number().finite().positive().nullable().optional(),
+  usedPct: z.number().finite().min(0).max(100),
+  remainingPct: z.number().finite().min(0).max(100),
+  resetsAt: z.string().nullable().optional(),
+});
+export type QuotaSnapshotRecord = z.infer<typeof QuotaSnapshotRecord>;
+
+export const CalibrationSample = z.object({
+  id: z.string().min(1),
+  ts: z.number().int().nonnegative(),
+  fromTs: z.number().int().nonnegative(),
+  reportId: z.string().min(1),
+  sourceId: z.string().min(1),
+  windowId: z.string().min(1),
+  resetsAt: z.string().nullable().optional(),
+  deltaPct: z.number().finite().positive(),
+  deltaCostUsd: z.number().finite().nonnegative(),
+  estimatedBudgetUsd: z.number().finite().nonnegative(),
+  valid: z.boolean(),
+  rejectReason: z.enum(['external_usage', 'outlier', 'zero_cost']).optional(),
+});
+export type CalibrationSample = z.infer<typeof CalibrationSample>;
+
+export const TelemetryState = z.object({
+  version: z.literal(1),
+  revision: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+  pricingOverrides: z.array(ModelPriceRule),
+  dailyBuckets: z.record(z.string(), UsageBucket),
+  hourlyBuckets: z.record(z.string(), UsageBucket),
+  recentEvents: z.array(UsageEventRecord),
+  quotaSnapshots: z.record(z.string(), z.array(QuotaSnapshotRecord)),
+  calibrationSamples: z.record(z.string(), z.array(CalibrationSample)),
+});
+export type TelemetryState = z.infer<typeof TelemetryState>;
+
+export function freshTelemetryState(now = 0): TelemetryState {
+  return {
+    version: 1,
+    revision: 0,
+    updatedAt: now,
+    pricingOverrides: [],
+    dailyBuckets: {},
+    hourlyBuckets: {},
+    recentEvents: [],
+    quotaSnapshots: {},
+    calibrationSamples: {},
+  };
+}
+
+export const UsageSeriesPoint = z.object({
+  unpricedTokens: z.number().int().nonnegative().optional(),
+  key: z.string(),
+  label: z.string(),
+  uncachedInputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  costUsd: z.number().finite().nonnegative(),
+  turns: z.number().int().nonnegative(),
+  byProvider: z.record(
+    z.string(),
+    z.object({
+      tokens: z.number().int().nonnegative(),
+      costUsd: z.number().finite().nonnegative(),
+    }),
+  ),
+});
+export type UsageSeriesPoint = z.infer<typeof UsageSeriesPoint>;
+
+export const UsageProviderBreakdown = z.object({
+  provider: z.string(),
+  uncachedInputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  costUsd: z.number().finite().nonnegative(),
+  reportedCostUsd: z.number().finite().nonnegative(),
+  cacheHitRate: z.number().finite().min(0).max(1),
+  turns: z.number().int().nonnegative(),
+  sharePct: z.number().finite().min(0).max(100),
+});
+export type UsageProviderBreakdown = z.infer<typeof UsageProviderBreakdown>;
+
+export const UsageModelBreakdown = UsageProviderBreakdown.extend({
+  model: z.string(),
+  unpricedTokens: z.number().int().nonnegative().optional(),
+});
+export type UsageModelBreakdown = z.infer<typeof UsageModelBreakdown>;
+
+export const ModelQuotaShare = z.object({
+  provider: z.string(),
+  model: z.string(),
+  tokens: z.number().int().nonnegative(),
+  costUsd: z.number().finite().nonnegative(),
+  estimatedQuotaPct: z.number().finite().nonnegative().nullable(),
+});
+export type ModelQuotaShare = z.infer<typeof ModelQuotaShare>;
+
+export const CalibratedWindowCard = z.object({
+  windowKey: z.string(),
+  reportId: z.string(),
+  sourceId: z.string(),
+  sourceLabel: z.string(),
+  accountLabel: z.string().nullable(),
+  planLabel: z.string().nullable(),
+  windowId: z.string(),
+  windowLabel: z.string(),
+  shortLabel: z.string().nullable(),
+  durationSeconds: z.number().nullable(),
+  usedPct: z.number(),
+  remainingPct: z.number(),
+  resetsAt: z.string().nullable(),
+  fetchedAt: z.number(),
+  estimatedBudgetUsd: z.number().nullable(),
+  estimatedRemainingUsd: z.number().nullable(),
+  confidence: z.enum(['none', 'low', 'medium', 'high']),
+  sampleCount: z.number().int().nonnegative(),
+  rejectedExternalCount: z.number().int().nonnegative(),
+  lastCalibratedAt: z.number().nullable(),
+  windowStartMs: z.number(),
+  windowLocalCostUsd: z.number(),
+  windowLocalTokens: z.number().int().nonnegative(),
+  burnRateUsdPerHour: z.number().nullable(),
+  burnRatePctPerHour: z.number().nullable(),
+  etaToLimitMs: z.number().nullable(),
+  projectedPctAtReset: z.number().nullable(),
+  externalDriftDetected: z.boolean(),
+  modelShares: z.array(ModelQuotaShare),
+});
+export type CalibratedWindowCard = z.infer<typeof CalibratedWindowCard>;
+
+export const UsageDashboardOutput = z.object({
+  connected: z.boolean(),
+  period: UsagePeriod,
+  offset: z.number().int(),
+  rangeLabel: z.string(),
+  rangeStartMs: z.number(),
+  rangeEndMs: z.number(),
+  summary: z.object({
+    unpricedTokens: z.number().int().nonnegative().optional(),
+    uncachedInputTokens: z.number().int().nonnegative(),
+    cachedInputTokens: z.number().int().nonnegative(),
+    outputTokens: z.number().int().nonnegative(),
+    totalTokens: z.number().int().nonnegative(),
+    costUsd: z.number().finite().nonnegative(),
+    reportedCostUsd: z.number().finite().nonnegative(),
+    cacheHitRate: z.number().finite().min(0).max(1),
+    turns: z.number().int().nonnegative(),
+    activeModels: z.number().int().nonnegative(),
+    activeProviders: z.number().int().nonnegative(),
+  }),
+  series: z.array(UsageSeriesPoint),
+  byProvider: z.array(UsageProviderBreakdown),
+  byModel: z.array(UsageModelBreakdown),
+  quotas: z.array(CalibratedWindowCard),
+  availableProviders: z.array(z.string()),
+  availableModels: z.array(z.string()),
+  pricingOverrides: z.array(ModelPriceRule),
+  lastUpdatedAt: z.number(),
+  trackingSinceMs: z.number().nullable(),
+});
+export type UsageDashboardOutput = z.infer<typeof UsageDashboardOutput>;
+
+export const UsageSummaryOutput = z.object({
+  connected: z.boolean(),
+  todayTokens: z.number().int().nonnegative(),
+  todayCostUsd: z.number().finite().nonnegative(),
+  maxQuotaUsedPct: z.number().nullable(),
+  lastUpdatedAt: z.number(),
+});
+export type UsageSummaryOutput = z.infer<typeof UsageSummaryOutput>;
+
+export function utcDayKey(ts: number): string {
+  const d = new Date(ts);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function utcHourKey(ts: number): string {
+  const d = new Date(ts);
+  const h = String(d.getUTCHours()).padStart(2, '0');
+  return `${utcDayKey(ts)}T${h}`;
+}
+
+export function parseUtcHourKey(hourKey: string): number {
+  const [datePart, hourPart] = hourKey.split('T');
+  if (!datePart || !hourPart) return 0;
+  const [y, m, d] = datePart.split('-').map(Number);
+  const h = Number(hourPart);
+  if (!y || !m || !d || !Number.isFinite(h)) return 0;
+  return Date.UTC(y, m - 1, d, h, 0, 0, 0);
+}
+
+export function parseUtcDayKey(dayKey: string): number {
+  const [y, m, d] = dayKey.split('-').map(Number);
+  if (!y || !m || !d) return 0;
+  return Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+}

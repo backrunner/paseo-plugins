@@ -10,6 +10,10 @@ import { inspectBinding, LocalBridge } from './server/bridge';
 import { Store } from './server/store';
 import { Engine } from './server/engine';
 import type { Notifier } from './server/usage';
+import { TelemetryStore } from './server/telemetry-store';
+import { TelemetryCollector } from './server/telemetry';
+import { buildUsageDashboard, buildUsageSummary } from './shared/calibration';
+import { freshTelemetryState } from './shared/usage-model';
 
 type StartupFailure = { fatal: boolean; code: string; message: string };
 
@@ -59,6 +63,7 @@ export default function contribute(server: PluginServerContext) {
       }
     : undefined;
   let engine: Engine | null = null;
+  let telemetry: TelemetryCollector | null = null;
   let connectionStatus: rpc.ConnectionStatus = 'connecting';
   let error: string | null = null;
   let errorCode: string | null = null;
@@ -125,14 +130,20 @@ export default function contribute(server: PluginServerContext) {
             return;
           }
           home = binding.home;
-          engine = new Engine(
-            store,
-            new LocalBridge(home, binding.serverId),
-            Date.now,
-            Math.random,
-            notifier,
-          );
+          const bridge = new LocalBridge(home, binding.serverId);
+          engine = new Engine(store, bridge, Date.now, Math.random, notifier);
           engine.start();
+          const telemetryStore = new TelemetryStore(join(binding.home, 'subscription-evo'));
+          await telemetryStore.open();
+          if (closed || token !== generation) {
+            await telemetryStore.close();
+            return;
+          }
+          telemetry = new TelemetryCollector(telemetryStore, bridge);
+          bridge.setUsageSink((entries) => {
+            telemetry?.ingestUsageReports(entries);
+          });
+          telemetry.start();
           hasEverConnected = true;
           connectionStatus = 'connected';
           error = null;
@@ -188,7 +199,10 @@ export default function contribute(server: PluginServerContext) {
       .catch(() => {})
       .then(async () => {
         const old = engine;
+        const oldTelemetry = telemetry;
         engine = null;
+        telemetry = null;
+        await oldTelemetry?.stop();
         await old?.stop();
         if (closed || token !== generation) return;
         home = '';
@@ -456,6 +470,56 @@ export default function contribute(server: PluginServerContext) {
   server.handle(rpc.policy, async (input, context) =>
     (await requireEngine(context?.paseo, input.agentId)).save(input),
   );
+  server.handle(rpc.usageDashboard, async (input, context) => {
+    await initialRead;
+    await configuration;
+    await maybeAutoBind(context?.paseo);
+    await kickRetryIfWaiting();
+    await configuration;
+    const status = statusSnapshot();
+    if (!telemetry) {
+      return buildUsageDashboard(
+        freshTelemetryState(),
+        {
+          connected: false,
+          period: input.period,
+          offset: input.offset,
+          provider: input.provider,
+          model: input.model,
+          tzOffsetMinutes: input.tzOffsetMinutes,
+        },
+        Date.now(),
+      );
+    }
+    return telemetry.dashboard(status.connected, {
+      period: input.period,
+      offset: input.offset,
+      provider: input.provider,
+      model: input.model,
+      tzOffsetMinutes: input.tzOffsetMinutes,
+    });
+  });
+  server.handle(rpc.usageSummary, async (input, context) => {
+    await initialRead;
+    await configuration;
+    await maybeAutoBind(context?.paseo);
+    const status = statusSnapshot();
+    if (!telemetry) {
+      return buildUsageSummary(freshTelemetryState(), false, Date.now(), input.tzOffsetMinutes);
+    }
+    return telemetry.summary(status.connected, input.tzOffsetMinutes);
+  });
+  server.handle(rpc.usagePricingSave, async (input, context) => {
+    await requireEngine(context?.paseo);
+    if (!telemetry) throw new Error('Telemetry store unavailable');
+    const rules = await telemetry.savePricing(input.rules);
+    return { ok: true, rules };
+  });
+  server.handle(rpc.usageManage, async (input, context) => {
+    await requireEngine(context?.paseo);
+    if (!telemetry) throw new Error('Telemetry store unavailable');
+    return telemetry.manage(input.action);
+  });
   const guard = async (operation: () => Promise<unknown> | undefined) => {
     try {
       await operation();
@@ -469,8 +533,12 @@ export default function contribute(server: PluginServerContext) {
   const remove = [
     server.addHook('agent.turn.before', async ({ agent }) => {
       engine?.fence(agent.id);
+      void telemetry?.onTurnBefore(agent.id).catch(() => {});
     }),
-    server.addHook('agent.turn.after', (event) => guard(() => engine?.ended(event))),
+    server.addHook('agent.turn.after', async (event) => {
+      void telemetry?.onTurnAfter(event.agent.id, event.turnId).catch(() => {});
+      await guard(() => engine?.ended(event));
+    }),
     server.addHook('agent.permission.before', async ({ agent }) => {
       engine?.fence(agent.id);
     }),
@@ -494,6 +562,8 @@ export default function contribute(server: PluginServerContext) {
     await initialRead.catch(() => {});
     await configuration.catch(() => {});
     await autoProbing?.catch(() => {});
+    await telemetry?.stop();
+    telemetry = null;
     await engine?.stop();
     engine = null;
   };

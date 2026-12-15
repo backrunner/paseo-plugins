@@ -133,27 +133,23 @@ function clientFactory() {
 
 test('adapter accepts compatible releases, including newer minor and major versions', async (t) => {
   const home = await temporaryHome(t);
-  const manifests = await Promise.all(
-    ['subscription-evo', 'session-reference', 'media-preview'].map(async (name) =>
+  const evoManifest = JSON.parse(
+    await readFile(new URL('../paseo-plugin.json', import.meta.url), 'utf8'),
+  );
+  const legacyManifests = await Promise.all(
+    ['session-reference', 'media-preview'].map(async (name) =>
       JSON.parse(
         await readFile(new URL(`../../${name}/paseo-plugin.json`, import.meta.url), 'utf8'),
       ),
     ),
   );
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  for (const version of [
-    '0.16.2',
-    '0.17.4',
-    '0.18.0',
-    '0.18.1',
-    '0.18.2',
-    '0.18.99',
-    '0.19.0',
-    '1.0.0',
-  ]) {
-    for (const manifest of manifests)
-      for (const runtime of ['app', 'daemon'] as const)
+  for (const version of ['0.21.1', '0.22.0', '0.99.0', '1.0.0']) {
+    for (const runtime of ['app', 'daemon'] as const) {
+      assertPluginCompatibility({ ...evoManifest, version, runtime });
+      for (const manifest of legacyManifests)
         assertPluginCompatibility({ ...manifest, version, runtime });
+    }
     const mock = clientFactory();
     mock.setVersion(version);
     assert.deepEqual(await inspectBinding(home, mock.factory), {
@@ -163,8 +159,11 @@ test('adapter accepts compatible releases, including newer minor and major versi
     assert.equal(mock.clients[0].options.appVersion, pkg.dependencies['@getpaseo/client']);
     assert.equal(mock.closes(), 1);
   }
+  for (const version of ['', 'invalid', '0.16.2', '0.18.2', '0.21.0']) {
+    assert.throws(() => assertPluginCompatibility({ ...evoManifest, version, runtime: 'daemon' }));
+  }
   for (const version of ['', 'invalid', '0.16.1', '0.17.3']) {
-    for (const manifest of manifests)
+    for (const manifest of legacyManifests)
       assert.throws(() => assertPluginCompatibility({ ...manifest, version, runtime: 'daemon' }));
   }
 });
