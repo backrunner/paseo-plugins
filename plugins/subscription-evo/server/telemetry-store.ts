@@ -1,8 +1,12 @@
 import { mkdir, readFile, open, rename, unlink, lstat, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { pruneTelemetryState } from '../shared/calibration';
-import { freshTelemetryState, TelemetryState } from '../shared/usage-model';
+import { migrateCalibrationState, pruneTelemetryState } from '../shared/calibration';
+import {
+  CURRENT_CALIBRATION_VERSION,
+  freshTelemetryState,
+  TelemetryState,
+} from '../shared/usage-model';
 
 const MAX_TELEMETRY_BYTES = 16_000_000;
 const DEBOUNCE_MS = 2000;
@@ -32,6 +36,11 @@ export class TelemetryStore {
         const parsed = TelemetryState.safeParse(raw);
         if (parsed.success) {
           this.state = parsed.data;
+          const needsMigration = this.state.calibrationVersion !== CURRENT_CALIBRATION_VERSION;
+          if (needsMigration) {
+            migrateCalibrationState(this.state, this.now(), randomUUID);
+            this.dirty = true;
+          }
           pruneTelemetryState(this.state, this.now());
         } else {
           this.state = freshTelemetryState(this.now());
@@ -45,6 +54,9 @@ export class TelemetryStore {
     }
     this.opened = true;
     this.closed = false;
+    if (this.dirty) {
+      this.scheduleFlush();
+    }
   }
 
   mutate<T>(operation: (state: TelemetryState) => T, options: { immediate?: boolean } = {}): T {

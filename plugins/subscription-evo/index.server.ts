@@ -157,8 +157,8 @@ export default function contribute(server: PluginServerContext) {
         home = bridge.home;
         engine = new Engine(store, bridge, Date.now, Math.random, notifier);
         telemetry = new TelemetryCollector(telemetryStore, bridge);
-        bridge.setUsageSink((entries) => {
-          telemetry?.ingestUsageReports(entries);
+        bridge.setUsageSink((entries, agentId) => {
+          telemetry?.ingestUsageReports(entries, agentId);
         });
         telemetry.start();
         engine.start();

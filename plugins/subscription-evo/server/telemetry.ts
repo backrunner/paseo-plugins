@@ -6,10 +6,13 @@ import {
   buildUsageDashboard,
   buildUsageSummary,
   recordQuotaSnapshots,
+  settleDeferredCalibrations,
   type IncomingQuotaWindow,
+  type InFlightTurnScope,
 } from '../shared/calibration';
 import {
   estimateUsageCost,
+  maxPlausibleTurnCostUsd,
   normalizeModelName,
   normalizeProviderName,
   normalizeUsageTokens,
@@ -18,6 +21,8 @@ import {
 } from '../shared/pricing';
 import {
   freshTelemetryState,
+  type AgentBaselineRecord,
+  type TelemetryState,
   type UsageDashboardOutput,
   type UsagePeriod,
   type UsageSummaryOutput,
@@ -35,11 +40,15 @@ interface RawUsageSignature {
   cachedInputTokens: number;
   outputTokens: number;
   totalCostUsd: number;
+  hasReportedCost: boolean;
 }
 
 interface AgentUsageTracker {
   provider: string;
   model: string;
+  sessionId: string | null;
+  usageScopeKey: string | null;
+  reportId: string | null;
   lastTurnId: string | null;
   countedTurnId: string | null;
   lastRaw: RawUsageSignature;
@@ -47,17 +56,28 @@ interface AgentUsageTracker {
     uncachedInputTokens: number;
     cachedInputTokens: number;
     outputTokens: number;
-    reportedCostUsd: number;
   };
+  lastReportedCostUsd: number;
+  costBaselineUnknown: boolean;
 }
+
+export type ObservedAgentInput = Pick<
+  Agent,
+  'id' | 'provider' | 'model' | 'lastUsage' | 'activeTurn' | 'internal'
+> &
+  Partial<Pick<Agent, 'runtimeInfo' | 'persistence' | 'usageScopeKey' | 'status'>>;
 
 function readRawSignature(usage: Agent['lastUsage']): RawUsageSignature | null {
   if (!usage) return null;
   const inputTokens = finiteNonNeg(usage.inputTokens);
   const cachedInputTokens = finiteNonNeg(usage.cachedInputTokens);
   const outputTokens = finiteNonNeg(usage.outputTokens);
-  const totalCostUsd = finiteNonNeg(usage.totalCostUsd);
-  if (inputTokens === 0 && cachedInputTokens === 0 && outputTokens === 0 && totalCostUsd === 0) {
+  const hasReportedCost =
+    typeof usage.totalCostUsd === 'number' &&
+    Number.isFinite(usage.totalCostUsd) &&
+    usage.totalCostUsd > 0;
+  const totalCostUsd = hasReportedCost ? usage.totalCostUsd! : 0;
+  if (inputTokens === 0 && cachedInputTokens === 0 && outputTokens === 0 && !hasReportedCost) {
     return null;
   }
   return {
@@ -65,20 +85,53 @@ function readRawSignature(usage: Agent['lastUsage']): RawUsageSignature | null {
     cachedInputTokens,
     outputTokens,
     totalCostUsd,
+    hasReportedCost,
   };
+}
+
+function sameRawTokens(a: RawUsageSignature, b: RawUsageSignature): boolean {
+  return (
+    a.inputTokens === b.inputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.outputTokens === b.outputTokens
+  );
 }
 
 function sameRawSignature(a: RawUsageSignature, b: RawUsageSignature): boolean {
   return (
-    a.inputTokens === b.inputTokens &&
-    a.cachedInputTokens === b.cachedInputTokens &&
-    a.outputTokens === b.outputTokens &&
+    sameRawTokens(a, b) &&
+    a.hasReportedCost === b.hasReportedCost &&
     Math.abs(a.totalCostUsd - b.totalCostUsd) < 1e-9
   );
 }
 
 function finiteNonNeg(value: number | undefined): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function extractSessionId(agent: ObservedAgentInput): string | null {
+  return agent.persistence?.sessionId ?? agent.runtimeInfo?.sessionId ?? null;
+}
+
+function toBaselineRecord(tracker: AgentUsageTracker, ts: number): AgentBaselineRecord {
+  return {
+    provider: tracker.provider,
+    model: tracker.model,
+    sessionId: tracker.sessionId,
+    reportId: tracker.reportId,
+    lastTurnId: tracker.lastTurnId,
+    countedTurnId: tracker.countedTurnId,
+    lastRaw: {
+      inputTokens: tracker.lastRaw.inputTokens,
+      cachedInputTokens: tracker.lastRaw.cachedInputTokens,
+      outputTokens: tracker.lastRaw.outputTokens,
+      totalCostUsd: tracker.lastRaw.totalCostUsd,
+      hasReportedCost: tracker.lastRaw.hasReportedCost,
+    },
+    lastReportedCostUsd: tracker.lastReportedCostUsd,
+    ...(tracker.costBaselineUnknown ? { costBaselineUnknown: true } : {}),
+    updatedAt: ts,
+  };
 }
 
 export function extractQuotaWindows(entries: readonly UsageReportEntry[]): IncomingQuotaWindow[] {
@@ -121,6 +174,8 @@ export function extractQuotaWindows(entries: readonly UsageReportEntry[]): Incom
  */
 export class TelemetryCollector {
   private trackers = new Map<string, AgentUsageTracker>();
+  private liveSeeded = new Set<string>();
+  private turnStartTimes = new Map<string, number>();
   private stopObserver: (() => void) | null = null;
   private quotaTimer: ReturnType<typeof setInterval> | null = null;
   private initialQuotaTimer: ReturnType<typeof setTimeout> | null = null;
@@ -141,7 +196,7 @@ export class TelemetryCollector {
         onSnapshot: (agents) => {
           for (const agent of agents) {
             // Seed existing agents on connect/reconnect without fabricating usage spikes.
-            this.observeAgent(agent, { seedOnly: !this.trackers.has(agent.id) });
+            this.observeAgent(agent, { seedOnly: !this.liveSeeded.has(agent.id) });
           }
         },
         onUpsert: (agent) => {
@@ -149,6 +204,8 @@ export class TelemetryCollector {
         },
         onRemove: (agentId) => {
           this.trackers.delete(agentId);
+          this.liveSeeded.delete(agentId);
+          this.turnStartTimes.delete(agentId);
         },
       });
     }
@@ -182,14 +239,90 @@ export class TelemetryCollector {
     await this.store.close();
   }
 
+  private hydrateTracker(agentId: string): AgentUsageTracker | undefined {
+    const inMem = this.trackers.get(agentId);
+    if (inMem) return inMem;
+    const saved = this.store.state.agentBaselines?.[agentId];
+    if (!saved) return undefined;
+    const raw: RawUsageSignature = {
+      inputTokens: saved.lastRaw.inputTokens,
+      cachedInputTokens: saved.lastRaw.cachedInputTokens,
+      outputTokens: saved.lastRaw.outputTokens,
+      totalCostUsd: saved.lastRaw.totalCostUsd,
+      hasReportedCost: Boolean(saved.lastRaw.hasReportedCost || saved.lastRaw.totalCostUsd > 0),
+    };
+    const norm = normalizeUsageTokens(saved.provider, raw);
+    const hydrated: AgentUsageTracker = {
+      provider: saved.provider,
+      model: saved.model,
+      sessionId: saved.sessionId ?? null,
+      usageScopeKey: null,
+      reportId: saved.reportId ?? null,
+      lastTurnId: saved.lastTurnId ?? null,
+      countedTurnId: saved.countedTurnId ?? null,
+      lastRaw: raw,
+      lastNormalized: {
+        uncachedInputTokens: norm.uncachedInputTokens,
+        cachedInputTokens: norm.cachedInputTokens,
+        outputTokens: norm.outputTokens,
+      },
+      lastReportedCostUsd: saved.lastReportedCostUsd,
+      costBaselineUnknown: Boolean(saved.costBaselineUnknown),
+    };
+    this.trackers.set(agentId, hydrated);
+    return hydrated;
+  }
+
+  private currentInFlightScopes(): InFlightTurnScope[] {
+    const out: InFlightTurnScope[] = [];
+    for (const [agentId, sinceTs] of this.turnStartTimes.entries()) {
+      const tracker = this.hydrateTracker(agentId);
+      if (!tracker || STEP_BASED_PROVIDERS.has(tracker.provider)) continue;
+      out.push({
+        provider: tracker.provider,
+        model: tracker.model,
+        reportId: tracker.reportId,
+        sinceTs,
+      });
+    }
+    return out;
+  }
+
+  private settleInFlightCalibrations(): void {
+    if (this.stopped) return;
+    const inFlight = this.currentInFlightScopes();
+    const now = this.now();
+    const anchors = this.store.state.calibrationAnchors;
+    if (!anchors || !Object.keys(anchors).length) return;
+    // Only touch store when at least one deferred anchor actually has pending deltaPct >= 1%
+    let hasCandidate = false;
+    for (const [key, anchor] of Object.entries(anchors)) {
+      const latest = this.store.state.quotaSnapshots[key]?.at(-1);
+      if (latest && latest.usedPct - anchor.usedPct >= 1.0) {
+        hasCandidate = true;
+        break;
+      }
+    }
+    if (!hasCandidate) return;
+    this.store.mutate((state) => {
+      settleDeferredCalibrations(state, now, this.makeId, { inFlight });
+    });
+  }
+
   /**
    * Called from `agent.turn.before` hook so untracked agents have a baseline before new output.
    */
   async onTurnBefore(agentId: string): Promise<void> {
-    if (this.stopped || this.trackers.has(agentId)) return;
+    if (this.stopped) return;
+    if (!this.turnStartTimes.has(agentId)) {
+      this.turnStartTimes.set(agentId, this.now());
+    }
+    if (this.liveSeeded.has(agentId) || this.trackers.has(agentId)) return;
     try {
       const snap = await this.bridge.snapshot(agentId);
-      if (!this.trackers.has(agentId)) this.observeAgent(snap, { seedOnly: true });
+      if (!this.liveSeeded.has(agentId) && !this.trackers.has(agentId)) {
+        this.observeAgent(snap, { seedOnly: true });
+      }
     } catch {
       // Ignore transient host errors.
     }
@@ -202,17 +335,21 @@ export class TelemetryCollector {
   async onTurnAfter(agentId: string, turnId?: string | null): Promise<void> {
     if (this.stopped) return;
     try {
-      const before = this.trackers.get(agentId)?.lastRaw;
+      const before = this.hydrateTracker(agentId)?.lastRaw;
       const snap = await this.bridge.snapshot(agentId);
       // A live update can arrive while the final read is in flight. Never
       // overwrite that newer baseline or attribute a later turn to this hook.
       if (
-        before === this.trackers.get(agentId)?.lastRaw &&
+        before === this.hydrateTracker(agentId)?.lastRaw &&
         (!turnId || !snap.activeTurn || turnId === snap.activeTurn.turnId)
-      )
-        this.observeAgent(snap, { seedOnly: false, turnId: turnId ?? null });
+      ) {
+        this.observeAgent(snap, { seedOnly: false, turnId: turnId ?? null, turnEnded: true });
+      }
     } catch {
       // Ignore transient host errors.
+    }
+    if (this.turnStartTimes.delete(agentId)) {
+      this.settleInFlightCalibrations();
     }
     if (this.now() - this.lastQuotaPollAt >= TURN_AFTER_QUOTA_THROTTLE_MS) {
       void this.pollCachedQuota();
@@ -222,12 +359,24 @@ export class TelemetryCollector {
   /**
    * Piggyback ingestion of Paseo UsageReportEntry[] already fetched elsewhere (zero extra requests).
    */
-  ingestUsageReports(entries: readonly UsageReportEntry[]): number {
+  ingestUsageReports(entries: readonly UsageReportEntry[], agentId?: string): number {
     if (this.stopped || !entries.length) return 0;
+    if (agentId && entries.length === 1 && entries[0]?.id) {
+      const reportId = entries[0].id;
+      const tracker = this.hydrateTracker(agentId);
+      if (tracker && tracker.reportId !== reportId) {
+        tracker.reportId = reportId;
+        this.store.mutate((state) => {
+          const baselines = (state.agentBaselines ??= {});
+          baselines[agentId] = toBaselineRecord(tracker, this.now());
+        });
+      }
+    }
     const windows = extractQuotaWindows(entries);
     if (!windows.length) return 0;
+    const inFlight = this.currentInFlightScopes();
     return this.store.mutate((state) =>
-      recordQuotaSnapshots(state, windows, this.now(), this.makeId),
+      recordQuotaSnapshots(state, windows, this.now(), this.makeId, { inFlight }),
     );
   }
 
@@ -236,9 +385,49 @@ export class TelemetryCollector {
     this.lastQuotaPollAt = this.now();
     try {
       const entries = await this.bridge.cachedUsageList();
+      await this.resolveMultiAccountAgentBindings(entries);
       this.ingestUsageReports(entries);
     } catch {
       // Never fail or spam retries on cached quota read failure.
+    }
+  }
+
+  /**
+   * When multiple subscription accounts exist for the same provider, resolves each active agent's
+   * account `reportId` from Paseo's already-warmed usage cache (`forceRefresh: false`).
+   */
+  private async resolveMultiAccountAgentBindings(
+    entries: readonly UsageReportEntry[],
+  ): Promise<void> {
+    if (this.stopped || typeof this.bridge.cachedUsageList !== 'function') return;
+    const reportsPerSource = new Map<string, Set<string>>();
+    for (const entry of entries) {
+      if (!entry.id || !entry.sourceId) continue;
+      const src = normalizeProviderName(entry.sourceId);
+      let set = reportsPerSource.get(src);
+      if (!set) {
+        set = new Set<string>();
+        reportsPerSource.set(src, set);
+      }
+      set.add(entry.id);
+    }
+    const multiAccountSources = new Set<string>();
+    for (const [src, ids] of reportsPerSource.entries()) {
+      if (ids.size > 1) multiAccountSources.add(src);
+    }
+    if (!multiAccountSources.size) return;
+
+    for (const [agentId, tracker] of this.trackers.entries()) {
+      if (this.stopped) return;
+      if (tracker.reportId || !multiAccountSources.has(tracker.provider)) continue;
+      try {
+        const agentEntries = await this.bridge.cachedUsageList(agentId);
+        if (agentEntries.length === 1 && agentEntries[0]?.id) {
+          tracker.reportId = agentEntries[0].id;
+        }
+      } catch {
+        // Ignore per-agent cache resolution errors.
+      }
     }
   }
 
@@ -247,25 +436,75 @@ export class TelemetryCollector {
    *
    * - Codex / OpenAI: `lastUsage` represents each individual model step (`last_token_usage`),
    *   so every distinct non-zero step change is recorded directly (`mode: 'step'`).
-   * - Claude / Antigravity / others: `lastUsage` is cumulative over the turn/session,
-   *   so we record monotonic deltas (`curr - prev`), or reset cleanly when counters drop (`mode: 'delta'`).
+   * - Claude / Antigravity / ACP / others:
+   *   - Token counters (`inputTokens`, `cachedInputTokens`, `outputTokens`) are per-turn
+   *     (with intra-turn monotonic support when multiple updates share the same non-ACP `turnId`).
+   *   - `totalCostUsd` (when reported by Claude or ACP `usage_update`) is session-cumulative across turns,
+   *     so we track `lastReportedCostUsd` independently and persist it across reloads and idle session closes.
    */
   observeAgent(
-    agent: Pick<Agent, 'id' | 'provider' | 'model' | 'lastUsage' | 'activeTurn' | 'internal'>,
-    options: { seedOnly?: boolean; turnId?: string | null } = {},
+    agent: ObservedAgentInput,
+    options: { seedOnly?: boolean; turnId?: string | null; turnEnded?: boolean } = {},
   ): boolean {
     if (this.stopped || agent.internal) return false;
+    this.liveSeeded.add(agent.id);
+
     const raw = readRawSignature(agent.lastUsage);
     const provider = normalizeProviderName(agent.provider);
-    const model = normalizeModelName(agent.model, agent.provider);
+    const model = normalizeModelName(agent.runtimeInfo?.model ?? agent.model, agent.provider);
+    const sessionId = extractSessionId(agent);
+    const usageScopeKey = agent.usageScopeKey ?? null;
     const turnId = options.turnId ?? agent.activeTurn?.turnId ?? null;
+    const isStepProvider = STEP_BASED_PROVIDERS.has(provider);
+
+    // Track turn start times for non-step providers so long turns match mid-turn quota ticks
+    if (!isStepProvider) {
+      if (agent.activeTurn && !options.turnEnded) {
+        const parsedStart = agent.activeTurn.startedAt
+          ? Date.parse(agent.activeTurn.startedAt)
+          : NaN;
+        if (Number.isFinite(parsedStart) && parsedStart > 0) {
+          const prevStart = this.turnStartTimes.get(agent.id);
+          this.turnStartTimes.set(
+            agent.id,
+            prevStart !== undefined ? Math.min(prevStart, parsedStart) : parsedStart,
+          );
+        } else if (!this.turnStartTimes.has(agent.id)) {
+          this.turnStartTimes.set(agent.id, this.now());
+        }
+      }
+    }
+
+    const existing = this.hydrateTracker(agent.id);
+    if (
+      existing &&
+      usageScopeKey &&
+      existing.usageScopeKey &&
+      existing.usageScopeKey !== usageScopeKey
+    ) {
+      existing.reportId = null;
+    }
 
     if (!raw) {
-      // Remember tracker existence even before first usage arrives so subsequent usage is not treated as pre-existing seed.
-      if (!this.trackers.has(agent.id)) {
-        this.trackers.set(agent.id, {
+      if (
+        options.turnEnded ||
+        (!agent.activeTurn &&
+          agent.status &&
+          agent.status !== 'running' &&
+          agent.status !== 'initializing')
+      ) {
+        this.turnStartTimes.delete(agent.id);
+      }
+      if (!existing) {
+        // If seeded on startup with an existing persisted session ID but unloaded `lastUsage`,
+        // remember that pre-existing cumulative session cost is unknown until the first resumed turn.
+        const costBaselineUnknown = Boolean(options.seedOnly && sessionId && !isStepProvider);
+        const seeded: AgentUsageTracker = {
           provider,
           model,
+          sessionId,
+          usageScopeKey,
+          reportId: null,
           lastTurnId: turnId,
           countedTurnId: null,
           lastRaw: {
@@ -273,25 +512,51 @@ export class TelemetryCollector {
             cachedInputTokens: 0,
             outputTokens: 0,
             totalCostUsd: 0,
+            hasReportedCost: false,
           },
           lastNormalized: {
             uncachedInputTokens: 0,
             cachedInputTokens: 0,
             outputTokens: 0,
-            reportedCostUsd: 0,
           },
-        });
+          lastReportedCostUsd: 0,
+          costBaselineUnknown,
+        };
+        this.trackers.set(agent.id, seeded);
+      } else {
+        const sessionChanged = Boolean(
+          existing.sessionId && sessionId && existing.sessionId !== sessionId,
+        );
+        if (existing.provider !== provider || sessionChanged) {
+          existing.lastReportedCostUsd = 0;
+          existing.costBaselineUnknown = Boolean(options.seedOnly && sessionId && !isStepProvider);
+          existing.reportId = existing.provider !== provider ? null : existing.reportId;
+        }
+        existing.provider = provider;
+        existing.model = model;
+        existing.sessionId = sessionId ?? existing.sessionId;
+        existing.usageScopeKey = usageScopeKey ?? existing.usageScopeKey;
       }
       return false;
     }
 
     const norm = normalizeUsageTokens(provider, raw);
-    const existing = this.trackers.get(agent.id);
 
-    if (options.seedOnly || !existing) {
-      this.trackers.set(agent.id, {
+    if (options.seedOnly) {
+      const sessionChanged = Boolean(
+        existing?.sessionId && sessionId && existing.sessionId !== sessionId,
+      );
+      const preservedCost = raw.hasReportedCost
+        ? raw.totalCostUsd
+        : existing && existing.provider === provider && !sessionChanged
+          ? existing.lastReportedCostUsd
+          : 0;
+      const tracker: AgentUsageTracker = {
         provider,
         model,
+        sessionId: sessionId ?? existing?.sessionId ?? null,
+        usageScopeKey: usageScopeKey ?? existing?.usageScopeKey ?? null,
+        reportId: existing && existing.provider === provider ? existing.reportId : null,
         lastTurnId: turnId,
         countedTurnId: turnId,
         lastRaw: raw,
@@ -299,23 +564,65 @@ export class TelemetryCollector {
           uncachedInputTokens: norm.uncachedInputTokens,
           cachedInputTokens: norm.cachedInputTokens,
           outputTokens: norm.outputTokens,
-          reportedCostUsd: raw.totalCostUsd,
         },
-      });
-      // If not seedOnly and this is a brand-new agent observed for the first time with usage
-      // (e.g. created after startup and immediately delivered usage), record it!
-      if (options.seedOnly) return false;
+        lastReportedCostUsd: preservedCost,
+        costBaselineUnknown: false,
+      };
+      this.trackers.set(agent.id, tracker);
+      this.persistBaselineOnly(agent.id, tracker);
+      return false;
+    }
+
+    const nowTs = this.now();
+    const observedTurnStart = this.turnStartTimes.get(agent.id);
+    const turnFinished =
+      Boolean(options.turnEnded) ||
+      (!agent.activeTurn && (!agent.status || agent.status !== 'running'));
+
+    if (!existing) {
+      const tracker: AgentUsageTracker = {
+        provider,
+        model,
+        sessionId,
+        usageScopeKey,
+        reportId: null,
+        lastTurnId: turnId,
+        countedTurnId: turnId,
+        lastRaw: raw,
+        lastNormalized: {
+          uncachedInputTokens: norm.uncachedInputTokens,
+          cachedInputTokens: norm.cachedInputTokens,
+          outputTokens: norm.outputTokens,
+        },
+        lastReportedCostUsd: raw.hasReportedCost ? raw.totalCostUsd : 0,
+        costBaselineUnknown: false,
+      };
+      this.trackers.set(agent.id, tracker);
+      const startedAt =
+        !isStepProvider && observedTurnStart !== undefined && observedTurnStart <= nowTs
+          ? observedTurnStart
+          : nowTs;
+      if (!isStepProvider) {
+        if (turnFinished) this.turnStartTimes.delete(agent.id);
+        else this.turnStartTimes.set(agent.id, nowTs);
+      }
       return this.recordNormalizedDelta({
+        ts: nowTs,
+        startedAt,
         agentId: agent.id,
+        reportId: tracker.reportId,
         provider,
         model,
         turnId,
         uncachedInputTokens: norm.uncachedInputTokens,
         cachedInputTokens: norm.cachedInputTokens,
         outputTokens: norm.outputTokens,
-        reportedCostUsd: raw.totalCostUsd,
-        mode: STEP_BASED_PROVIDERS.has(provider) ? 'step' : 'delta',
+        reportedCostUsd: raw.hasReportedCost ? raw.totalCostUsd : undefined,
+        hasReportedCost: raw.hasReportedCost,
+        mode: isStepProvider ? 'step' : 'delta',
         isNewTurn: true,
+        tracker,
+        settleDeferred: !isStepProvider && turnFinished,
       });
     }
 
@@ -325,11 +632,16 @@ export class TelemetryCollector {
       existing.provider === provider &&
       existing.model === model
     ) {
+      if (!isStepProvider && turnFinished && this.turnStartTimes.delete(agent.id)) {
+        this.settleInFlightCalibrations();
+      }
       return false;
     }
 
-    const isStepProvider = STEP_BASED_PROVIDERS.has(provider);
     const providerOrModelChanged = existing.provider !== provider || existing.model !== model;
+    const sessionChanged = Boolean(
+      existing.sessionId && sessionId && existing.sessionId !== sessionId,
+    );
     const isNewTurn =
       turnId !== null
         ? existing.countedTurnId !== turnId
@@ -338,39 +650,91 @@ export class TelemetryCollector {
     let deltaUncached = 0;
     let deltaCached = 0;
     let deltaOutput = 0;
-    let deltaReportedCost = 0;
+    let deltaReportedCost: number | undefined;
+    let effectiveHasReportedCost = false;
+
+    const tokensUnchanged =
+      sameRawTokens(existing.lastRaw, raw) && !providerOrModelChanged && !sessionChanged;
 
     if (isStepProvider) {
-      // Codex/OpenAI reports per-step usage; every distinct change is a new step.
-      deltaUncached = norm.uncachedInputTokens;
-      deltaCached = norm.cachedInputTokens;
-      deltaOutput = norm.outputTokens;
-      deltaReportedCost = raw.totalCostUsd;
-    } else {
-      const prev = existing.lastNormalized;
-      const isMonotonic =
-        !providerOrModelChanged &&
-        norm.uncachedInputTokens >= prev.uncachedInputTokens &&
-        norm.cachedInputTokens >= prev.cachedInputTokens &&
-        norm.outputTokens >= prev.outputTokens &&
-        raw.totalCostUsd + 1e-9 >= prev.reportedCostUsd;
-
-      if (isMonotonic) {
-        deltaUncached = norm.uncachedInputTokens - prev.uncachedInputTokens;
-        deltaCached = norm.cachedInputTokens - prev.cachedInputTokens;
-        deltaOutput = norm.outputTokens - prev.outputTokens;
-        deltaReportedCost = Math.max(0, raw.totalCostUsd - prev.reportedCostUsd);
-      } else {
-        // Counters reset for a new turn / reopened session / switched model
+      if (!tokensUnchanged) {
         deltaUncached = norm.uncachedInputTokens;
         deltaCached = norm.cachedInputTokens;
         deltaOutput = norm.outputTokens;
+      }
+      if (raw.hasReportedCost) {
         deltaReportedCost = raw.totalCostUsd;
+        effectiveHasReportedCost = true;
+      }
+    } else {
+      if (!tokensUnchanged) {
+        const prev = existing.lastNormalized;
+        const sameActiveNonAcpTurn =
+          turnId !== null &&
+          existing.lastTurnId !== null &&
+          turnId === existing.lastTurnId &&
+          !turnId.startsWith('acp:');
+        const isIntraTurnMonotonic =
+          sameActiveNonAcpTurn &&
+          !providerOrModelChanged &&
+          !sessionChanged &&
+          norm.uncachedInputTokens >= prev.uncachedInputTokens &&
+          norm.cachedInputTokens >= prev.cachedInputTokens &&
+          norm.outputTokens >= prev.outputTokens;
+
+        if (isIntraTurnMonotonic) {
+          deltaUncached = norm.uncachedInputTokens - prev.uncachedInputTokens;
+          deltaCached = norm.cachedInputTokens - prev.cachedInputTokens;
+          deltaOutput = norm.outputTokens - prev.outputTokens;
+        } else {
+          deltaUncached = norm.uncachedInputTokens;
+          deltaCached = norm.cachedInputTokens;
+          deltaOutput = norm.outputTokens;
+        }
+      }
+
+      if (raw.hasReportedCost) {
+        if (existing.costBaselineUnknown) {
+          // Unloaded pre-existing session resumed for the first time: `raw.totalCostUsd` includes
+          // all historical turns of that session. Guard against dumping historical cost into one turn.
+          const maxSingleTurn = maxPlausibleTurnCostUsd(
+            {
+              provider,
+              model,
+              uncachedInputTokens: deltaUncached,
+              cachedInputTokens: deltaCached,
+              outputTokens: deltaOutput,
+            },
+            this.store.state.pricingOverrides,
+          );
+          if (maxSingleTurn !== null && raw.totalCostUsd > maxSingleTurn) {
+            deltaReportedCost = undefined;
+            effectiveHasReportedCost = false;
+          } else {
+            deltaReportedCost = raw.totalCostUsd;
+            effectiveHasReportedCost = true;
+          }
+        } else if (
+          !sessionChanged &&
+          existing.provider === provider &&
+          raw.totalCostUsd + 1e-9 >= existing.lastReportedCostUsd
+        ) {
+          deltaReportedCost = Math.max(0, raw.totalCostUsd - existing.lastReportedCostUsd);
+          effectiveHasReportedCost = true;
+        } else {
+          deltaReportedCost = raw.totalCostUsd;
+          effectiveHasReportedCost = true;
+        }
       }
     }
 
+    if (existing.provider !== provider) {
+      existing.reportId = null;
+    }
     existing.provider = provider;
     existing.model = model;
+    existing.sessionId = sessionId ?? (sessionChanged ? null : existing.sessionId);
+    existing.usageScopeKey = usageScopeKey ?? existing.usageScopeKey;
     existing.lastTurnId = turnId;
     if (turnId !== null && (deltaUncached > 0 || deltaCached > 0 || deltaOutput > 0)) {
       existing.countedTurnId = turnId;
@@ -380,15 +744,42 @@ export class TelemetryCollector {
       uncachedInputTokens: norm.uncachedInputTokens,
       cachedInputTokens: norm.cachedInputTokens,
       outputTokens: norm.outputTokens,
-      reportedCostUsd: raw.totalCostUsd,
     };
+    if (raw.hasReportedCost) {
+      existing.lastReportedCostUsd = raw.totalCostUsd;
+      existing.costBaselineUnknown = false;
+    } else if (sessionChanged || providerOrModelChanged) {
+      existing.lastReportedCostUsd = 0;
+      existing.costBaselineUnknown = false;
+    }
 
-    if (deltaUncached === 0 && deltaCached === 0 && deltaOutput === 0 && deltaReportedCost === 0) {
+    const startedAt =
+      !isStepProvider && observedTurnStart !== undefined && observedTurnStart <= nowTs
+        ? observedTurnStart
+        : nowTs;
+    if (!isStepProvider) {
+      if (turnFinished) this.turnStartTimes.delete(agent.id);
+      else this.turnStartTimes.set(agent.id, nowTs);
+    }
+
+    if (
+      deltaUncached === 0 &&
+      deltaCached === 0 &&
+      deltaOutput === 0 &&
+      (deltaReportedCost === undefined || deltaReportedCost === 0)
+    ) {
+      this.persistBaselineOnly(agent.id, existing);
+      if (!isStepProvider && turnFinished) {
+        this.settleInFlightCalibrations();
+      }
       return false;
     }
 
     return this.recordNormalizedDelta({
+      ts: nowTs,
+      startedAt,
       agentId: agent.id,
+      reportId: existing.reportId,
       provider,
       model,
       turnId,
@@ -396,22 +787,50 @@ export class TelemetryCollector {
       cachedInputTokens: deltaCached,
       outputTokens: deltaOutput,
       reportedCostUsd: deltaReportedCost,
+      hasReportedCost: effectiveHasReportedCost,
       mode: isStepProvider ? 'step' : 'delta',
       isNewTurn,
+      tracker: existing,
+      settleDeferred: !isStepProvider && turnFinished,
+    });
+  }
+
+  private persistBaselineOnly(agentId: string, tracker: AgentUsageTracker): void {
+    const saved = this.store.state.agentBaselines?.[agentId];
+    if (
+      saved &&
+      saved.provider === tracker.provider &&
+      saved.model === tracker.model &&
+      Math.abs(saved.lastReportedCostUsd - tracker.lastReportedCostUsd) < 1e-9 &&
+      Boolean(saved.costBaselineUnknown) === tracker.costBaselineUnknown &&
+      (saved.reportId ?? null) === tracker.reportId
+    ) {
+      return;
+    }
+    const ts = this.now();
+    this.store.mutate((state) => {
+      const baselines = (state.agentBaselines ??= {});
+      baselines[agentId] = toBaselineRecord(tracker, ts);
     });
   }
 
   private recordNormalizedDelta(input: {
+    ts: number;
+    startedAt: number;
     agentId: string;
+    reportId: string | null;
     provider: string;
     model: string;
     turnId: string | null;
     uncachedInputTokens: number;
     cachedInputTokens: number;
     outputTokens: number;
-    reportedCostUsd: number;
+    reportedCostUsd: number | undefined;
+    hasReportedCost: boolean;
     mode: 'delta' | 'step';
     isNewTurn: boolean;
+    tracker: AgentUsageTracker;
+    settleDeferred: boolean;
   }): boolean {
     const priced = estimateUsageCost(
       {
@@ -421,18 +840,23 @@ export class TelemetryCollector {
         cachedInputTokens: input.cachedInputTokens,
         outputTokens: input.outputTokens,
         reportedCostUsd: input.reportedCostUsd,
+        hasReportedCost: input.hasReportedCost,
       },
       this.store.state.pricingOverrides,
     );
 
-    const ts = this.now();
-    this.store.mutate((state) => {
+    const inFlight = input.settleDeferred ? this.currentInFlightScopes() : undefined;
+    this.store.mutate((state: TelemetryState) => {
+      const baselines = (state.agentBaselines ??= {});
+      baselines[input.agentId] = toBaselineRecord(input.tracker, input.ts);
       appendUsageEvent(
         state,
         {
           id: this.makeId(),
-          ts,
+          ts: input.ts,
+          ...(input.startedAt < input.ts ? { startedAt: input.startedAt } : {}),
           agentId: input.agentId,
+          ...(input.reportId ? { reportId: input.reportId } : {}),
           provider: input.provider,
           model: input.model,
           turnId: input.turnId,
@@ -445,6 +869,9 @@ export class TelemetryCollector {
         },
         { isNewTurn: input.isNewTurn },
       );
+      if (input.settleDeferred) {
+        settleDeferredCalibrations(state, input.ts, this.makeId, { inFlight });
+      }
     });
     return true;
   }
@@ -490,13 +917,19 @@ export class TelemetryCollector {
     if (action === 'reset-calibration') {
       await this.store.mutateAndFlush((state) => {
         state.calibrationSamples = {};
+        state.calibrationAnchors = {};
+        for (const [k, list] of Object.entries(state.quotaSnapshots)) {
+          const last = list.at(-1);
+          if (last) state.quotaSnapshots[k] = [last];
+        }
         state.updatedAt = this.now();
       });
       return { ok: true };
     }
-    // clear-history (preserves user pricing overrides & latest quota snapshots)
+    // clear-history (preserves user pricing overrides, latest quota snapshots, and active session cost baselines)
     await this.store.mutateAndFlush((state) => {
       const overrides = state.pricingOverrides;
+      const baselines = state.agentBaselines;
       const latestSnapshots: typeof state.quotaSnapshots = {};
       for (const [k, list] of Object.entries(state.quotaSnapshots)) {
         const last = list.at(-1);
@@ -505,6 +938,7 @@ export class TelemetryCollector {
       const next = freshTelemetryState(this.now());
       next.pricingOverrides = overrides;
       next.quotaSnapshots = latestSnapshots;
+      if (baselines) next.agentBaselines = baselines;
       Object.assign(state, next);
     });
     return { ok: true };

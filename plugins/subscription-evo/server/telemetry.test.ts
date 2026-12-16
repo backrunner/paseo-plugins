@@ -130,7 +130,7 @@ test('TelemetryCollector seeds existing agents without spikes, accumulates Codex
     assert.equal(dash.summary.totalTokens, 163_741);
     assert.equal(dash.summary.turns, 1);
 
-    // 5) Claude cumulative monotonic delta + SDK reported totalCostUsd
+    // 5) Claude per-turn token usage + session-cumulative SDK reported totalCostUsd
     clock += 10_000;
     const claude1 = fakeAgent({
       id: 'claude-1',
@@ -162,9 +162,9 @@ test('TelemetryCollector seeds existing agents without spikes, accumulates Codex
     getHandlers().onUpsert(claude2);
 
     const claudeDash = collector.dashboard(true, { period: 'day', provider: 'claude' });
-    assert.equal(claudeDash.summary.uncachedInputTokens, 120);
-    assert.equal(claudeDash.summary.cachedInputTokens, 250_000);
-    assert.equal(claudeDash.summary.outputTokens, 3_500);
+    assert.equal(claudeDash.summary.uncachedInputTokens, 170);
+    assert.equal(claudeDash.summary.cachedInputTokens, 350_000);
+    assert.equal(claudeDash.summary.outputTokens, 4_500);
     assert.equal(claudeDash.summary.costUsd, 1.25);
     assert.equal(claudeDash.summary.reportedCostUsd, 1.25);
     assert.equal(claudeDash.summary.turns, 2);
@@ -175,7 +175,7 @@ test('TelemetryCollector seeds existing agents without spikes, accumulates Codex
     await reopened.open();
     const reloaded = new TelemetryCollector(reopened, bridge, () => clock);
     const reloadedDash = reloaded.dashboard(true, { period: 'day' });
-    assert.equal(reloadedDash.summary.totalTokens, 163_741 + 253_620);
+    assert.equal(reloadedDash.summary.totalTokens, 163_741 + 354_670);
     assert.ok(cachedUsageCalls >= 1);
 
     // Test export, reset-calibration, clear-history
@@ -274,9 +274,333 @@ test('a failed explicit history clear cannot claim success or discard the previo
     );
     await assert.rejects(clear);
     assert.equal(store.state.recentEvents.length, 2);
-    assert.equal(collector.dashboard(true, { period: 'day' }).summary.totalTokens, 55);
+    assert.equal(collector.dashboard(true, { period: 'day' }).summary.totalTokens, 75);
   } finally {
     await rename(dir + '-moved', dir);
     await collector.stop();
   }
+});
+
+test('Claude cumulative totalCostUsd never re-bills session total when per-turn tokens drop or session reloads closed', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-telemetry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let clock = Date.UTC(2026, 11, 16, 1, 0, 0);
+  const store = new TelemetryStore(dir, () => clock);
+  await store.open();
+  const collector = new TelemetryCollector(
+    store,
+    {
+      snapshot: async () => {
+        throw new Error('unused');
+      },
+    },
+    () => clock,
+  );
+
+  // Turn 1: 6M cached + 58.8k output, cumulative cost $18.79
+  collector.observeAgent(
+    fakeAgent({
+      id: 'claude-fable',
+      provider: 'claude',
+      model: null,
+      runtimeInfo: { provider: 'claude', sessionId: 'sess-1', model: 'claude-fable-5-2' },
+      persistence: { provider: 'claude', sessionId: 'sess-1' },
+      status: 'idle',
+      lastUsage: {
+        inputTokens: 94,
+        cachedInputTokens: 6_038_911,
+        outputTokens: 58_888,
+        totalCostUsd: 18.788778,
+      },
+    }),
+  );
+
+  // Turn 2: smaller per-turn tokens (26 < 94, 1.64M < 6.03M), cumulative cost rises $18.788778 -> $20.330001 (+$1.541223)
+  clock += 9 * 60_000;
+  collector.observeAgent(
+    fakeAgent({
+      id: 'claude-fable',
+      provider: 'claude',
+      model: null,
+      runtimeInfo: { provider: 'claude', sessionId: 'sess-1', model: 'claude-fable-5-2' },
+      persistence: { provider: 'claude', sessionId: 'sess-1' },
+      status: 'idle',
+      lastUsage: {
+        inputTokens: 26,
+        cachedInputTokens: 1_646_733,
+        outputTokens: 5_213,
+        totalCostUsd: 20.330001,
+      },
+    }),
+  );
+
+  let dash = collector.dashboard(true, { period: 'day', provider: 'claude' });
+  assert.equal(dash.byModel[0]?.model, 'claude-fable-5-2');
+  assert.equal(dash.summary.uncachedInputTokens, 120);
+  assert.equal(dash.summary.cachedInputTokens, 7_685_644);
+  assert.equal(dash.summary.outputTokens, 64_101);
+  assert.equal(dash.summary.costUsd, 20.330001);
+
+  // Plugin reload while session was unloaded (`status: 'closed'`, `lastUsage: undefined`)
+  await collector.stop();
+  clock += 60 * 60_000;
+  const reopened = new TelemetryStore(dir, () => clock);
+  await reopened.open();
+  let observerHandlers: AgentObservationHandlers | null = null;
+  const reloaded = new TelemetryCollector(
+    reopened,
+    {
+      snapshot: async () => {
+        throw new Error('unused');
+      },
+      observeAgents: (h) => {
+        observerHandlers = h;
+        return () => {};
+      },
+    },
+    () => clock,
+  );
+  reloaded.start();
+  observerHandlers!.onSnapshot([
+    fakeAgent({
+      id: 'claude-fable',
+      provider: 'claude',
+      model: 'claude-fable-5-2',
+      persistence: { provider: 'claude', sessionId: 'sess-1' },
+      status: 'closed',
+      lastUsage: undefined,
+    }),
+  ]);
+
+  // Turn 3 after `--resume sess-1`: cumulative cost rises $20.330001 -> $22.830001 (+$2.50)
+  clock += 5 * 60_000;
+  observerHandlers!.onUpsert(
+    fakeAgent({
+      id: 'claude-fable',
+      provider: 'claude',
+      model: 'claude-fable-5-2',
+      persistence: { provider: 'claude', sessionId: 'sess-1' },
+      status: 'idle',
+      lastUsage: {
+        inputTokens: 100,
+        cachedInputTokens: 2_000_000,
+        outputTokens: 8_000,
+        totalCostUsd: 22.830001,
+      },
+    }),
+  );
+
+  dash = reloaded.dashboard(true, { period: 'day', provider: 'claude' });
+  assert.equal(dash.summary.costUsd, 22.830001);
+
+  // Even after `clear-history`, an active session's baseline prevents dumping $22.83 on Turn 4
+  await reloaded.manage('clear-history');
+  clock += 60_000;
+  observerHandlers!.onUpsert(
+    fakeAgent({
+      id: 'claude-fable',
+      provider: 'claude',
+      model: 'claude-fable-5-2',
+      persistence: { provider: 'claude', sessionId: 'sess-1' },
+      status: 'idle',
+      lastUsage: {
+        inputTokens: 50,
+        cachedInputTokens: 500_000,
+        outputTokens: 2_000,
+        totalCostUsd: 23.330001,
+      },
+    }),
+  );
+  dash = reloaded.dashboard(true, { period: 'day', provider: 'claude' });
+  assert.equal(dash.summary.costUsd, 0.5);
+  await reloaded.stop();
+});
+
+test('ACP / Antigravity per-turn tokens are never subtracted across distinct turns and ACP cost updates do not double-bill', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-telemetry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let clock = Date.UTC(2026, 11, 16, 2, 0, 0);
+  const store = new TelemetryStore(dir, () => clock);
+  await store.open();
+  const collector = new TelemetryCollector(
+    store,
+    {
+      snapshot: async () => {
+        throw new Error('unused');
+      },
+    },
+    () => clock,
+  );
+
+  // Turn 1
+  collector.observeAgent(
+    fakeAgent({
+      id: 'ag-1',
+      provider: 'antigravity',
+      model: 'gemini-4-carbon',
+      activeTurn: { turnId: 'acp:t1', startedAt: null },
+      lastUsage: {
+        inputTokens: 100_000,
+        cachedInputTokens: 1_000_000,
+        outputTokens: 10_000,
+      },
+    }),
+  );
+
+  // Turn 2 has strictly LARGER per-turn tokens in all 3 fields -> must NOT subtract Turn 1!
+  clock += 60_000;
+  collector.observeAgent(
+    fakeAgent({
+      id: 'ag-1',
+      provider: 'antigravity',
+      model: 'gemini-4-carbon',
+      activeTurn: { turnId: 'acp:t2', startedAt: null },
+      lastUsage: {
+        inputTokens: 250_000,
+        cachedInputTokens: 3_000_000,
+        outputTokens: 25_000,
+      },
+    }),
+  );
+
+  const agDash = collector.dashboard(true, { period: 'day', provider: 'antigravity' });
+  assert.equal(agDash.summary.uncachedInputTokens, 350_000);
+  assert.equal(agDash.summary.cachedInputTokens, 4_000_000);
+  assert.equal(agDash.summary.outputTokens, 35_000);
+
+  // ACP agent emitting `usage_update` (totalCostUsd) before `recordTurnUsage` (tokens)
+  clock += 10_000;
+  collector.observeAgent(
+    fakeAgent({
+      id: 'acp-cost',
+      provider: 'opencode',
+      model: 'openai/gpt-5.4',
+      activeTurn: { turnId: 'acp:c1', startedAt: null },
+      lastUsage: {
+        contextWindowUsedTokens: 50_000,
+        totalCostUsd: 0.4,
+      },
+    }),
+  );
+  clock += 1_000;
+  collector.observeAgent(
+    fakeAgent({
+      id: 'acp-cost',
+      provider: 'opencode',
+      model: 'openai/gpt-5.4',
+      activeTurn: { turnId: 'acp:c1', startedAt: null },
+      lastUsage: {
+        contextWindowUsedTokens: 50_000,
+        inputTokens: 10_000,
+        cachedInputTokens: 40_000,
+        outputTokens: 1_000,
+        totalCostUsd: 0.4,
+      },
+    }),
+  );
+
+  const ocDash = collector.dashboard(true, { period: 'day', provider: 'opencode' });
+  assert.equal(ocDash.summary.totalTokens, 51_000);
+  assert.equal(ocDash.summary.costUsd, 0.4);
+  assert.equal(ocDash.summary.reportedCostUsd, 0.4);
+  await collector.stop();
+});
+
+test('in-flight long turns defer mid-turn quota ticks and settle accurately upon turn completion', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-telemetry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let clock = Date.UTC(2026, 11, 16, 10, 0, 0);
+  const resetsAt = new Date(clock + 5 * 3_600_000).toISOString();
+  let currentAgent = fakeAgent({
+    id: 'claude-long',
+    provider: 'claude',
+    model: 'claude-fable-5-2',
+    status: 'idle',
+    activeTurn: null,
+  });
+
+  const store = new TelemetryStore(dir, () => clock);
+  await store.open();
+  const collector = new TelemetryCollector(
+    store,
+    { snapshot: async () => currentAgent },
+    () => clock,
+  );
+
+  const reportAt = (ts: number, usedPct: number, resetIso = resetsAt): UsageReportEntry =>
+    ({
+      id: 'claude:acct',
+      sourceId: 'claude',
+      sourceLabel: 'Claude',
+      account: { label: 'acct' },
+      fetchedAt: new Date(ts).toISOString(),
+      report: {
+        status: 'available',
+        planLabel: 'Max 5x',
+        windows: [
+          {
+            id: 'five_hour',
+            label: 'Session',
+            durationSeconds: 18_000,
+            usedPct,
+            remainingPct: 100 - usedPct,
+            resetsAt: resetIso,
+          },
+        ],
+      },
+    }) as UsageReportEntry;
+
+  // Baseline 0% before turn starts
+  collector.ingestUsageReports([reportAt(clock, 0)]);
+
+  // Long turn starts at t = +1m
+  clock += 60_000;
+  currentAgent = fakeAgent({
+    id: 'claude-long',
+    provider: 'claude',
+    model: 'claude-fable-5-2',
+    status: 'running',
+    activeTurn: { turnId: 'long-1', startedAt: new Date(clock).toISOString() },
+  });
+  await collector.onTurnBefore('claude-long');
+
+  // Mid-turn 5-min quota polls observe +57%, +87%, +98%, and even 100% 1s before turn.after!
+  for (const [mins, pct, jitterMs] of [
+    [5, 57, 120],
+    [10, 87, -340],
+    [15, 98, 510],
+    [20, 100, 890],
+  ] as const) {
+    clock += 5 * 60_000;
+    const jitteredReset = new Date(Date.parse(resetsAt) + jitterMs).toISOString();
+    collector.ingestUsageReports([reportAt(clock, pct, jitteredReset)]);
+  }
+
+  // No premature $0 external_usage samples were cut while the turn was running
+  assert.equal(store.state.calibrationSamples['claude:acct::five_hour']?.length ?? 0, 0);
+
+  // 1 second later, turn finishes and emits $40.00 total turn cost
+  clock += 1_000;
+  currentAgent = fakeAgent({
+    id: 'claude-long',
+    provider: 'claude',
+    model: 'claude-fable-5-2',
+    status: 'idle',
+    activeTurn: null,
+    lastUsage: {
+      inputTokens: 200,
+      cachedInputTokens: 5_000_000,
+      outputTokens: 50_000,
+      totalCostUsd: 40,
+    },
+  });
+  await collector.onTurnAfter('claude-long', 'long-1');
+
+  const cards = collector.dashboard(true, { period: 'day' }).quotas;
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0]!.usedPct, 100);
+  assert.equal(cards[0]!.rejectedExternalCount, 0);
+  assert.equal(cards[0]!.sampleCount, 1);
+  assert.equal(cards[0]!.estimatedBudgetUsd, 40);
+  await collector.stop();
 });

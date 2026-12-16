@@ -5,6 +5,7 @@ import {
   buildQuotaCards,
   buildUsageDashboard,
   matchesWindowScope,
+  migrateCalibrationState,
   recordQuotaSnapshots,
 } from './calibration';
 import { estimateUsageCost, normalizeUsageTokens } from './pricing';
@@ -390,4 +391,517 @@ test('unpriced usage stays distinct from a zero price, including mixed model buc
   assert.equal(dash.summary.unpricedTokens, 66);
   assert.equal(dash.series[10]?.unpricedTokens, 66);
   assert.equal(dash.byModel[0]?.unpricedTokens, 66);
+});
+
+test('unchanged integer-% quota polls preserve spend between 1% ticks and cancel quantization noise', () => {
+  const base = Date.UTC(2026, 11, 15, 0, 0, 0);
+  const resetsAt = new Date(base + 6 * 86_400_000).toISOString();
+  const state = freshTelemetryState(base);
+  let seq = 0;
+  const makeId = () => `q-${++seq}`;
+  const trueBudget = 2000; // $20.00 per 1%
+
+  // Start at exact 0% boundary
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'codex:pro',
+        sourceId: 'codex',
+        sourceLabel: 'Codex',
+        planLabel: 'pro',
+        fetchedAt: base,
+        windowId: 'weekly',
+        windowLabel: 'Weekly',
+        durationSeconds: 604_800,
+        usedPct: 0,
+        remainingPct: 100,
+        resetsAt,
+      },
+    ],
+    base,
+    makeId,
+  );
+
+  // Spend $4.50 every 5 minutes across 45 steps ($202.50 total => 10.125%, integer reading 0..10%).
+  // 4 out of every 5 quota polls report an UNCHANGED integer percentage!
+  let cumulativeCost = 0;
+  let now = base;
+  for (let step = 1; step <= 45; step++) {
+    now += 5 * 60_000;
+    appendUsageEvent(state, {
+      id: makeId(),
+      ts: now - 30_000,
+      agentId: 'codex-1',
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      uncachedInputTokens: 10_000,
+      cachedInputTokens: 500_000,
+      outputTokens: 100_000,
+      costUsd: 4.5,
+      costSource: 'estimated',
+      mode: 'step',
+    });
+    cumulativeCost += 4.5;
+    const integerPct = Math.floor((cumulativeCost / trueBudget) * 100);
+    recordQuotaSnapshots(
+      state,
+      [
+        {
+          reportId: 'codex:pro',
+          sourceId: 'codex',
+          sourceLabel: 'Codex',
+          planLabel: 'pro',
+          fetchedAt: now,
+          windowId: 'weekly',
+          windowLabel: 'Weekly',
+          durationSeconds: 604_800,
+          usedPct: integerPct,
+          remainingPct: 100 - integerPct,
+          resetsAt,
+        },
+      ],
+      now,
+      makeId,
+    );
+  }
+
+  const [card] = buildQuotaCards(state, now);
+  assert.ok(card);
+  assert.equal(card.usedPct, 10);
+  assert.equal(card.rejectedExternalCount, 0);
+  assert.ok(card.estimatedBudgetUsd !== null);
+  // True budget is $2000; telescoping ratio-of-sums keeps estimate within ~2% despite 4/5 unchanged polls
+  assert.ok(
+    card.estimatedBudgetUsd >= 1950 && card.estimatedBudgetUsd <= 2050,
+    `expected ~$2000, got ${card.estimatedBudgetUsd}`,
+  );
+});
+
+test('unpriced model usage is marked zero_cost without poisoning budget or triggering false external drift', () => {
+  const base = Date.UTC(2026, 11, 15, 8, 0, 0);
+  const resetsAt = new Date(base + 4 * 3_600_000).toISOString();
+  const state = freshTelemetryState(base);
+  let seq = 0;
+  const makeId = () => `u-${++seq}`;
+
+  const poll = (ts: number, pct: number) =>
+    recordQuotaSnapshots(
+      state,
+      [
+        {
+          reportId: 'codex:acct',
+          sourceId: 'codex',
+          sourceLabel: 'Codex',
+          fetchedAt: ts,
+          windowId: 'five_hour',
+          windowLabel: '5 hours',
+          durationSeconds: 18_000,
+          usedPct: pct,
+          remainingPct: 100 - pct,
+          resetsAt,
+        },
+      ],
+      ts,
+      makeId,
+    );
+
+  poll(base, 0);
+  // First 10%: pure priced model spending $10 => $100 budget
+  appendUsageEvent(state, {
+    id: makeId(),
+    ts: base + 5 * 60_000,
+    agentId: 'a1',
+    provider: 'codex',
+    model: 'gpt-6.3-astra',
+    uncachedInputTokens: 100_000,
+    cachedInputTokens: 0,
+    outputTokens: 230_000,
+    costUsd: 10,
+    costSource: 'estimated',
+    mode: 'step',
+  });
+  poll(base + 10 * 60_000, 10);
+
+  // Next +30% (10% -> 40%): tiny $0.50 priced turn mixed with 10M unpriced tokens
+  appendUsageEvent(state, {
+    id: makeId(),
+    ts: base + 15 * 60_000,
+    agentId: 'a1',
+    provider: 'codex',
+    model: 'gpt-6.3-astra',
+    uncachedInputTokens: 10_000,
+    cachedInputTokens: 0,
+    outputTokens: 10_000,
+    costUsd: 0.5,
+    costSource: 'estimated',
+    mode: 'step',
+  });
+  appendUsageEvent(state, {
+    id: makeId(),
+    ts: base + 20 * 60_000,
+    agentId: 'a2',
+    provider: 'codex',
+    model: 'brand-new-unpriced-model',
+    uncachedInputTokens: 2_000_000,
+    cachedInputTokens: 7_000_000,
+    outputTokens: 1_000_000,
+    costUsd: 0,
+    costSource: 'unpriced',
+    mode: 'step',
+  });
+  poll(base + 25 * 60_000, 40);
+
+  const [card] = buildQuotaCards(state, base + 25 * 60_000);
+  assert.ok(card);
+  // Unpriced interval was rejected as zero_cost, preserving the $100 estimate and 0 external rejections
+  assert.equal(card.estimatedBudgetUsd, 100);
+  assert.equal(card.rejectedExternalCount, 0);
+  assert.equal(card.externalDriftDetected, false);
+});
+
+test('multi-account reportId isolation, provider aliases, and model-scoped windows prevent cross-attribution', () => {
+  assert.equal(
+    matchesWindowScope('codex', 'gpt-5.3-codex-spark:five_hour', 'codex', 'gpt-5.3-codex-spark'),
+    true,
+  );
+  assert.equal(
+    matchesWindowScope('codex', 'gpt-5.3-codex-spark:five_hour', 'codex', 'gpt-6.3-astra'),
+    false,
+  );
+  assert.equal(matchesWindowScope('github-copilot', 'monthly', 'copilot', 'gpt-5.4'), true);
+  assert.equal(matchesWindowScope('zai', 'five_hour', 'glm-acp-agent', 'glm-5'), true);
+
+  const base = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const resetsAt = new Date(base + 6 * 86_400_000).toISOString();
+  const state = freshTelemetryState(base);
+  let seq = 0;
+  const makeId = () => `m-${++seq}`;
+
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'codex:acct-small',
+        sourceId: 'codex',
+        sourceLabel: 'Codex',
+        accountLabel: 'small',
+        fetchedAt: base,
+        windowId: 'weekly',
+        windowLabel: 'Weekly',
+        durationSeconds: 604_800,
+        usedPct: 0,
+        remainingPct: 100,
+        resetsAt,
+      },
+      {
+        reportId: 'codex:acct-large',
+        sourceId: 'codex',
+        sourceLabel: 'Codex',
+        accountLabel: 'large',
+        fetchedAt: base,
+        windowId: 'weekly',
+        windowLabel: 'Weekly',
+        durationSeconds: 604_800,
+        usedPct: 0,
+        remainingPct: 100,
+        resetsAt,
+      },
+    ],
+    base,
+    makeId,
+  );
+
+  appendUsageEvent(state, {
+    id: makeId(),
+    ts: base + 10 * 60_000,
+    agentId: 'agent-small',
+    reportId: 'codex:acct-small',
+    provider: 'codex',
+    model: 'gpt-6.3-astra',
+    uncachedInputTokens: 50_000,
+    cachedInputTokens: 0,
+    outputTokens: 50_000,
+    costUsd: 20,
+    costSource: 'estimated',
+    mode: 'step',
+  });
+  appendUsageEvent(state, {
+    id: makeId(),
+    ts: base + 10 * 60_000,
+    agentId: 'agent-large',
+    reportId: 'codex:acct-large',
+    provider: 'codex',
+    model: 'gpt-6.3-astra',
+    uncachedInputTokens: 500_000,
+    cachedInputTokens: 0,
+    outputTokens: 500_000,
+    costUsd: 200,
+    costSource: 'estimated',
+    mode: 'step',
+  });
+
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'codex:acct-small',
+        sourceId: 'codex',
+        sourceLabel: 'Codex',
+        accountLabel: 'small',
+        fetchedAt: base + 20 * 60_000,
+        windowId: 'weekly',
+        windowLabel: 'Weekly',
+        durationSeconds: 604_800,
+        usedPct: 10,
+        remainingPct: 90,
+        resetsAt,
+      },
+      {
+        reportId: 'codex:acct-large',
+        sourceId: 'codex',
+        sourceLabel: 'Codex',
+        accountLabel: 'large',
+        fetchedAt: base + 20 * 60_000,
+        windowId: 'weekly',
+        windowLabel: 'Weekly',
+        durationSeconds: 604_800,
+        usedPct: 10,
+        remainingPct: 90,
+        resetsAt,
+      },
+    ],
+    base + 20 * 60_000,
+    makeId,
+  );
+
+  const cards = buildQuotaCards(state, base + 20 * 60_000);
+  const small = cards.find((c) => c.reportId === 'codex:acct-small')!;
+  const large = cards.find((c) => c.reportId === 'codex:acct-large')!;
+  assert.equal(small.estimatedBudgetUsd, 200);
+  assert.equal(small.windowLocalCostUsd, 20);
+  assert.equal(large.estimatedBudgetUsd, 2000);
+  assert.equal(large.windowLocalCostUsd, 200);
+});
+
+test('weekly cards backfill evicted recentEvents from 45-day hourlyBuckets and decay idle plateau burn rate', () => {
+  const weekStart = Date.UTC(2026, 11, 10, 0, 0, 0);
+  const resetsAt = new Date(weekStart + 7 * 86_400_000).toISOString();
+  const state = freshTelemetryState(weekStart);
+  let seq = 0;
+  const makeId = () => `w-${++seq}`;
+
+  const poll = (ts: number, pct: number) =>
+    recordQuotaSnapshots(
+      state,
+      [
+        {
+          reportId: 'codex:acct',
+          sourceId: 'codex',
+          sourceLabel: 'Codex',
+          fetchedAt: ts,
+          windowId: 'weekly',
+          windowLabel: 'Weekly',
+          durationSeconds: 604_800,
+          usedPct: pct,
+          remainingPct: 100 - pct,
+          resetsAt,
+        },
+      ],
+      ts,
+      makeId,
+    );
+
+  poll(weekStart, 0);
+  // Day 1: spend $500 => +25% ($2000 budget)
+  appendUsageEvent(state, {
+    id: makeId(),
+    ts: weekStart + 2 * 3_600_000,
+    agentId: 'a1',
+    provider: 'codex',
+    model: 'gpt-6.3-astra',
+    uncachedInputTokens: 1_000_000,
+    cachedInputTokens: 10_000_000,
+    outputTokens: 10_000_000,
+    costUsd: 500,
+    costSource: 'estimated',
+    mode: 'step',
+  });
+  poll(weekStart + 4 * 3_600_000, 25);
+
+  // Day 2: spend another $500 => +25% (total 50%)
+  appendUsageEvent(state, {
+    id: makeId(),
+    ts: weekStart + 26 * 3_600_000,
+    agentId: 'a1',
+    provider: 'codex',
+    model: 'gpt-6.3-astra',
+    uncachedInputTokens: 1_000_000,
+    cachedInputTokens: 10_000_000,
+    outputTokens: 10_000_000,
+    costUsd: 500,
+    costSource: 'estimated',
+    mode: 'step',
+  });
+  poll(weekStart + 28 * 3_600_000, 50);
+
+  // Simulate ring-buffer eviction of Day 1 event from `recentEvents` (while `hourlyBuckets` retains it!)
+  state.recentEvents = state.recentEvents.slice(1);
+
+  // Days 3 & 4: completely idle at 50%
+  const checkNow = weekStart + 4 * 86_400_000;
+  poll(checkNow, 50);
+
+  const [card] = buildQuotaCards(state, checkNow);
+  assert.ok(card);
+  assert.equal(card.estimatedBudgetUsd, 2000);
+  // Full $1000 across Day 1 + Day 2 is preserved via hourlyBuckets backfill -> no false external drift!
+  assert.equal(card.windowLocalCostUsd, 1000);
+  assert.equal(card.externalDriftDetected, false);
+  // Idle for >24 hours -> diurnal burn rate decays to 0, no false exhaustion ETA!
+  assert.equal(card.burnRatePctPerHour, 0);
+  assert.equal(card.etaToLimitMs, null);
+});
+
+test('plan upgrades reset tier scoping and v1 -> v2 migration heals poisoned calibration samples', () => {
+  const base = Date.UTC(2026, 11, 15, 0, 0, 0);
+  const resetsAt = new Date(base + 5 * 3_600_000).toISOString();
+  const state = freshTelemetryState(base);
+  let seq = 0;
+  const makeId = () => `p-${++seq}`;
+
+  // 3 samples on Claude Pro ($12 budget: $1.20 -> +10% x3)
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'claude:acct',
+        sourceId: 'claude',
+        sourceLabel: 'Claude',
+        planLabel: 'Pro',
+        fetchedAt: base,
+        windowId: 'five_hour',
+        windowLabel: 'Session',
+        durationSeconds: 18_000,
+        usedPct: 0,
+        remainingPct: 100,
+        resetsAt,
+      },
+    ],
+    base,
+    makeId,
+  );
+  for (let i = 1; i <= 3; i++) {
+    appendUsageEvent(state, {
+      id: makeId(),
+      ts: base + i * 10 * 60_000 - 60_000,
+      agentId: 'c1',
+      provider: 'claude',
+      model: 'claude-fable-5-2',
+      uncachedInputTokens: 1000,
+      cachedInputTokens: 100_000,
+      outputTokens: 5000,
+      costUsd: 1.2,
+      costSource: 'reported',
+      mode: 'delta',
+    });
+    recordQuotaSnapshots(
+      state,
+      [
+        {
+          reportId: 'claude:acct',
+          sourceId: 'claude',
+          sourceLabel: 'Claude',
+          planLabel: 'Pro',
+          fetchedAt: base + i * 10 * 60_000,
+          windowId: 'five_hour',
+          windowLabel: 'Session',
+          durationSeconds: 18_000,
+          usedPct: i * 10,
+          remainingPct: 100 - i * 10,
+          resetsAt,
+        },
+      ],
+      base + i * 10 * 60_000,
+      makeId,
+    );
+  }
+  assert.equal(buildQuotaCards(state, base + 30 * 60_000)[0]!.estimatedBudgetUsd, 12);
+
+  // Upgrade to Max 20x ($240 budget, 20x higher -> must NOT be rejected as 4x outlier!)
+  const upgradeTs = base + 40 * 60_000;
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'claude:acct',
+        sourceId: 'claude',
+        sourceLabel: 'Claude',
+        planLabel: 'Max 20x',
+        fetchedAt: upgradeTs,
+        windowId: 'five_hour',
+        windowLabel: 'Session',
+        durationSeconds: 18_000,
+        usedPct: 5,
+        remainingPct: 95,
+        resetsAt,
+      },
+    ],
+    upgradeTs,
+    makeId,
+  );
+  appendUsageEvent(state, {
+    id: makeId(),
+    ts: upgradeTs + 5 * 60_000,
+    agentId: 'c1',
+    provider: 'claude',
+    model: 'claude-fable-5-2',
+    uncachedInputTokens: 10_000,
+    cachedInputTokens: 2_000_000,
+    outputTokens: 50_000,
+    costUsd: 24,
+    costSource: 'reported',
+    mode: 'delta',
+  });
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'claude:acct',
+        sourceId: 'claude',
+        sourceLabel: 'Claude',
+        planLabel: 'Max 20x',
+        fetchedAt: upgradeTs + 10 * 60_000,
+        windowId: 'five_hour',
+        windowLabel: 'Session',
+        durationSeconds: 18_000,
+        usedPct: 15,
+        remainingPct: 85,
+        resetsAt,
+      },
+    ],
+    upgradeTs + 10 * 60_000,
+    makeId,
+  );
+  assert.equal(buildQuotaCards(state, upgradeTs + 10 * 60_000)[0]!.estimatedBudgetUsd, 240);
+
+  // Verify v1 -> v2 migration rebuilds poisoned v1 samples from stored snapshots & events
+  delete state.calibrationVersion;
+  state.calibrationSamples['claude:acct::five_hour'] = [
+    {
+      id: 'poisoned',
+      ts: upgradeTs + 10 * 60_000,
+      fromTs: upgradeTs,
+      reportId: 'claude:acct',
+      sourceId: 'claude',
+      windowId: 'five_hour',
+      deltaPct: 2,
+      deltaCostUsd: 60,
+      estimatedBudgetUsd: 3000,
+      valid: true,
+    },
+  ];
+  migrateCalibrationState(state, upgradeTs + 10 * 60_000, makeId);
+  assert.equal(state.calibrationVersion, 2);
+  assert.equal(buildQuotaCards(state, upgradeTs + 10 * 60_000)[0]!.estimatedBudgetUsd, 240);
 });

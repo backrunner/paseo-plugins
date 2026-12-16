@@ -28,7 +28,7 @@ export interface Bridge {
   probe?(): Promise<void>;
   snapshot(id: string): Promise<Agent>;
   usage(id: string): Promise<QuotaReport[]>;
-  cachedUsageList?(): Promise<UsageReportEntry[]>;
+  cachedUsageList?(agentId?: string): Promise<UsageReportEntry[]>;
   observeAgents?(handlers: AgentObservationHandlers): () => void;
   hasMessage(id: string, messageId: string): Promise<boolean>;
   userMessageIds(id: string): Promise<{ latest: string[]; recent: string[] }>;
@@ -158,7 +158,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
   private readerRetryPending = false;
   private writers = new Set<DaemonClient>();
   private observerCleanups = new Set<() => void>();
-  private usageSink: ((entries: UsageReportEntry[]) => void) | null = null;
+  private usageSink: ((entries: UsageReportEntry[], agentId?: string) => void) | null = null;
   private stopped = false;
   constructor(
     readonly home: string,
@@ -191,7 +191,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
     bridge.reader = client;
     return bridge;
   }
-  setUsageSink(sink: ((entries: UsageReportEntry[]) => void) | null) {
+  setUsageSink(sink: ((entries: UsageReportEntry[], agentId?: string) => void) | null) {
     this.usageSink = sink;
   }
   get readerDisconnected() {
@@ -345,7 +345,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
     const { reports } = await this.withReader((client) =>
       client.listUsageReports({ agentId: id, forceRefresh: true }),
     );
-    this.usageSink?.(reports);
+    this.usageSink?.(reports, id);
     return reports.map((entry) => ({
       id: entry.id,
       fetchedAt: quotaReadingTime(
@@ -363,9 +363,9 @@ export class LocalBridge implements Bridge, LaunchBridge {
           : [],
     }));
   }
-  async cachedUsageList(): Promise<UsageReportEntry[]> {
+  async cachedUsageList(agentId?: string): Promise<UsageReportEntry[]> {
     const { reports } = await this.withReader((client) =>
-      client.listUsageReports({ forceRefresh: false }),
+      client.listUsageReports({ ...(agentId ? { agentId } : {}), forceRefresh: false }),
     );
     return reports;
   }

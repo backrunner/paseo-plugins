@@ -9,7 +9,9 @@ export const CostSourceSchema = z.enum(['reported', 'estimated', 'unpriced']);
 export const UsageEventRecord = z.object({
   id: z.string().min(1),
   ts: z.number().int().nonnegative(),
+  startedAt: z.number().int().nonnegative().optional(),
   agentId: z.string().min(1),
+  reportId: z.string().nullable().optional(),
   provider: z.string().min(1),
   model: z.string().min(1),
   turnId: z.string().nullable().optional(),
@@ -56,6 +58,8 @@ export const QuotaSnapshotRecord = z.object({
 });
 export type QuotaSnapshotRecord = z.infer<typeof QuotaSnapshotRecord>;
 
+export const CURRENT_CALIBRATION_VERSION = 2;
+
 export const CalibrationSample = z.object({
   id: z.string().min(1),
   ts: z.number().int().nonnegative(),
@@ -63,17 +67,49 @@ export const CalibrationSample = z.object({
   reportId: z.string().min(1),
   sourceId: z.string().min(1),
   windowId: z.string().min(1),
+  planLabel: z.string().nullable().optional(),
   resetsAt: z.string().nullable().optional(),
   deltaPct: z.number().finite().positive(),
   deltaCostUsd: z.number().finite().nonnegative(),
+  unpricedTokens: z.number().int().nonnegative().optional(),
   estimatedBudgetUsd: z.number().finite().nonnegative(),
   valid: z.boolean(),
   rejectReason: z.enum(['external_usage', 'outlier', 'zero_cost']).optional(),
 });
 export type CalibrationSample = z.infer<typeof CalibrationSample>;
 
+export const CalibrationAnchorRecord = z.object({
+  ts: z.number().int().nonnegative(),
+  usedPct: z.number().finite().min(0).max(100),
+  resetsAt: z.string().nullable().optional(),
+  planLabel: z.string().nullable().optional(),
+  isExactBoundary: z.boolean(),
+});
+export type CalibrationAnchorRecord = z.infer<typeof CalibrationAnchorRecord>;
+
+export const AgentBaselineRecord = z.object({
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  sessionId: z.string().nullable().optional(),
+  reportId: z.string().nullable().optional(),
+  lastTurnId: z.string().nullable().optional(),
+  countedTurnId: z.string().nullable().optional(),
+  lastRaw: z.object({
+    inputTokens: z.number().finite().nonnegative(),
+    cachedInputTokens: z.number().finite().nonnegative(),
+    outputTokens: z.number().finite().nonnegative(),
+    totalCostUsd: z.number().finite().nonnegative(),
+    hasReportedCost: z.boolean().optional(),
+  }),
+  lastReportedCostUsd: z.number().finite().nonnegative(),
+  costBaselineUnknown: z.boolean().optional(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type AgentBaselineRecord = z.infer<typeof AgentBaselineRecord>;
+
 export const TelemetryState = z.object({
   version: z.literal(1),
+  calibrationVersion: z.number().int().nonnegative().optional(),
   revision: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
   pricingOverrides: z.array(ModelPriceRule),
@@ -82,12 +118,15 @@ export const TelemetryState = z.object({
   recentEvents: z.array(UsageEventRecord),
   quotaSnapshots: z.record(z.string(), z.array(QuotaSnapshotRecord)),
   calibrationSamples: z.record(z.string(), z.array(CalibrationSample)),
+  calibrationAnchors: z.record(z.string(), CalibrationAnchorRecord).optional(),
+  agentBaselines: z.record(z.string(), AgentBaselineRecord).optional(),
 });
 export type TelemetryState = z.infer<typeof TelemetryState>;
 
 export function freshTelemetryState(now = 0): TelemetryState {
   return {
     version: 1,
+    calibrationVersion: CURRENT_CALIBRATION_VERSION,
     revision: 0,
     updatedAt: now,
     pricingOverrides: [],
@@ -96,6 +135,8 @@ export function freshTelemetryState(now = 0): TelemetryState {
     recentEvents: [],
     quotaSnapshots: {},
     calibrationSamples: {},
+    calibrationAnchors: {},
+    agentBaselines: {},
   };
 }
 

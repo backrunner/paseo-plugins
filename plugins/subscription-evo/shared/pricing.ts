@@ -181,13 +181,14 @@ export function estimateUsageCost(
     cachedInputTokens: number;
     outputTokens: number;
     reportedCostUsd?: number;
+    hasReportedCost?: boolean;
   },
   customRules: readonly ModelPriceRule[] = [],
 ): { costUsd: number; costSource: CostSource; matchedRuleId?: string } {
   if (
     typeof input.reportedCostUsd === 'number' &&
     Number.isFinite(input.reportedCostUsd) &&
-    input.reportedCostUsd > 0
+    (input.reportedCostUsd > 0 || (input.hasReportedCost && input.reportedCostUsd >= 0))
   ) {
     return { costUsd: roundUsd(input.reportedCostUsd), costSource: 'reported' };
   }
@@ -208,6 +209,29 @@ export function estimateUsageCost(
     costSource: 'estimated',
     matchedRuleId: rule.id,
   };
+}
+
+export function maxPlausibleTurnCostUsd(
+  input: {
+    provider: string;
+    model: string;
+    uncachedInputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+  },
+  customRules: readonly ModelPriceRule[] = [],
+): number | null {
+  const rule = resolveModelPrice(input.provider, input.model, customRules);
+  if (!rule) return null;
+  const baseCost =
+    (input.uncachedInputTokens * rule.inputPerMillion +
+      input.cachedInputTokens * (rule.cachedInputPerMillion ?? rule.inputPerMillion) +
+      input.outputTokens * rule.outputPerMillion) /
+    1_000_000;
+  const cacheWriteAllowance =
+    ((input.uncachedInputTokens + input.cachedInputTokens * 0.4) * rule.inputPerMillion) /
+    1_000_000;
+  return roundUsd(Math.max((baseCost + cacheWriteAllowance) * 3, baseCost + 5));
 }
 
 export function roundUsd(value: number): number {
