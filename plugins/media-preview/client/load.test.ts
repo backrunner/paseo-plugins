@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PluginFile, PluginFileEvent } from '@getpaseo/plugin/client';
-import { observeFile, type FileState } from './load';
+import { observeFile, type ChunkReader, type FileState } from './load';
 import {
   MAX_MOBILE_MODEL_BYTES,
   MAX_MOBILE_PREVIEW_BYTES,
   MAX_MODEL_PREVIEW_BYTES,
   MAX_PREVIEW_BYTES,
 } from '../shared/media';
+import {
+  DIRECT_FILE_READ_MAX_BYTES,
+  MEDIA_FILE_CHANGED_ERROR,
+  MEDIA_FILE_DELETED_ERROR,
+} from '../shared/rpc';
 
 function fixture() {
   let listener: ((event: PluginFileEvent) => void) | undefined;
@@ -15,6 +20,8 @@ function fixture() {
   const byteReads: { resolve(bytes: Uint8Array): void; reject(error: Error): void }[] = [];
   const states: FileState[] = [];
   const file = {
+    path: '/workspace/sample.mp4',
+    name: 'sample.mp4',
     size: 1024,
     extension: 'mp4',
     url() {
@@ -189,5 +196,176 @@ test('read failure can recover, and external URLs are rejected', async () => {
   f.reads[2]!.resolve('blob:local');
   await flush();
   assert.equal(f.states.at(-1)?.status, 'ready');
+  stop();
+});
+
+test('large files use chunked RPC, assemble Blob URLs without calling file.url(), and revoke owned URLs', async () => {
+  const f = fixture();
+  const payload = Uint8Array.from({ length: 10 }, (_, i) => i + 1);
+  Object.assign(f.file, { size: DIRECT_FILE_READ_MAX_BYTES + 1, extension: 'mp4' });
+
+  const requestedRanges: Array<{ offset: number; length: number }> = [];
+  const createdBlobs: Array<{ chunks: readonly Uint8Array[]; mimeType: string; url: string }> = [];
+  const revokedUrls: string[] = [];
+  let urlSeq = 0;
+
+  const chunkReader: ChunkReader = {
+    async stat() {
+      return { status: 'ok', size: payload.byteLength, version: 'v1' };
+    },
+    async readChunk({ offset, length }) {
+      requestedRanges.push({ offset, length });
+      return payload.subarray(offset, offset + length);
+    },
+  };
+
+  const stop = observeFile(f.file, f.update, {
+    workspaceId: 'ws-1',
+    chunkReader,
+    chunkSize: 4,
+    concurrency: 2,
+    createObjectUrl(chunks, mimeType) {
+      const url = `blob:chunked-${++urlSeq}`;
+      createdBlobs.push({ chunks: [...chunks], mimeType, url });
+      return url;
+    },
+    revokeObjectUrl(url) {
+      revokedUrls.push(url);
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(f.reads.length, 0, 'file.url() must not be called for files above direct threshold');
+  assert.deepEqual(
+    requestedRanges.sort((a, b) => a.offset - b.offset),
+    [
+      { offset: 0, length: 4 },
+      { offset: 4, length: 4 },
+      { offset: 8, length: 2 },
+    ],
+  );
+  assert.equal(createdBlobs.length, 1);
+  assert.equal(createdBlobs[0]!.mimeType, 'video/mp4');
+  assert.deepEqual(
+    Buffer.concat(createdBlobs[0]!.chunks.map((c) => Buffer.from(c))),
+    Buffer.from(payload),
+  );
+  assert.deepEqual(f.states.at(-1), { status: 'ready', kind: 'video', url: 'blob:chunked-1' });
+  assert.equal(revokedUrls.length, 0);
+
+  // File change replaces and revokes the previous plugin-owned Blob URL.
+  f.emit('changed');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(f.states.at(-1), { status: 'ready', kind: 'video', url: 'blob:chunked-2' });
+  assert.deepEqual(revokedUrls, ['blob:chunked-1']);
+
+  // Unmount revokes the active plugin-owned Blob URL.
+  stop();
+  assert.deepEqual(revokedUrls, ['blob:chunked-1', 'blob:chunked-2']);
+});
+
+test('falls back to chunked RPC when file.url() hits paseo:invoke V8 string length error', async () => {
+  const f = fixture();
+  const payload = new Uint8Array([9, 8, 7, 6, 5]);
+  Object.assign(f.file, { size: 500, extension: 'mp4' });
+
+  let chunkCalls = 0;
+  const revoked: string[] = [];
+  const chunkReader: ChunkReader = {
+    async stat() {
+      return { status: 'ok', size: payload.byteLength, version: 'v1' };
+    },
+    async readChunk({ offset, length }) {
+      chunkCalls++;
+      return payload.subarray(offset, offset + length);
+    },
+  };
+
+  const stop = observeFile(f.file, f.update, {
+    chunkReader,
+    chunkSize: 3,
+    createObjectUrl: () => 'blob:fallback-url',
+    revokeObjectUrl: (url) => revoked.push(url),
+  });
+
+  assert.equal(f.reads.length, 1);
+  f.reads[0]!.reject(
+    new Error(
+      "Error invoking remote method 'paseo:invoke': Error: Cannot create a string longer than 0x1fffffe8 characters",
+    ),
+  );
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(chunkCalls, 2);
+  assert.deepEqual(f.states.at(-1), { status: 'ready', kind: 'video', url: 'blob:fallback-url' });
+  stop();
+  assert.deepEqual(revoked, ['blob:fallback-url']);
+});
+
+test('chunked RPC retries on concurrent file change and blocks on mid-stream deletion', async () => {
+  const f = fixture();
+  Object.assign(f.file, { size: DIRECT_FILE_READ_MAX_BYTES + 1, extension: 'glb' });
+
+  let version = 'v1';
+  let firstChunkFailed = false;
+  const v2Bytes = new Uint8Array([11, 22, 33, 44, 55]);
+  const chunkReader: ChunkReader = {
+    async stat() {
+      return { status: 'ok', size: v2Bytes.byteLength, version };
+    },
+    async readChunk({ offset, length, expectedVersion }) {
+      if (!firstChunkFailed && expectedVersion === 'v1') {
+        firstChunkFailed = true;
+        version = 'v2';
+        throw new Error(MEDIA_FILE_CHANGED_ERROR);
+      }
+      if (version === 'deleted') throw new Error(MEDIA_FILE_DELETED_ERROR);
+      return v2Bytes.subarray(offset, offset + length);
+    },
+  };
+
+  const stop = observeFile(f.file, f.update, {
+    chunkReader,
+    chunkSize: 2,
+    concurrency: 1,
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(f.states.at(-1), {
+    status: 'ready-bytes',
+    kind: 'model',
+    bytes: v2Bytes,
+  });
+
+  version = 'deleted';
+  f.emit('changed');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(f.states.at(-1), { status: 'blocked', reason: 'deleted' });
+  stop();
+});
+
+test('falls back to direct file.url() when server chunk RPC is unavailable', async () => {
+  const f = fixture();
+  Object.assign(f.file, { size: DIRECT_FILE_READ_MAX_BYTES + 1, extension: 'mp4' });
+
+  const chunkReader: ChunkReader = {
+    async stat() {
+      throw new Error('Unknown plugin RPC method: media.stat');
+    },
+    async readChunk() {
+      throw new Error('unreachable');
+    },
+  };
+
+  const stop = observeFile(f.file, f.update, {
+    chunkReader,
+    createObjectUrl: () => 'blob:unused',
+  });
+
+  await flush();
+  assert.equal(f.reads.length, 1);
+  f.reads[0]!.resolve('blob:direct-host');
+  await flush();
+  assert.deepEqual(f.states.at(-1), { status: 'ready', kind: 'video', url: 'blob:direct-host' });
   stop();
 });

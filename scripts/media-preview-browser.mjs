@@ -276,7 +276,8 @@ import { MediaPanel } from './client/panel';
 import { Platform } from 'react-native';
 const query = new URLSearchParams(location.search);
 if (query.has('native')) Platform.OS = query.get('native');
-let listeners = new Set(), urls = [], readCount = 0;
+let listeners = new Set(), urls = [], readCount = 0, chunkReadCount = 0;
+window.__qaRecordChunkRead = () => { chunkReadCount++; };
 const initialName = query.get('file') || 'sample.mp4';
 const file = {
   path: '/fixtures/' + initialName,
@@ -285,6 +286,9 @@ const file = {
   size: 1000,
   async url() {
     readCount++;
+    if (file.size > 16 * 1024 * 1024) {
+      throw new Error("Error invoking remote method 'paseo:invoke': Error: Cannot create a string longer than 0x1fffffe8 characters");
+    }
     const data = await (await fetch('/fixture/' + file.name)).arrayBuffer();
     const url = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
     urls.push(url);
@@ -327,6 +331,7 @@ function render() {
 window.qa = {
   file,
   reads: () => readCount,
+  chunkReads: () => chunkReadCount,
   theme(value) { dark = value; render(); },
   change(name, size = 1000) {
     file.name = name;
@@ -439,8 +444,35 @@ const result = await build({
           namespace: 'fixture',
         }));
         b.onLoad({ filter: /^fixture-client$/, namespace: 'fixture' }, () => ({
-          contents:
-            'export const defineTranslations=x=>({...x,message:key=>key}); export const useTranslation=x=>({locale:"zh-CN",t:(key,args={})=>Object.entries(args).reduce((s,[k,v])=>s.replace("{{"+k+"}}",String(v)),x.resources["zh-CN"][key])});',
+          contents: `
+            import { useCallback } from 'react';
+            export const defineTranslations = x => ({ ...x, message: key => key });
+            export const useTranslation = x => ({
+              locale: "zh-CN",
+              t: (key, args = {}) => Object.entries(args).reduce((s, [k, v]) => s.replace("{{" + k + "}}", String(v)), x.resources["zh-CN"][key])
+            });
+            export function useRpc(contract) {
+              return useCallback(async (input) => {
+                if (contract.name === 'media.stat') {
+                  const res = await fetch('/rpc/stat?path=' + encodeURIComponent(input.path));
+                  if (!res.ok) throw new Error('stat failed: ' + res.status);
+                  return await res.json();
+                }
+                if (contract.name === 'media.read_chunk') {
+                  window.__qaRecordChunkRead?.();
+                  const qs = new URLSearchParams({
+                    path: input.path,
+                    offset: String(input.offset),
+                    length: String(input.length),
+                  });
+                  const res = await fetch('/rpc/chunk?' + qs.toString());
+                  if (!res.ok) throw new Error('chunk failed: ' + res.status);
+                  return new Uint8Array(await res.arrayBuffer());
+                }
+                throw new Error('Unknown plugin RPC method: ' + contract.name);
+              }, [contract]);
+            }
+          `,
           loader: 'js',
         }));
         b.onLoad({ filter: /^fixture-ui$/, namespace: 'fixture' }, () => ({
@@ -454,10 +486,57 @@ const result = await build({
 
 const server = createServer(async (req, res) => {
   try {
-    const pathname = (req.url || '/').split('?')[0];
+    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathname = parsedUrl.pathname;
     if (pathname === '/app.js') {
       res.setHeader('content-type', 'text/javascript');
       res.end(result.outputFiles[0].contents);
+    } else if (pathname === '/rpc/stat') {
+      const name = (parsedUrl.searchParams.get('path') || '').replace(/^\/fixtures\//, '');
+      if (!fixtures.includes(name)) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ status: 'deleted' }));
+        return;
+      }
+      const fh = await open(join(output, name), 'r');
+      try {
+        const info = await fh.stat();
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            status: info.size === 0 ? 'empty' : 'ok',
+            size: info.size,
+            version: `${info.size}:${info.mtimeMs}`,
+          }),
+        );
+      } finally {
+        await fh.close();
+      }
+    } else if (pathname === '/rpc/chunk') {
+      const name = (parsedUrl.searchParams.get('path') || '').replace(/^\/fixtures\//, '');
+      const offset = Number(parsedUrl.searchParams.get('offset') || '0');
+      const length = Number(parsedUrl.searchParams.get('length') || '0');
+      if (!fixtures.includes(name) || !Number.isFinite(offset) || !Number.isFinite(length)) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const fh = await open(join(output, name), 'r');
+      try {
+        const info = await fh.stat();
+        const readLen = Math.max(0, Math.min(length, info.size - offset));
+        const buf = Buffer.allocUnsafe(readLen);
+        let total = 0;
+        while (total < readLen) {
+          const { bytesRead } = await fh.read(buf, total, readLen - total, offset + total);
+          if (bytesRead <= 0) break;
+          total += bytesRead;
+        }
+        res.setHeader('content-type', 'application/octet-stream');
+        res.end(buf.subarray(0, total));
+      } finally {
+        await fh.close();
+      }
     } else if (pathname.startsWith('/fixture/')) {
       const name = pathname.slice('/fixture/'.length);
       if (!fixtures.includes(name)) {
@@ -609,8 +688,12 @@ try {
 
   await page.evaluate(() => qa.change('sample.mp4'));
   await ready();
+  const readsBeforeLarge = await page.evaluate(() => qa.reads());
+  const chunksBeforeLarge = await page.evaluate(() => qa.chunkReads());
   await page.evaluate((size) => qa.change('large.mp4', size), largeBytes);
   await ready();
+  assert.equal(await page.evaluate(() => qa.reads()), readsBeforeLarge);
+  assert.ok((await page.evaluate(() => qa.chunkReads())) > chunksBeforeLarge);
   const reads = await page.evaluate(() => qa.reads());
   await page.evaluate(() => qa.change('sample.mp4', 1024 ** 3 + 1));
   await page.getByRole('alert').filter({ hasText: '1 GiB' }).waitFor();
@@ -746,5 +829,6 @@ try {
   );
 } finally {
   await browser.close();
+  server.closeAllConnections?.();
   await new Promise((resolve) => server.close(resolve));
 }

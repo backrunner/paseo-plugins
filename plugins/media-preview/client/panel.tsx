@@ -1,5 +1,6 @@
 import * as PaseoClient from '@getpaseo/plugin/client';
 import type { PluginFile, PluginFilePanelProps } from '@getpaseo/plugin/client';
+import type { PluginRpcContract, RpcInput, RpcOutput } from '@getpaseo/plugin';
 import * as PaseoUI from '@getpaseo/plugin/client/ui';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView as RNScrollView, Text, View } from 'react-native';
@@ -12,6 +13,7 @@ import {
   type PreviewTransport,
 } from '../shared/media';
 import { ModelParseError, parseModel3D, type ModelScene } from '../shared/model3d';
+import { isInvokeStringLimitError, readMediaChunkRpc, statMediaRpc } from '../shared/rpc';
 import {
   clampVolume,
   stepPlaybackSpeed,
@@ -19,11 +21,13 @@ import {
   type ModelShortcutCommand,
 } from '../shared/shortcuts';
 import { FrameMediaPlayer, FrameModelViewer, hasHtmlFrame } from './frame';
-import { observeFile, type FileState } from './load';
+import { observeFile, type ChunkReader, type FileState } from './load';
 import { useCopy } from './messages';
 import {
   WebModelViewer,
   WebPlayer,
+  createMediaObjectUrl,
+  revokeMediaObjectUrl,
   type MediaHandle,
   type MediaPlaybackState,
   type ModelHandle,
@@ -31,6 +35,9 @@ import {
 } from './web';
 
 type HostUseActionScope = (name: string, options?: { active?: boolean }) => unknown;
+type HostUseRpc = <Contract extends PluginRpcContract>(
+  contract: Contract,
+) => (input: RpcInput<Contract>) => Promise<RpcOutput<Contract>>;
 
 function usePaneShortcutsActive(scopeName: string, active: boolean): boolean {
   const hostHook = (PaseoClient as Record<string, unknown>).useActionScope as
@@ -40,6 +47,16 @@ function usePaneShortcutsActive(scopeName: string, active: boolean): boolean {
     return hostHook(scopeName, { active }) !== null;
   }
   return active;
+}
+
+function useOptionalRpc<Contract extends PluginRpcContract>(
+  contract: Contract,
+): ((input: RpcInput<Contract>) => Promise<RpcOutput<Contract>>) | undefined {
+  const hostHook = (PaseoClient as Record<string, unknown>).useRpc as HostUseRpc | undefined;
+  if (typeof hostHook === 'function') {
+    return hostHook(contract);
+  }
+  return undefined;
 }
 
 export function MediaPanel(props: PluginFilePanelProps) {
@@ -66,23 +83,46 @@ function resolveViewerTheme(colors: PluginFilePanelProps['theme']['colors']): Vi
   };
 }
 
-function FilePreview({ file, theme, layout }: PluginFilePanelProps) {
+function FilePreview({ file, workspaceId, theme, layout }: PluginFilePanelProps) {
   const t = useCopy(),
     colors = theme.colors;
   const isWeb = Platform.OS === 'web';
   const mobileFrameAvailable = !isWeb && hasHtmlFrame();
   const canPreview = isWeb || mobileFrameAvailable;
   const transport: PreviewTransport = isWeb ? 'web' : 'frame';
+  const statMedia = useOptionalRpc(statMediaRpc);
+  const readMediaChunk = useOptionalRpc(readMediaChunkRpc);
+  const hasChunkRpc = Boolean(statMedia && readMediaChunk);
+  const rpcRef = useRef<{
+    stat?: typeof statMedia;
+    readChunk?: typeof readMediaChunk;
+  }>({});
+  rpcRef.current.stat = statMedia;
+  rpcRef.current.readChunk = readMediaChunk;
+  const chunkReader = useMemo<ChunkReader | undefined>(
+    () =>
+      hasChunkRpc
+        ? {
+            stat: (input) => rpcRef.current.stat!(input),
+            readChunk: (input) => rpcRef.current.readChunk!(input),
+          }
+        : undefined,
+    [hasChunkRpc],
+  );
   const [attempt, setAttempt] = useState(0);
   const [loaded, setLoaded] = useState<{ file: PluginFile; attempt: number; state: FileState }>();
   useEffect(() => {
     if (!canPreview) return;
-    return observeFile(file, (state) => setLoaded({ file, attempt, state }), { transport });
-  }, [file, attempt, canPreview, transport]);
-  const state =
-    loaded?.file === file && loaded.attempt === attempt
-      ? loaded.state
-      : ({ status: 'loading' } as const);
+    return observeFile(file, (state) => setLoaded({ file, attempt, state }), {
+      transport,
+      workspaceId,
+      chunkReader,
+      createObjectUrl: isWeb ? createMediaObjectUrl : undefined,
+      revokeObjectUrl: isWeb ? revokeMediaObjectUrl : undefined,
+    });
+  }, [file, attempt, canPreview, transport, workspaceId, chunkReader, isWeb]);
+  const state: FileState =
+    loaded?.file === file && loaded.attempt === attempt ? loaded.state : { status: 'loading' };
   const format = mediaFormat(file.extension);
   let heading: string | undefined, detail: string | undefined;
   if (!canPreview) {
@@ -90,13 +130,24 @@ function FilePreview({ file, theme, layout }: PluginFilePanelProps) {
     detail = t('mobileDetail');
   } else if (state.status === 'error') {
     heading = t('readingError');
-    detail = state.message;
+    detail = isInvokeStringLimitError(state.message) ? t('invokeStringLimitDetail') : state.message;
   } else if (state.status === 'blocked') {
     const limit = state.limit ?? maxPreviewBytes(format?.[0] ?? 'video', transport);
     heading =
       state.reason === 'large' ? t('large', { limit: formatBytes(limit) }) : t(state.reason);
     if (state.reason === 'large') detail = t('largeDetail');
   }
+  const loadingText =
+    state.status === 'loading' &&
+    typeof state.totalBytes === 'number' &&
+    state.totalBytes > 0 &&
+    typeof state.loadedBytes === 'number'
+      ? t('loadingProgress', {
+          percent: Math.min(100, Math.round((state.loadedBytes / state.totalBytes) * 100)),
+          loaded: formatBytes(state.loadedBytes),
+          total: formatBytes(state.totalBytes),
+        })
+      : t('loading');
 
   return (
     <View
@@ -168,7 +219,7 @@ function FilePreview({ file, theme, layout }: PluginFilePanelProps) {
         />
       ) : (
         <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
-          <Text style={{ color: colors.foregroundMuted }}>{t('loading')}</Text>
+          <Text style={{ color: colors.foregroundMuted }}>{loadingText}</Text>
         </View>
       )}
     </View>

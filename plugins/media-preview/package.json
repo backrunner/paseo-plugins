@@ -7,12 +7,14 @@
     "OVERVIEW.md",
     "OVERVIEW.*.md",
     "index.client.tsx",
+    "index.server.ts",
     "client/",
+    "server/",
     "shared/"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test shared/*.test.ts client/*.test.ts",
+    "test": "tsx --test shared/*.test.ts server/*.test.ts client/*.test.ts",
     "test:browser": "node ../../scripts/media-preview-browser.mjs"
   },
   "devDependencies": {
@@ -25,7 +27,8 @@
     "react-native": "0.81.5",
     "react-native-web": "0.21.2",
     "tsx": "4.20.6",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
   },
   "license": "Apache-2.0",
   "author": "BackRunner",

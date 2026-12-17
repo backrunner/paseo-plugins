@@ -6,7 +6,10 @@ export const messages = defineTranslations({
       title: 'Media preview',
       retry: 'Reload',
       loading: 'Loading preview…',
+      loadingProgress: 'Loading preview… {{percent}}% ({{loaded}} / {{total}})',
       readingError: 'Could not read this file',
+      invokeStringLimitDetail:
+        'This file exceeded the host single-call IPC string limit. Reload Media Preview to enable chunked loading, or open the file in a local player.',
       deleted: 'This file was deleted',
       empty: 'This file is empty',
       large: 'Preview supports files up to {{limit}}',
@@ -54,7 +57,10 @@ export const messages = defineTranslations({
       title: '媒体预览',
       retry: '重新加载',
       loading: '正在加载预览…',
+      loadingProgress: '正在加载预览… {{percent}}%（{{loaded}} / {{total}}）',
       readingError: '无法读取这个文件',
+      invokeStringLimitDetail:
+        '该文件超出宿主单次 IPC 传输的字符串上限。请重新加载“媒体预览”插件以启用分块读取，或使用本地播放器打开。',
       deleted: '文件已被删除',
       empty: '这是一个空文件',
       large: '支持预览不超过 {{limit}} 的文件',

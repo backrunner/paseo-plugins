@@ -238,6 +238,36 @@ function isKeyboardFocusedControl(
   return false;
 }
 
+export function createMediaObjectUrl(chunks: readonly Uint8Array[], mimeType: string): string {
+  if (Platform.OS !== 'web') {
+    throw new Error('Object URLs are only supported on web');
+  }
+  const BlobCtor = (
+    globalThis as unknown as {
+      Blob?: new (parts: readonly Uint8Array[], options?: { type?: string }) => unknown;
+    }
+  ).Blob;
+  const UrlApi = (
+    globalThis as unknown as {
+      URL?: { createObjectURL?: (blob: unknown) => string };
+    }
+  ).URL;
+  if (typeof BlobCtor !== 'function' || typeof UrlApi?.createObjectURL !== 'function') {
+    throw new Error('Browser Blob URL API is unavailable');
+  }
+  return UrlApi.createObjectURL(new BlobCtor(chunks, { type: mimeType }));
+}
+
+export function revokeMediaObjectUrl(url: string): void {
+  if (Platform.OS !== 'web') return;
+  const UrlApi = (
+    globalThis as unknown as {
+      URL?: { revokeObjectURL?: (value: string) => void };
+    }
+  ).URL;
+  UrlApi?.revokeObjectURL?.(url);
+}
+
 export function WebPlayer(props: WebPlayerProps) {
   if (Platform.OS !== 'web') return null;
   return createElement(BrowserPlayer, props);
