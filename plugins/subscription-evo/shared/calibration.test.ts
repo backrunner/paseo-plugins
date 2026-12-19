@@ -1285,3 +1285,99 @@ test('fair per-provider pruning prevents Codex steps from evicting Antigravity e
   );
   assert.equal(state.calibrationSamples['codex:pro::weekly']?.length ?? 0, 0);
 });
+
+test('dynamic estimation adapts to moderate quota shifts (2x up / 0.5x down), time decay, and 45d retention', () => {
+  const day0 = Date.UTC(2026, 10, 1, 0, 0, 0);
+  const DAY = 86_400_000;
+  const state = freshTelemetryState(day0);
+  const winKey = 'antigravity:acct::gemini-weekly';
+
+  const makeSample = (dayOffset: number, deltaPct: number, budget: number) => ({
+    id: `dyn-${dayOffset}-${budget}`,
+    ts: day0 + dayOffset * DAY,
+    fromTs: day0 + dayOffset * DAY - 3_600_000,
+    reportId: 'antigravity:acct',
+    sourceId: 'antigravity',
+    windowId: 'gemini-weekly',
+    planLabel: null,
+    resetsAt: new Date(day0 + (dayOffset + 5) * DAY).toISOString(),
+    deltaPct,
+    deltaCostUsd: (budget * deltaPct) / 100,
+    estimatedBudgetUsd: budget,
+    valid: true,
+  });
+
+  state.quotaSnapshots[winKey] = [
+    {
+      id: 'snap-latest',
+      ts: day0 + 30 * DAY,
+      fetchedAt: day0 + 30 * DAY,
+      reportId: 'antigravity:acct',
+      sourceId: 'antigravity',
+      sourceLabel: 'Antigravity',
+      accountLabel: null,
+      planLabel: null,
+      windowId: 'gemini-weekly',
+      windowLabel: 'Gemini · Weekly',
+      shortLabel: null,
+      durationSeconds: 604_800,
+      usedPct: 50,
+      remainingPct: 50,
+      resetsAt: new Date(day0 + 35 * DAY).toISOString(),
+    },
+  ];
+
+  // 1) Time decay with sparse samples: a 28-day-old sample at $500 is heavily down-weighted
+  //    compared to a fresh sample at $1000 even before regime-shift cutover triggers.
+  state.calibrationSamples[winKey] = [makeSample(0, 10, 500), makeSample(28, 10, 1000)];
+  const [decayedCard] = buildQuotaCards(state, day0 + 30 * DAY);
+  assert.ok(decayedCard && decayedCard.estimatedBudgetUsd !== null);
+  assert.ok(
+    decayedCard.estimatedBudgetUsd > 950,
+    `expected time-decayed budget > $950, got ${decayedCard.estimatedBudgetUsd}`,
+  );
+
+  // 2) Moderate upward regime shift (2.5x without planLabel change): 3 consistent recent samples supersede old tier.
+  state.calibrationSamples[winKey] = [
+    makeSample(10, 15, 500),
+    makeSample(15, 15, 520),
+    makeSample(20, 4, 1300),
+    makeSample(22, 6, 1250),
+    makeSample(24, 5, 1350),
+  ];
+  const [shiftedUpCard] = buildQuotaCards(state, day0 + 25 * DAY);
+  assert.ok(shiftedUpCard && shiftedUpCard.estimatedBudgetUsd !== null);
+  assert.equal(shiftedUpCard.sampleCount, 3);
+  assert.ok(
+    shiftedUpCard.estimatedBudgetUsd >= 1250 && shiftedUpCard.estimatedBudgetUsd <= 1350,
+    `expected ~$1300 after upward regime shift, got ${shiftedUpCard.estimatedBudgetUsd}`,
+  );
+
+  // 3) Moderate downward regime shift (0.5x cut without planLabel change): adapts within 3 samples.
+  state.calibrationSamples[winKey] = [
+    makeSample(10, 15, 1400),
+    makeSample(12, 15, 1350),
+    makeSample(18, 5, 680),
+    makeSample(20, 5, 700),
+    makeSample(22, 5, 720),
+  ];
+  const [shiftedDownCard] = buildQuotaCards(state, day0 + 25 * DAY);
+  assert.ok(shiftedDownCard && shiftedDownCard.estimatedBudgetUsd !== null);
+  assert.equal(shiftedDownCard.sampleCount, 3);
+  assert.ok(
+    shiftedDownCard.estimatedBudgetUsd >= 680 && shiftedDownCard.estimatedBudgetUsd <= 720,
+    `expected ~$700 after downward regime shift, got ${shiftedDownCard.estimatedBudgetUsd}`,
+  );
+
+  // 4) 45-day retention pruning drops stale samples while keeping at least the latest 3 if idle.
+  state.calibrationSamples[winKey] = [
+    makeSample(0, 10, 500),
+    makeSample(5, 10, 500),
+    makeSample(50, 10, 1000),
+    makeSample(55, 10, 1000),
+    makeSample(60, 10, 1000),
+  ];
+  pruneTelemetryState(state, day0 + 62 * DAY);
+  assert.equal(state.calibrationSamples[winKey]!.length, 3);
+  assert.equal(state.calibrationSamples[winKey]![0]!.estimatedBudgetUsd, 1000);
+});

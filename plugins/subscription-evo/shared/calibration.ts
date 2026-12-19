@@ -37,6 +37,10 @@ const AGENT_BASELINE_RETENTION_MS = 30 * DAY_MS;
 const MAX_RECENT_EVENTS = 6000;
 const MAX_SNAPSHOTS_PER_WINDOW = 200;
 const MAX_CALIBRATION_SAMPLES_PER_WINDOW = 60;
+const CALIBRATION_SAMPLE_RETENTION_MS = 45 * DAY_MS;
+const MIN_RETAINED_SAMPLES_PER_WINDOW = 3;
+const SAMPLE_INDEX_HALFLIFE = 8;
+const SAMPLE_TIME_HALFLIFE_MS = 7 * DAY_MS;
 const MAX_AGENT_BASELINES = 500;
 const MIN_CALIBRATION_DELTA_PCT = 1.0;
 const MIN_FRACTIONAL_CYCLE_END_DELTA_PCT = 0.5;
@@ -622,9 +626,12 @@ function emitCalibrationSample(
       (s) => s.valid && s.deltaCostUsd > 0.0001 && !planLabelChanged(s.planLabel, target.planLabel),
     )
     .slice(-30);
+  const newestPlanTs = planScoped.at(-1)?.ts ?? windowTo;
   const planScopedBudgets = planScoped.map((s, i) => ({
     value: s.estimatedBudgetUsd,
-    weight: 0.5 ** ((planScoped.length - 1 - i) / 10) * Math.min(20, Math.max(1, s.deltaPct)),
+    weight:
+      sampleRecencyWeight(i, planScoped.length, s.ts, newestPlanTs) *
+      Math.min(20, Math.max(1, s.deltaPct)),
   }));
   const baselineMedian = planScopedBudgets.length >= 3 ? weightedMedian(planScopedBudgets) : null;
 
@@ -1362,6 +1369,16 @@ export function pruneTelemetryState(state: TelemetryState, now: number) {
     }
   }
 
+  const sampleCutoff = now - CALIBRATION_SAMPLE_RETENTION_MS;
+  for (const [winKey, samples] of Object.entries(state.calibrationSamples)) {
+    if (samples.length <= MIN_RETAINED_SAMPLES_PER_WINDOW) continue;
+    const recent = samples.filter((s) => s.ts >= sampleCutoff);
+    state.calibrationSamples[winKey] =
+      recent.length >= MIN_RETAINED_SAMPLES_PER_WINDOW
+        ? recent
+        : samples.slice(-MIN_RETAINED_SAMPLES_PER_WINDOW);
+  }
+
   if (state.agentBaselines) {
     const baselineCutoff = now - AGENT_BASELINE_RETENTION_MS;
     const entries = Object.entries(state.agentBaselines).filter(
@@ -1373,6 +1390,18 @@ export function pruneTelemetryState(state: TelemetryState, now: number) {
     }
     state.agentBaselines = Object.fromEntries(entries);
   }
+}
+
+function sampleRecencyWeight(
+  index: number,
+  count: number,
+  sampleTs: number,
+  newestTs: number,
+): number {
+  const indexWeight = 0.5 ** ((count - 1 - index) / SAMPLE_INDEX_HALFLIFE);
+  const ageMs = Math.max(0, newestTs - sampleTs);
+  const timeWeight = 0.5 ** (ageMs / SAMPLE_TIME_HALFLIFE_MS);
+  return indexWeight * timeWeight;
 }
 
 function evaluateWindowSamples(
@@ -1412,29 +1441,54 @@ function evaluateWindowSamples(
   }
 
   const ratioOf = (s: CalibrationSample) => s.deltaCostUsd / (s.deltaPct / 100);
-  const activeCount = activePriced.length;
-  let refMedian = weightedMedian(
-    activePriced.map((s, i) => ({
-      value: ratioOf(s),
-      weight: 0.5 ** ((activeCount - 1 - i) / 10) * Math.min(20, Math.max(1, s.deltaPct)),
-    })),
-  );
+  const computeWeightedRef = (list: readonly CalibrationSample[]) => {
+    const len = list.length;
+    const newest = list[len - 1]?.ts ?? 0;
+    return weightedMedian(
+      list.map((s, i) => ({
+        value: ratioOf(s),
+        weight: sampleRecencyWeight(i, len, s.ts, newest) * Math.min(20, Math.max(1, s.deltaPct)),
+      })),
+    );
+  };
+  let refMedian = computeWeightedRef(activePriced);
 
-  // Regime-shift adaptation: if subscription limit changed without a planLabel change,
-  // 3+ consecutive recent consistent samples at the new tier supersede stale history.
-  if (activePriced.length >= 6 && refMedian !== null) {
+  // Dynamic regime-shift adaptation: if a provider dynamically changes quota limits without
+  // changing `planLabel` (e.g. peak/off-peak shifts, tier adjustments, or model-mix changes),
+  // 3+ consecutive consistent recent samples supersede stale history.
+  if (activePriced.length >= 4 && refMedian !== null) {
     const tail3 = activePriced.slice(-3);
     const tailRatios = tail3.map(ratioOf);
     const minTail = Math.min(...tailRatios);
     const maxTail = Math.max(...tailRatios);
-    const shiftedUp = tailRatios.every((r) => r > refMedian! * 4.0);
-    const shiftedDown = tailRatios.every((r) => r < refMedian! * 0.25);
-    if ((shiftedUp || shiftedDown) && minTail > 0 && maxTail <= minTail * 2.5) {
-      const tailMedian = rawMedian(tailRatios)!;
+    const tailDeltaPct = tail3.reduce((sum, s) => sum + s.deltaPct, 0);
+    const tailMedian = rawMedian(tailRatios)!;
+    const head = activePriced.slice(0, -3);
+    const headRef = computeWeightedRef(head);
+
+    const extremeShift =
+      activePriced.length >= 6 &&
+      minTail > 0 &&
+      maxTail <= minTail * 2.5 &&
+      (tailRatios.every((r) => r > refMedian! * 4.0) ||
+        tailRatios.every((r) => r < refMedian! * 0.25));
+
+    const moderateShift =
+      headRef !== null &&
+      headRef > 0 &&
+      tailDeltaPct >= 5.0 &&
+      minTail > 0 &&
+      maxTail <= minTail * 1.8 &&
+      ((tailMedian >= headRef * 1.8 && minTail >= headRef * 1.5) ||
+        (tailMedian <= headRef / 1.8 && maxTail <= headRef / 1.5));
+
+    if (extremeShift || moderateShift) {
+      const bandLow = extremeShift ? 0.4 : 0.55;
+      const bandHigh = extremeShift ? 2.5 : 1.8;
       let startIdx = activePriced.length - 3;
       while (startIdx > 0) {
         const r = ratioOf(activePriced[startIdx - 1]!);
-        if (r >= tailMedian * 0.4 && r <= tailMedian * 2.5) startIdx--;
+        if (r >= tailMedian * bandLow && r <= tailMedian * bandHigh) startIdx--;
         else break;
       }
       activePriced = activePriced.slice(startIdx);
@@ -1473,14 +1527,16 @@ function evaluateWindowSamples(
     };
   }
 
-  // Telescoping recency-weighted ratio of sums: cancels intermediate integer-% quantization errors.
+  // Telescoping dual-recency (sample index + elapsed wall time) weighted ratio of sums:
+  // cancels intermediate quantization errors while smoothly adapting to dynamic quota changes.
   let weightedCost = 0;
   let weightedPctFraction = 0;
   let totalDeltaPct = 0;
   const n = inliers.length;
+  const newestInlierTs = inliers[n - 1]!.ts;
   for (let i = 0; i < n; i++) {
     const s = inliers[i]!;
-    const recencyWeight = 0.5 ** ((n - 1 - i) / 10);
+    const recencyWeight = sampleRecencyWeight(i, n, s.ts, newestInlierTs);
     weightedCost += recencyWeight * s.deltaCostUsd;
     weightedPctFraction += recencyWeight * (s.deltaPct / 100);
     totalDeltaPct += s.deltaPct;
