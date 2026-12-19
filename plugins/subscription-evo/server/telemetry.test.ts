@@ -604,3 +604,111 @@ test('in-flight long turns defer mid-turn quota ticks and settle accurately upon
   assert.equal(cards[0]!.estimatedBudgetUsd, 40);
   await collector.stop();
 });
+
+test('TelemetryCollector settles long-deferred manual refreshes across overlapping turns, syncCachedQuota, and agent close', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-telemetry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let clock = Date.UTC(2026, 11, 19, 18, 0, 0);
+  const resetsAt = new Date(clock + 5 * 3_600_000).toISOString();
+  let cachedReports: UsageReportEntry[] = [];
+  let cachedCalls = 0;
+
+  const ag1 = fakeAgent({
+    id: 'ag-1',
+    provider: 'antigravity',
+    model: 'gemini-4-neon',
+    status: 'running',
+    activeTurn: { turnId: 'acp:t1', startedAt: new Date(clock + 60_000).toISOString() },
+  });
+  const ag2 = fakeAgent({
+    id: 'ag-2',
+    provider: 'antigravity',
+    model: 'gemini-4-neon',
+    status: 'running',
+    activeTurn: { turnId: 'acp:t2', startedAt: new Date(clock + 35 * 60_000).toISOString() },
+  });
+
+  const store = new TelemetryStore(dir, () => clock);
+  await store.open();
+  const collector = new TelemetryCollector(
+    store,
+    {
+      snapshot: async (id) => (id === 'ag-1' ? ag1 : ag2),
+      cachedUsageList: async () => {
+        cachedCalls++;
+        return cachedReports;
+      },
+    },
+    () => clock,
+  );
+
+  const reportAt = (ts: number, usedPct: number): UsageReportEntry =>
+    ({
+      id: 'antigravity:acct',
+      sourceId: 'antigravity',
+      sourceLabel: 'Antigravity',
+      refresh: 'manual',
+      fetchedAt: new Date(ts).toISOString(),
+      report: {
+        status: 'available',
+        windows: [
+          {
+            id: 'gemini-5h',
+            label: 'Gemini · 5h',
+            durationSeconds: 18_000,
+            usedPct,
+            remainingPct: 100 - usedPct,
+            resetsAt,
+          },
+        ],
+      },
+    }) as UsageReportEntry;
+
+  // Baseline at 0%
+  cachedReports = [reportAt(clock, 0)];
+  await collector.syncCachedQuota(0);
+  assert.equal(cachedCalls, 1);
+
+  // Turn 1 starts at +1m on ag-1
+  clock += 60_000;
+  await collector.onTurnBefore('ag-1');
+
+  // User manually refreshes at +30m while ag-1 is running -> deferred
+  clock += 29 * 60_000;
+  cachedReports = [reportAt(clock, 5.0)];
+  await collector.syncCachedQuota(0);
+  assert.equal(store.state.calibrationSamples['antigravity:acct::gemini-5h']?.length ?? 0, 0);
+
+  // Turn 2 starts on ag-2 at +35m (AFTER the +30m refresh!)
+  clock += 5 * 60_000;
+  await collector.onTurnBefore('ag-2');
+
+  // Turn 1 finishes at +45m (15 min > 5 min after the +30m refresh!) while ag-2 is STILL running!
+  clock += 10 * 60_000;
+  ag1.status = 'idle';
+  ag1.activeTurn = null;
+  ag1.lastUsage = {
+    inputTokens: 1_000_000,
+    cachedInputTokens: 10_000_000,
+    outputTokens: 1_400_000, // gemini-4-neon: $3 + $1.5 + $21 = $25.50 across 44m -> ~29/44 = $16.81 before +30m
+  };
+  await collector.onTurnAfter('ag-1', 'acp:t1');
+
+  // +30m refresh settled immediately even though ag-2 started at +35m and >5m elapsed!
+  const cards = collector.dashboard(true, { period: 'day' }).quotas;
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0]!.sampleCount, 1);
+  assert.ok(cards[0]!.estimatedBudgetUsd !== null && cards[0]!.estimatedBudgetUsd > 300);
+
+  // Now simulate another manual refresh at +50m while ag-2 is running, then ag-2 closes without turn.after
+  clock += 5 * 60_000;
+  cachedReports = [reportAt(clock, 7.0)];
+  await collector.syncCachedQuota(0);
+  assert.equal(store.state.calibrationSamples['antigravity:acct::gemini-5h']!.length, 1);
+
+  clock += 10 * 60_000;
+  collector.onAgentInactive('ag-2');
+  // Unblocked once ag-2 closed!
+  assert.equal(store.state.calibrationSamples['antigravity:acct::gemini-5h']!.length, 2);
+  await collector.stop();
+});

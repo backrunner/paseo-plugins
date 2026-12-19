@@ -39,8 +39,11 @@ const MAX_SNAPSHOTS_PER_WINDOW = 200;
 const MAX_CALIBRATION_SAMPLES_PER_WINDOW = 60;
 const MAX_AGENT_BASELINES = 500;
 const MIN_CALIBRATION_DELTA_PCT = 1.0;
-const MAX_INFLIGHT_HOLD_MS = 2 * HOUR_MS;
-const RESET_TIMESTAMP_TOLERANCE_MS = 120_000;
+const MIN_FRACTIONAL_CYCLE_END_DELTA_PCT = 0.5;
+const MIN_FRACTIONAL_PROVISIONAL_DELTA_PCT = 0.25;
+const SETTLE_TURN_END_GRACE_MS = 60_000;
+export const MAX_INFLIGHT_HOLD_MS = 2 * HOUR_MS;
+const RESET_TIMESTAMP_TOLERANCE_MS = 15 * 60_000;
 
 export interface IncomingQuotaWindow {
   reportId: string;
@@ -339,6 +342,202 @@ function eventContributionInWindow(
   return overlap > 0 ? Math.min(1, overlap / (evEnd - evStart)) : 0;
 }
 
+function isFractionalPair(a: number, b: number): boolean {
+  return !isIntegerReading(a) || !isIntegerReading(b);
+}
+
+/**
+ * Water-filling fair per-provider retention for `recentEvents` so high-frequency step providers
+ * (e.g. Codex) never evict low-frequency delta providers (e.g. Antigravity, Claude) from the
+ * fine-grained 14-day calibration event window.
+ */
+export function pruneRecentEventsFairly(
+  events: readonly UsageEventRecord[],
+  maxEvents: number,
+): UsageEventRecord[] {
+  if (events.length <= maxEvents) return [...events];
+  if (maxEvents <= 0) return [];
+
+  const indicesBySource = new Map<string, number[]>();
+  for (let i = 0; i < events.length; i++) {
+    const src = canonicalUsageSource(events[i]!.provider);
+    let list = indicesBySource.get(src);
+    if (!list) {
+      list = [];
+      indicesBySource.set(src, list);
+    }
+    list.push(i);
+  }
+
+  const groups = [...indicesBySource.values()].sort((a, b) => a.length - b.length);
+  let remainingBudget = maxEvents;
+  let remainingGroups = groups.length;
+  const allocations: number[] = [];
+
+  for (const group of groups) {
+    const share = Math.floor(remainingBudget / remainingGroups);
+    const keep = Math.min(group.length, share);
+    allocations.push(keep);
+    remainingBudget -= keep;
+    remainingGroups--;
+  }
+
+  // Distribute integer-division remainder to the largest groups that still have unkept events.
+  for (let i = groups.length - 1; i >= 0 && remainingBudget > 0; i--) {
+    const spare = groups[i]!.length - allocations[i]!;
+    if (spare <= 0) continue;
+    const extra = Math.min(spare, remainingBudget);
+    allocations[i] = allocations[i]! + extra;
+    remainingBudget -= extra;
+  }
+
+  const keepIndices = new Set<number>();
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i]!;
+    const keep = allocations[i]!;
+    for (let j = group.length - keep; j < group.length; j++) {
+      keepIndices.add(group[j]!);
+    }
+  }
+
+  const out: UsageEventRecord[] = [];
+  for (let i = 0; i < events.length; i++) {
+    if (keepIndices.has(i)) out.push(events[i]!);
+  }
+  return out;
+}
+
+function earliestTrackingMs(
+  state: TelemetryState,
+  extraSnapshots?: ReadonlyArray<readonly QuotaSnapshotRecord[]>,
+): number | null {
+  let earliest = Infinity;
+  for (const b of Object.values(state.dailyBuckets)) {
+    const dayStart = parseUtcDayKey(b.key);
+    if (dayStart > 0 && dayStart < earliest) earliest = dayStart;
+  }
+  for (const b of Object.values(state.hourlyBuckets)) {
+    const hourStart = parseUtcHourKey(b.key);
+    if (hourStart > 0 && hourStart < earliest) earliest = hourStart;
+  }
+  for (const ev of state.recentEvents) {
+    const t =
+      typeof ev.startedAt === 'number' && Number.isFinite(ev.startedAt) && ev.startedAt < ev.ts
+        ? ev.startedAt
+        : ev.ts;
+    if (t > 0 && t < earliest) earliest = t;
+  }
+  for (const snaps of Object.values(state.quotaSnapshots)) {
+    for (const s of snaps) {
+      if (s.ts > 0 && s.ts < earliest) earliest = s.ts;
+    }
+  }
+  if (extraSnapshots) {
+    for (const snaps of extraSnapshots) {
+      for (const s of snaps) {
+        if (s.ts > 0 && s.ts < earliest) earliest = s.ts;
+      }
+    }
+  }
+  return Number.isFinite(earliest) ? earliest : null;
+}
+
+function syntheticCycleStartAnchor(
+  trackingSinceMs: number | null,
+  prev: { ts: number; resetsAt?: string | null } | undefined,
+  record: {
+    durationSeconds?: number | null;
+    resetsAt?: string | null;
+    planLabel?: string | null;
+    usedPct: number;
+  },
+  effectiveTs: number,
+): CalibrationAnchorRecord | null {
+  if (record.usedPct <= 0) return null;
+  if (typeof record.durationSeconds !== 'number' || !Number.isFinite(record.durationSeconds))
+    return null;
+  if (record.durationSeconds <= 0 || !record.resetsAt) return null;
+  const resetsMs = Date.parse(record.resetsAt);
+  if (!Number.isFinite(resetsMs)) return null;
+  if (effectiveTs > resetsMs + RESET_TIMESTAMP_TOLERANCE_MS) return null;
+
+  const rawStartMs = resetsMs - record.durationSeconds * 1000;
+  if (!Number.isFinite(rawStartMs) || rawStartMs >= effectiveTs) return null;
+
+  let cycleStartMs = rawStartMs;
+  if (prev) {
+    if (prev.resetsAt) {
+      const prevResetMs = Date.parse(prev.resetsAt);
+      if (Number.isFinite(prevResetMs)) {
+        // If the previous snapshot's reset time is still in the future, that cycle has not
+        // expired yet (e.g. provider resetsAt drift); never fabricate a 0% cycle start mid-cycle.
+        if (prevResetMs > effectiveTs + RESET_TIMESTAMP_TOLERANCE_MS) return null;
+        if (prevResetMs < effectiveTs) {
+          cycleStartMs = Math.max(cycleStartMs, prevResetMs);
+        }
+      }
+    }
+    // If `rawStartMs` predates `prev.ts` by more than tolerance, `prev` was already inside this
+    // cycle (not an earlier cycle); never clamp forward across `prev.ts` to invent a 0% anchor.
+    if (rawStartMs < prev.ts - RESET_TIMESTAMP_TOLERANCE_MS) return null;
+    if (prev.ts < effectiveTs) {
+      cycleStartMs = Math.max(cycleStartMs, prev.ts);
+    }
+  }
+
+  if (cycleStartMs >= effectiveTs) return null;
+  if (trackingSinceMs === null || trackingSinceMs > cycleStartMs) return null;
+
+  return {
+    ts: Math.round(cycleStartMs),
+    usedPct: 0,
+    resetsAt: record.resetsAt,
+    planLabel: record.planLabel ?? null,
+    isExactBoundary: true,
+    isSyntheticCycleStart: true,
+  };
+}
+
+function hasStraddlingEvent(
+  state: TelemetryState,
+  window: { reportId: string; sourceId: string; windowId: string },
+  atTs: number,
+  reportsBySource: ReadonlyMap<string, ReadonlySet<string>>,
+  ignoreEventIds?: ReadonlySet<string>,
+): boolean {
+  for (const ev of state.recentEvents) {
+    if (ignoreEventIds?.has(ev.id)) continue;
+    if (typeof ev.startedAt !== 'number' || !Number.isFinite(ev.startedAt)) continue;
+    if (ev.startedAt >= atTs || ev.ts <= atTs) continue;
+    if (!matchesWindowScope(window.sourceId, window.windowId, ev.provider, ev.model)) continue;
+    if (!matchesAccountScope(window.reportId, window.sourceId, ev.reportId, reportsBySource))
+      continue;
+    return true;
+  }
+  return false;
+}
+
+function hasEventStartedAfter(
+  state: TelemetryState,
+  window: { reportId: string; sourceId: string; windowId: string },
+  afterTs: number,
+  upToTs: number,
+  reportsBySource: ReadonlyMap<string, ReadonlySet<string>>,
+  ignoreEventIds?: ReadonlySet<string>,
+): boolean {
+  for (const ev of state.recentEvents) {
+    if (ignoreEventIds?.has(ev.id)) continue;
+    if (ev.ts <= afterTs || ev.ts > upToTs) continue;
+    if (!matchesWindowScope(window.sourceId, window.windowId, ev.provider, ev.model)) continue;
+    if (!matchesAccountScope(window.reportId, window.sourceId, ev.reportId, reportsBySource))
+      continue;
+    const evStart =
+      typeof ev.startedAt === 'number' && Number.isFinite(ev.startedAt) ? ev.startedAt : ev.ts;
+    if (evStart > afterTs) return true;
+  }
+  return false;
+}
+
 function emitCalibrationSample(
   state: TelemetryState,
   key: string,
@@ -354,13 +553,17 @@ function emitCalibrationSample(
   },
   reportsBySource: ReadonlyMap<string, ReadonlySet<string>>,
   makeId: () => string,
-  ignoreEventIds?: ReadonlySet<string>,
+  options: {
+    ignoreEventIds?: ReadonlySet<string>;
+    minDeltaPct?: number;
+  } = {},
 ): boolean {
+  const { ignoreEventIds, minDeltaPct = MIN_CALIBRATION_DELTA_PCT } = options;
   const samples = (state.calibrationSamples[key] ??= []);
   let windowFrom = anchor.ts;
   const windowTo = target.ts;
   let deltaPct = target.usedPct - anchor.usedPct;
-  if (deltaPct < MIN_CALIBRATION_DELTA_PCT || windowTo < windowFrom) return false;
+  if (deltaPct < minDeltaPct || windowTo < windowFrom) return false;
 
   // Check if any turn finishing in (anchor.ts, windowTo] actually started during trailing
   // zero-cost `external_usage` slices in the same reset cycle (e.g. long turn when inFlight was not active).
@@ -394,36 +597,35 @@ function emitCalibrationSample(
     }
   }
 
-  let deltaCostUsd = 0;
-  let pricedTokens = 0;
-  let unpricedTokens = 0;
+  const intervalUsage = collectIntervalUsage(state, target, windowFrom, windowTo, reportsBySource, {
+    inclusiveStart: false,
+    ignoreEventIds,
+  });
 
-  for (const ev of state.recentEvents) {
-    if (ignoreEventIds?.has(ev.id)) continue;
-    const fraction = eventContributionInWindow(ev, windowFrom, windowTo);
-    if (fraction <= 0) continue;
-    if (!matchesWindowScope(target.sourceId, target.windowId, ev.provider, ev.model)) continue;
-    if (!matchesAccountScope(target.reportId, target.sourceId, ev.reportId, reportsBySource))
-      continue;
-    const evTokens = ev.uncachedInputTokens + ev.cachedInputTokens + ev.outputTokens;
-    if (ev.costSource === 'unpriced') {
-      unpricedTokens += Math.round(evTokens * fraction);
-    } else {
-      pricedTokens += Math.round(evTokens * fraction);
-      deltaCostUsd += ev.costUsd * fraction;
-    }
+  // Hourly bucket backfill has 1-hour boundary resolution; only trust it on >= 1% intervals.
+  if (deltaPct < MIN_CALIBRATION_DELTA_PCT && intervalUsage.usedHourlyBackfill) {
+    return false;
   }
-  deltaCostUsd = roundUsd(deltaCostUsd);
 
-  const planScopedBudgets = samples
+  const deltaCostUsd = intervalUsage.totalCostUsd;
+  const pricedTokens = intervalUsage.pricedTokens;
+  const unpricedTokens = intervalUsage.unpricedTokens;
+
+  // For synthetic cycle-start 0% anchors (e.g. first manual refresh in a new 5h cycle),
+  // skip emitting a sample when no local Paseo usage occurred rather than raising false external rejects.
+  if (anchor.isSyntheticCycleStart && deltaCostUsd <= 0.0001 && unpricedTokens === 0) {
+    return false;
+  }
+
+  const planScoped = samples
     .filter(
       (s) => s.valid && s.deltaCostUsd > 0.0001 && !planLabelChanged(s.planLabel, target.planLabel),
     )
-    .slice(-30)
-    .map((s) => ({
-      value: s.estimatedBudgetUsd,
-      weight: Math.min(20, Math.max(1, s.deltaPct)),
-    }));
+    .slice(-30);
+  const planScopedBudgets = planScoped.map((s, i) => ({
+    value: s.estimatedBudgetUsd,
+    weight: 0.5 ** ((planScoped.length - 1 - i) / 10) * Math.min(20, Math.max(1, s.deltaPct)),
+  }));
   const baselineMedian = planScopedBudgets.length >= 3 ? weightedMedian(planScopedBudgets) : null;
 
   let valid = true;
@@ -473,9 +675,201 @@ function emitCalibrationSample(
   return true;
 }
 
+function collectPendingCycleSnapshots(
+  snaps: readonly QuotaSnapshotRecord[],
+  anchor: CalibrationAnchorRecord,
+  maxSnapshotTs?: number,
+): QuotaSnapshotRecord[] {
+  const pending: QuotaSnapshotRecord[] = [];
+  for (let i = snaps.length - 1; i >= 0; i--) {
+    const snap = snaps[i]!;
+    if (snap.ts <= anchor.ts) break;
+    if (!sameResetCycle(anchor, snap) || planLabelChanged(anchor.planLabel, snap.planLabel)) {
+      if (pending.length > 0) break;
+      continue;
+    }
+    if (maxSnapshotTs !== undefined && snap.ts > maxSnapshotTs) continue;
+    pending.push(snap);
+  }
+  pending.reverse();
+  return pending;
+}
+
+function settleWindowSnapshots(
+  state: TelemetryState,
+  key: string,
+  now: number,
+  makeId: () => string,
+  reportsBySource: ReadonlyMap<string, ReadonlySet<string>>,
+  options: QuotaCalibrationOptions & {
+    allowCycleEndFlush?: boolean;
+    ignoreEventIds?: ReadonlySet<string>;
+    maxSnapshotTs?: number;
+    skipInterval?: (anchorTs: number, targetTs: number, sourceId: string) => boolean;
+  } = {},
+): number {
+  const anchors = state.calibrationAnchors;
+  const anchor0 = anchors?.[key];
+  const snaps = state.quotaSnapshots[key];
+  if (!anchors || !anchor0 || !snaps?.length) return 0;
+
+  const pending = collectPendingCycleSnapshots(snaps, anchor0, options.maxSnapshotTs);
+  if (!pending.length) return 0;
+
+  // Keep only the chronological prefix of pending snapshots that have NO overlapping in-flight turn
+  // at each snapshot's observation timestamp `snap.ts`. A newer turn started AFTER `snap.ts`
+  // never blocks settling `snap`.
+  const unblocked: QuotaSnapshotRecord[] = [];
+  for (const snap of pending) {
+    if (hasMatchingInFlightTurn(snap, snap.ts, options.inFlight, reportsBySource)) {
+      break;
+    }
+    unblocked.push(snap);
+  }
+  if (!unblocked.length) return 0;
+
+  let added = 0;
+  let anchor = anchor0;
+  const latestSnap = snaps.at(-1)!;
+
+  for (let i = 0; i < unblocked.length; i++) {
+    const snap = unblocked[i]!;
+    if (snap.ts <= anchor.ts) continue;
+    if (!sameResetCycle(anchor, snap) || planLabelChanged(anchor.planLabel, snap.planLabel)) {
+      continue;
+    }
+
+    if (snap.usedPct < anchor.usedPct - 0.001) {
+      // Rolling window decay within the same reset cycle: re-seat anchor at lower reading.
+      anchor = {
+        ts: snap.ts,
+        usedPct: snap.usedPct,
+        resetsAt: snap.resetsAt ?? anchor.resetsAt ?? null,
+        planLabel: snap.planLabel ?? anchor.planLabel ?? null,
+        isExactBoundary: false,
+      };
+      anchors[key] = anchor;
+      continue;
+    }
+
+    if (!anchor.resetsAt && snap.resetsAt) anchor.resetsAt = snap.resetsAt;
+    if (!anchor.planLabel && snap.planLabel) anchor.planLabel = snap.planLabel;
+
+    const deltaPct = snap.usedPct - anchor.usedPct;
+    const isLastUnblocked = i === unblocked.length - 1;
+    const fractionalCycleEnd =
+      Boolean(options.allowCycleEndFlush) &&
+      isLastUnblocked &&
+      isFractionalPair(anchor.usedPct, snap.usedPct);
+    const minDelta = fractionalCycleEnd
+      ? MIN_FRACTIONAL_CYCLE_END_DELTA_PCT
+      : MIN_CALIBRATION_DELTA_PCT;
+
+    if (deltaPct < minDelta) continue;
+
+    // When multiple deferred/replayed snapshots are queued in the same cycle, coalesce across
+    // intermediate snapshots straddled by a completed long turn rather than splitting that turn
+    // via linear time interpolation.
+    if (
+      !isLastUnblocked &&
+      hasStraddlingEvent(state, snap, snap.ts, reportsBySource, options.ignoreEventIds)
+    ) {
+      continue;
+    }
+
+    // Tight turn-end grace window: when a turn finishes right after the latest quota reading
+    // (<= 60s delivery jitter) and no newer turn started after `snap.ts`, settle at `now` so
+    // the completing turn's final second is fully attributed without shifting past snapshots.
+    const useTurnEndGrace =
+      !options.allowCycleEndFlush &&
+      isLastUnblocked &&
+      snap === latestSnap &&
+      now >= snap.ts &&
+      now - snap.ts <= SETTLE_TURN_END_GRACE_MS &&
+      !hasMatchingInFlightTurn(snap, now, options.inFlight, reportsBySource) &&
+      !hasEventStartedAfter(state, snap, snap.ts, now, reportsBySource, options.ignoreEventIds);
+    const windowTo = useTurnEndGrace ? now : snap.ts;
+
+    // Cold-start unanchored integer 1% tick only measures the random residual tail (0..1%)
+    // before the first integer threshold crossing. Seat the exact boundary on that 1% tick
+    // when we are mid-window on integer readings; jumps >= 2% or from 0% calibrate immediately.
+    const isUnanchoredResidualTick =
+      !anchor.isExactBoundary &&
+      anchor.usedPct > 0 &&
+      isIntegerReading(anchor.usedPct) &&
+      isIntegerReading(snap.usedPct) &&
+      deltaPct < 2 &&
+      windowTo - anchor.ts < 10 * 60_000;
+
+    let emitted = false;
+    const skipped = Boolean(options.skipInterval?.(anchor.ts, windowTo, snap.sourceId));
+    if (!isUnanchoredResidualTick && !skipped) {
+      emitted = emitCalibrationSample(
+        state,
+        key,
+        anchor,
+        {
+          ts: windowTo,
+          reportId: snap.reportId,
+          sourceId: snap.sourceId,
+          windowId: snap.windowId,
+          planLabel: snap.planLabel ?? null,
+          resetsAt: snap.resetsAt ?? null,
+          usedPct: snap.usedPct,
+        },
+        reportsBySource,
+        makeId,
+        {
+          ignoreEventIds: options.ignoreEventIds,
+          minDeltaPct: minDelta,
+        },
+      );
+      if (emitted) added++;
+    }
+
+    anchor = {
+      ts: emitted ? windowTo : snap.ts,
+      usedPct: snap.usedPct,
+      resetsAt: snap.resetsAt ?? anchor.resetsAt ?? null,
+      planLabel: snap.planLabel ?? anchor.planLabel ?? null,
+      isExactBoundary: emitted || isUnanchoredResidualTick,
+    };
+    anchors[key] = anchor;
+  }
+
+  return added;
+}
+
+/**
+ * Fast read-only check for whether any window currently has an unblocked deferred snapshot
+ * ready to settle, avoiding unnecessary store mutations/flushes when nothing changed.
+ */
+export function hasSettleableCalibrations(
+  state: TelemetryState,
+  options: QuotaCalibrationOptions = {},
+): boolean {
+  const anchors = state.calibrationAnchors;
+  if (!anchors) return false;
+  const reportsBySource = countDistinctReportsBySource(state);
+
+  for (const [key, anchor] of Object.entries(anchors)) {
+    const snaps = state.quotaSnapshots[key];
+    if (!snaps?.length) continue;
+    const pending = collectPendingCycleSnapshots(snaps, anchor);
+    for (const snap of pending) {
+      if (hasMatchingInFlightTurn(snap, snap.ts, options.inFlight, reportsBySource)) {
+        break;
+      }
+      if (snap.usedPct < anchor.usedPct - 0.001) return true;
+      if (snap.usedPct - anchor.usedPct >= MIN_CALIBRATION_DELTA_PCT) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Records cached Paseo quota snapshots and runs Mode A auto-calibration whenever
- * `usedPct` increases within the same reset window.
+ * `usedPct` increases within the same reset window (or from a verified cycle start).
  */
 export function recordQuotaSnapshots(
   state: TelemetryState,
@@ -486,6 +880,7 @@ export function recordQuotaSnapshots(
 ): number {
   let addedSamples = 0;
   const anchors = (state.calibrationAnchors ??= {});
+  const trackingSince = earliestTrackingMs(state);
 
   // Ensure report counts include incoming sources so multi-account detection works on initial batch
   const reportsBySource = countDistinctReportsBySource(state);
@@ -506,7 +901,8 @@ export function recordQuotaSnapshots(
     const list = (state.quotaSnapshots[key] ??= []);
     const prev = list.at(-1);
 
-    // Deduplicate identical fetches (tolerant to microsecond resetsAt jitter)
+    // Deduplicate identical fetches (tolerant to microsecond resetsAt jitter),
+    // but still settle any previously deferred snapshots whose blocking turns have now finished.
     if (
       prev &&
       prev.fetchedAt === item.fetchedAt &&
@@ -514,6 +910,11 @@ export function recordQuotaSnapshots(
       sameResetTimestamp(prev.resetsAt, item.resetsAt) &&
       !planLabelChanged(prev.planLabel, item.planLabel)
     ) {
+      const settled = settleWindowSnapshots(state, key, now, makeId, reportsBySource, options);
+      if (settled > 0) {
+        addedSamples += settled;
+        state.updatedAt = Math.max(state.updatedAt, now);
+      }
       continue;
     }
 
@@ -551,11 +952,18 @@ export function recordQuotaSnapshots(
       anchors[key] = anchor;
     }
 
-    if (
-      !anchor ||
-      !sameResetCycle(anchor, record) ||
-      planLabelChanged(anchor.planLabel, record.planLabel)
-    ) {
+    const planChanged = Boolean(anchor && planLabelChanged(anchor.planLabel, record.planLabel));
+    const isNewCycle = !anchor || !sameResetCycle(anchor, record);
+
+    if (anchor && isNewCycle && !planChanged) {
+      // Flush any unsettled snapshots from the finished previous cycle before transitioning anchors.
+      addedSamples += settleWindowSnapshots(state, key, effectiveTs, makeId, reportsBySource, {
+        ...options,
+        allowCycleEndFlush: true,
+      });
+    }
+
+    if (planChanged) {
       anchors[key] = {
         ts: effectiveTs,
         usedPct: record.usedPct,
@@ -563,66 +971,26 @@ export function recordQuotaSnapshots(
         planLabel: record.planLabel,
         isExactBoundary: record.usedPct === 0,
       };
-    } else if (record.usedPct < anchor.usedPct - 0.001) {
-      // Rolling window decay within same reset cycle: re-seat anchor at lower reading
-      anchors[key] = {
+    } else if (isNewCycle) {
+      const synthetic = syntheticCycleStartAnchor(trackingSince, prev, record, effectiveTs);
+      anchors[key] = synthetic ?? {
         ts: effectiveTs,
         usedPct: record.usedPct,
-        resetsAt: record.resetsAt ?? anchor.resetsAt ?? null,
-        planLabel: record.planLabel ?? anchor.planLabel ?? null,
-        isExactBoundary: false,
+        resetsAt: record.resetsAt,
+        planLabel: record.planLabel,
+        isExactBoundary: record.usedPct === 0,
       };
-    } else {
-      if (!anchor.resetsAt && record.resetsAt) anchor.resetsAt = record.resetsAt;
-      if (!anchor.planLabel && record.planLabel) anchor.planLabel = record.planLabel;
-
-      const deltaPct = record.usedPct - anchor.usedPct;
-      if (deltaPct >= MIN_CALIBRATION_DELTA_PCT) {
-        const deferForInFlight = hasMatchingInFlightTurn(
-          record,
-          effectiveTs,
-          options.inFlight,
-          reportsBySource,
-        );
-        if (!deferForInFlight) {
-          // Cold-start unanchored integer 1% tick only measures the random residual tail (0..1%)
-          // before the first integer threshold crossing. Seat the exact boundary on that 1% tick
-          // when we are mid-window on integer readings; jumps >= 2% or from 0% calibrate immediately.
-          const isUnanchoredResidualTick =
-            !anchor.isExactBoundary &&
-            anchor.usedPct > 0 &&
-            isIntegerReading(anchor.usedPct) &&
-            isIntegerReading(record.usedPct) &&
-            deltaPct < 2 &&
-            effectiveTs - anchor.ts < 10 * 60_000;
-
-          if (!isUnanchoredResidualTick) {
-            const emitted = emitCalibrationSample(
-              state,
-              key,
-              anchor,
-              {
-                ts: effectiveTs,
-                reportId: record.reportId,
-                sourceId: record.sourceId,
-                windowId: record.windowId,
-                planLabel: record.planLabel ?? null,
-                resetsAt: record.resetsAt ?? null,
-                usedPct: record.usedPct,
-              },
-              reportsBySource,
-              makeId,
-            );
-            if (emitted) addedSamples++;
+    } else if (anchor && anchor.usedPct === 0 && !anchor.resetsAt && record.resetsAt) {
+      // Idle 0% window just became active: tighten anchor to the new cycle's actual start time
+      // so stale idle hours don't bleed into the new cycle.
+      anchor.resetsAt = record.resetsAt;
+      if (record.durationSeconds && record.durationSeconds > 0) {
+        const resetsMs = Date.parse(record.resetsAt);
+        if (Number.isFinite(resetsMs)) {
+          const cycleStartMs = resetsMs - record.durationSeconds * 1000;
+          if (cycleStartMs > anchor.ts && cycleStartMs < effectiveTs) {
+            anchor.ts = Math.round(cycleStartMs);
           }
-
-          anchors[key] = {
-            ts: effectiveTs,
-            usedPct: record.usedPct,
-            resetsAt: record.resetsAt ?? anchor.resetsAt ?? null,
-            planLabel: record.planLabel ?? anchor.planLabel ?? null,
-            isExactBoundary: true,
-          };
         }
       }
     }
@@ -650,6 +1018,7 @@ export function recordQuotaSnapshots(
       }
     }
 
+    addedSamples += settleWindowSnapshots(state, key, now, makeId, reportsBySource, options);
     state.updatedAt = Math.max(state.updatedAt, now);
   }
 
@@ -657,8 +1026,8 @@ export function recordQuotaSnapshots(
 }
 
 /**
- * Settles any deferred quota calibrations immediately when an in-flight non-step turn finishes
- * right after a fresh quota reading already observed the increased `usedPct`.
+ * Settles any deferred quota calibrations once the in-flight non-step turns overlapping
+ * those historical snapshots have completed.
  */
 export function settleDeferredCalibrations(
   state: TelemetryState,
@@ -671,47 +1040,9 @@ export function settleDeferredCalibrations(
   const reportsBySource = countDistinctReportsBySource(state);
   let added = 0;
 
-  for (const [key, snaps] of Object.entries(state.quotaSnapshots)) {
-    const latest = snaps.at(-1);
-    const anchor = anchors[key];
-    if (!latest || !anchor) continue;
-    if (!sameResetCycle(anchor, latest) || planLabelChanged(anchor.planLabel, latest.planLabel))
-      continue;
-    const deltaPct = latest.usedPct - anchor.usedPct;
-    if (deltaPct < MIN_CALIBRATION_DELTA_PCT) continue;
-    const latestObs = Math.max(latest.ts, latest.fetchedAt);
-    // Only settle against a recent reading (within 5 minutes); older readings will settle on next poll
-    if (now - latestObs > 5 * 60_000) continue;
-    const settleTs = Math.max(latestObs, now);
-    if (hasMatchingInFlightTurn(latest, settleTs, options.inFlight, reportsBySource)) continue;
-
-    if (
-      emitCalibrationSample(
-        state,
-        key,
-        anchor,
-        {
-          ts: settleTs,
-          reportId: latest.reportId,
-          sourceId: latest.sourceId,
-          windowId: latest.windowId,
-          planLabel: latest.planLabel ?? null,
-          resetsAt: latest.resetsAt ?? null,
-          usedPct: latest.usedPct,
-        },
-        reportsBySource,
-        makeId,
-      )
-    ) {
-      added++;
-      anchors[key] = {
-        ts: settleTs,
-        usedPct: latest.usedPct,
-        resetsAt: latest.resetsAt ?? anchor.resetsAt ?? null,
-        planLabel: latest.planLabel ?? anchor.planLabel ?? null,
-        isExactBoundary: true,
-      };
-    }
+  for (const key of Object.keys(state.quotaSnapshots)) {
+    if (!anchors[key]) continue;
+    added += settleWindowSnapshots(state, key, now, makeId, reportsBySource, options);
   }
 
   if (added > 0) state.updatedAt = Math.max(state.updatedAt, now);
@@ -719,15 +1050,104 @@ export function settleDeferredCalibrations(
 }
 
 /**
- * One-time migration from v1 calibration state (which could overwrite transition timestamps
- * on unchanged polls and double-count session-cumulative reported costs across turns).
+ * Migrates calibration state to `CURRENT_CALIBRATION_VERSION` (v3):
+ * - From v1: repairs double-counted cumulative reported costs and rebuilds poisoned samples.
+ * - From v2: replays stored quota snapshots with hourly-bucket backfill, synthetic cycle-start
+ *   anchors for sparse manual-refresh cycles, and straddling-turn coalescing so previously
+ *   deferred manual refreshes (e.g. Antigravity) immediately recover accurate budgets.
  */
 export function migrateCalibrationState(
   state: TelemetryState,
   now: number,
   makeId: () => string = () => `cal-${Math.random().toString(36).slice(2, 10)}`,
+  options: { replayCutoffTs?: number } = {},
 ): void {
   if (state.calibrationVersion === CURRENT_CALIBRATION_VERSION) return;
+
+  const prevVersion = state.calibrationVersion ?? 1;
+  const replayCutoffTs = options.replayCutoffTs ?? now;
+  if (prevVersion >= 2) {
+    // Non-destructive v2 -> v3 upgrade: preserve all existing clean v2 samples (which were
+    // captured live with exact in-flight deferral and fine-grained events), and only:
+    //   1) backfill sparse/manual-refresh cycles that produced 0 samples in v2 via synthetic 0%
+    //      cycle-start anchors, and
+    //   2) settle deferred historical snapshots stuck behind an old anchor up to `replayCutoffTs`.
+    const reportsBySource = countDistinctReportsBySource(state);
+    const trackingSince = earliestTrackingMs(state);
+    const anchors = (state.calibrationAnchors ??= {});
+
+    for (const [winKey, snaps] of Object.entries(state.quotaSnapshots)) {
+      if (!snaps.length) continue;
+      const existingSamples = state.calibrationSamples[winKey] ?? [];
+      const hadNoSamples = existingSamples.length === 0;
+
+      // Group stored snapshots into reset-cycle segments.
+      const segments: QuotaSnapshotRecord[][] = [];
+      for (const snap of snaps) {
+        const cur = segments.at(-1);
+        if (
+          cur &&
+          sameResetCycle(cur.at(-1)!, snap) &&
+          !planLabelChanged(cur[0]!.planLabel, snap.planLabel)
+        ) {
+          cur.push(snap);
+        } else {
+          segments.push([snap]);
+        }
+      }
+
+      // Backfill earlier completed cycles that have no sample covering them (e.g. sparse 5h
+      // manual-refresh windows like Antigravity `gemini-5h` that only got 1 snapshot per cycle).
+      if (hadNoSamples && segments.length > 0) {
+        const origSnaps = snaps;
+        let prevCycleLast: QuotaSnapshotRecord | undefined;
+        let prefixEnd = 0;
+
+        for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+          const seg = segments[sIdx]!;
+          prefixEnd += seg.length;
+          const isFinalSeg = sIdx === segments.length - 1;
+          const first = seg[0]!;
+          const isPlanChangeFromPrev = Boolean(
+            prevCycleLast && planLabelChanged(prevCycleLast.planLabel, first.planLabel),
+          );
+          const synthetic = !isPlanChangeFromPrev
+            ? syntheticCycleStartAnchor(trackingSince, prevCycleLast, first, first.ts)
+            : null;
+
+          anchors[winKey] = synthetic ?? {
+            ts: first.ts,
+            usedPct: first.usedPct,
+            resetsAt: first.resetsAt ?? null,
+            planLabel: first.planLabel ?? null,
+            isExactBoundary: first.usedPct === 0,
+          };
+
+          state.quotaSnapshots[winKey] = origSnaps.slice(0, prefixEnd);
+          const cutoff = isFinalSeg ? replayCutoffTs : seg.at(-1)!.ts;
+          settleWindowSnapshots(state, winKey, cutoff, makeId, reportsBySource, {
+            allowCycleEndFlush: !isFinalSeg,
+            maxSnapshotTs: cutoff,
+          });
+          prevCycleLast = seg.at(-1)!;
+        }
+        state.quotaSnapshots[winKey] = origSnaps;
+        continue;
+      }
+
+      // Window already has v2 samples: settle any deferred snapshots stuck behind its anchor
+      // up to `replayCutoffTs` without discarding existing v2 samples.
+      if (anchors[winKey]) {
+        settleWindowSnapshots(state, winKey, replayCutoffTs, makeId, reportsBySource, {
+          maxSnapshotTs: replayCutoffTs,
+        });
+      }
+    }
+
+    state.calibrationVersion = CURRENT_CALIBRATION_VERSION;
+    state.updatedAt = Math.max(state.updatedAt, now);
+    return;
+  }
 
   const baselines = (state.agentBaselines ??= {});
   const suspectEventIds = new Set<string>();
@@ -783,16 +1203,19 @@ export function migrateCalibrationState(
     }
   }
 
-  const oldestEventTs = state.recentEvents[0]?.ts ?? Infinity;
   const oldSamples = state.calibrationSamples;
   const oldSnapshots = state.quotaSnapshots;
+  const allSnapshotsByKey = Object.entries(oldSnapshots);
+  const trackingSince = earliestTrackingMs(
+    state,
+    allSnapshotsByKey.map(([, s]) => s),
+  );
 
   state.calibrationSamples = {};
   state.calibrationAnchors = {};
   state.quotaSnapshots = {};
 
   // Pre-seed distinct report IDs across all windows so multi-account checks remain accurate during replay
-  const allSnapshotsByKey = Object.entries(oldSnapshots);
   for (const [winKey, snaps] of allSnapshotsByKey) {
     if (snaps.length > 0) {
       state.quotaSnapshots[winKey] = [snaps[0]!];
@@ -803,30 +1226,9 @@ export function migrateCalibrationState(
 
   for (const [winKey, snaps] of allSnapshotsByKey) {
     if (!snaps.length) continue;
-    const replayable = snaps.filter((s) => Math.max(s.ts, s.fetchedAt) >= oldestEventTs);
 
-    if (replayable.length < 2) {
-      // No replayable snapshot transitions inside `recentEvents` window: keep clean multi-point historical samples
-      const priorValid = (oldSamples[winKey] ?? []).filter(
-        (s) => s.valid && s.deltaPct >= 5 && s.estimatedBudgetUsd > 0,
-      );
-      if (priorValid.length) state.calibrationSamples[winKey] = priorValid;
-      state.quotaSnapshots[winKey] = snaps.slice(-MAX_SNAPSHOTS_PER_WINDOW);
-      const last = snaps.at(-1)!;
-      state.calibrationAnchors[winKey] = {
-        ts: last.ts,
-        usedPct: last.usedPct,
-        resetsAt: last.resetsAt ?? null,
-        planLabel: last.planLabel ?? null,
-        isExactBoundary: last.usedPct === 0,
-      };
-      continue;
-    }
-
-    // Coalesce snapshots cleanly while replaying calibration over transitions covered by recentEvents
+    // Coalesce identical consecutive readings while preserving initial transition timestamps.
     const rebuiltSnaps: QuotaSnapshotRecord[] = [];
-    let anchor: CalibrationAnchorRecord | null = null;
-
     for (const snap of snaps) {
       const prev = rebuiltSnaps.at(-1);
       if (
@@ -842,64 +1244,82 @@ export function migrateCalibrationState(
       } else {
         rebuiltSnaps.push({ ...snap });
       }
-
-      const effTs = Math.max(snap.ts, snap.fetchedAt);
-      if (
-        !anchor ||
-        !sameResetCycle(anchor, snap) ||
-        planLabelChanged(anchor.planLabel, snap.planLabel)
-      ) {
-        anchor = {
-          ts: effTs,
-          usedPct: snap.usedPct,
-          resetsAt: snap.resetsAt ?? null,
-          planLabel: snap.planLabel ?? null,
-          isExactBoundary: snap.usedPct === 0,
-        };
-      } else if (snap.usedPct < anchor.usedPct - 0.001) {
-        anchor = {
-          ts: effTs,
-          usedPct: snap.usedPct,
-          resetsAt: snap.resetsAt ?? anchor.resetsAt ?? null,
-          planLabel: snap.planLabel ?? anchor.planLabel ?? null,
-          isExactBoundary: false,
-        };
-      } else if (snap.usedPct - anchor.usedPct >= MIN_CALIBRATION_DELTA_PCT) {
-        const snapSource = canonicalUsageSource(snap.sourceId);
-        const overlapsSuspectTurn = suspectSourceRanges.some(
-          (r) => r.source === snapSource && effTs >= r.fromTs && anchor!.ts <= r.toTs,
-        );
-        if (anchor.ts >= oldestEventTs && !overlapsSuspectTurn) {
-          emitCalibrationSample(
-            state,
-            winKey,
-            anchor,
-            {
-              ts: effTs,
-              reportId: snap.reportId,
-              sourceId: snap.sourceId,
-              windowId: snap.windowId,
-              planLabel: snap.planLabel ?? null,
-              resetsAt: snap.resetsAt ?? null,
-              usedPct: snap.usedPct,
-            },
-            reportsBySource,
-            makeId,
-            suspectEventIds,
-          );
-        }
-        anchor = {
-          ts: effTs,
-          usedPct: snap.usedPct,
-          resetsAt: snap.resetsAt ?? anchor.resetsAt ?? null,
-          planLabel: snap.planLabel ?? anchor.planLabel ?? null,
-          isExactBoundary: true,
-        };
-      }
     }
 
-    state.quotaSnapshots[winKey] = rebuiltSnaps.slice(-MAX_SNAPSHOTS_PER_WINDOW);
-    if (anchor) state.calibrationAnchors[winKey] = anchor;
+    const boundedSnaps = rebuiltSnaps.slice(-MAX_SNAPSHOTS_PER_WINDOW);
+    state.quotaSnapshots[winKey] = boundedSnaps;
+
+    const skipInterval =
+      suspectSourceRanges.length > 0
+        ? (anchorTs: number, targetTs: number, sourceId: string) => {
+            const snapSource = canonicalUsageSource(sourceId);
+            return suspectSourceRanges.some(
+              (r) => r.source === snapSource && targetTs >= r.fromTs && anchorTs <= r.toTs,
+            );
+          }
+        : undefined;
+
+    // Group snapshots into reset-cycle + plan segments so we can replay each cycle cleanly
+    // (including synthetic cycle starts and straddling-turn coalescing) up to `replayCutoffTs`.
+    let segStart = 0;
+    let prevCycleLast: QuotaSnapshotRecord | undefined;
+
+    while (segStart < boundedSnaps.length) {
+      const first = boundedSnaps[segStart]!;
+      let segEnd = segStart + 1;
+      while (
+        segEnd < boundedSnaps.length &&
+        sameResetCycle(boundedSnaps[segEnd - 1]!, boundedSnaps[segEnd]!) &&
+        !planLabelChanged(first.planLabel, boundedSnaps[segEnd]!.planLabel)
+      ) {
+        segEnd++;
+      }
+
+      const isPlanChangeFromPrev = Boolean(
+        prevCycleLast && planLabelChanged(prevCycleLast.planLabel, first.planLabel),
+      );
+      const isFinalSegment = segEnd >= boundedSnaps.length;
+
+      const synthetic = !isPlanChangeFromPrev
+        ? syntheticCycleStartAnchor(trackingSince, prevCycleLast, first, first.ts)
+        : null;
+
+      state.calibrationAnchors[winKey] = synthetic ?? {
+        ts: first.ts,
+        usedPct: first.usedPct,
+        resetsAt: first.resetsAt ?? null,
+        planLabel: first.planLabel ?? null,
+        isExactBoundary: first.usedPct === 0,
+      };
+
+      // Temporarily expose only snapshots through this segment so `settleWindowSnapshots`
+      // replays this exact cycle (flushing completed cycles, and leaving recent tail snapshots
+      // after `replayCutoffTs` for live `inFlight`-aware settlement upon daemon connect).
+      const segmentSlice = boundedSnaps.slice(0, segEnd);
+      state.quotaSnapshots[winKey] = segmentSlice;
+      const segmentCutoff = isFinalSegment ? replayCutoffTs : boundedSnaps[segEnd - 1]!.ts;
+
+      settleWindowSnapshots(state, winKey, segmentCutoff, makeId, reportsBySource, {
+        allowCycleEndFlush: !isFinalSegment,
+        ignoreEventIds: suspectEventIds.size > 0 ? suspectEventIds : undefined,
+        maxSnapshotTs: segmentCutoff,
+        skipInterval,
+      });
+
+      prevCycleLast = boundedSnaps[segEnd - 1]!;
+      segStart = segEnd;
+    }
+
+    state.quotaSnapshots[winKey] = boundedSnaps;
+
+    // For legacy v1 with no replayable transitions (no hourly or recent history), preserve clean
+    // multi-point historical samples just like v1 -> v2 did.
+    if (prevVersion < 2 && !(state.calibrationSamples[winKey]?.length ?? 0)) {
+      const priorValid = (oldSamples[winKey] ?? []).filter(
+        (s) => s.valid && s.deltaPct >= 5 && s.estimatedBudgetUsd > 0,
+      );
+      if (priorValid.length) state.calibrationSamples[winKey] = priorValid;
+    }
   }
 
   state.calibrationVersion = CURRENT_CALIBRATION_VERSION;
@@ -911,7 +1331,7 @@ export function pruneTelemetryState(state: TelemetryState, now: number) {
   if (state.recentEvents.length) {
     state.recentEvents = state.recentEvents.filter((e) => e.ts >= eventCutoff);
     if (state.recentEvents.length > MAX_RECENT_EVENTS) {
-      state.recentEvents = state.recentEvents.slice(-MAX_RECENT_EVENTS);
+      state.recentEvents = pruneRecentEventsFairly(state.recentEvents, MAX_RECENT_EVENTS);
     }
   }
 
@@ -992,10 +1412,11 @@ function evaluateWindowSamples(
   }
 
   const ratioOf = (s: CalibrationSample) => s.deltaCostUsd / (s.deltaPct / 100);
+  const activeCount = activePriced.length;
   let refMedian = weightedMedian(
-    activePriced.map((s) => ({
+    activePriced.map((s, i) => ({
       value: ratioOf(s),
-      weight: Math.min(20, Math.max(1, s.deltaPct)),
+      weight: 0.5 ** ((activeCount - 1 - i) / 10) * Math.min(20, Math.max(1, s.deltaPct)),
     })),
   );
 
@@ -1084,28 +1505,43 @@ function evaluateWindowSamples(
   };
 }
 
-function aggregateWindowUsage(
+function collectIntervalUsage(
   state: TelemetryState,
   window: { reportId: string; sourceId: string; windowId: string },
   fromMs: number,
   toMs: number,
   reportsBySource: ReadonlyMap<string, ReadonlySet<string>>,
+  options: {
+    inclusiveStart?: boolean;
+    ignoreEventIds?: ReadonlySet<string>;
+  } = {},
 ): {
   totalCostUsd: number;
   totalTokens: number;
+  pricedTokens: number;
   unpricedTokens: number;
+  usedHourlyBackfill: boolean;
   byModel: Map<string, { provider: string; model: string; tokens: number; costUsd: number }>;
 } {
+  const { inclusiveStart = true, ignoreEventIds } = options;
   const byModel = new Map<
     string,
     { provider: string; model: string; tokens: number; costUsd: number }
   >();
   if (toMs <= fromMs) {
-    return { totalCostUsd: 0, totalTokens: 0, unpricedTokens: 0, byModel };
+    return {
+      totalCostUsd: 0,
+      totalTokens: 0,
+      pricedTokens: 0,
+      unpricedTokens: 0,
+      usedHourlyBackfill: false,
+      byModel,
+    };
   }
 
   let totalCostUsd = 0;
   let totalTokens = 0;
+  let pricedTokens = 0;
   let unpricedTokens = 0;
 
   const addModelUsage = (
@@ -1119,6 +1555,7 @@ function aggregateWindowUsage(
     totalCostUsd += costUsd;
     totalTokens += tokens;
     unpricedTokens += unpriced;
+    pricedTokens += Math.max(0, tokens - unpriced);
     const mk = `${provider}::${model}`;
     const agg = byModel.get(mk) ?? { provider, model, tokens: 0, costUsd: 0 };
     agg.tokens += tokens;
@@ -1126,15 +1563,24 @@ function aggregateWindowUsage(
     byModel.set(mk, agg);
   };
 
-  const oldestRecentTs = state.recentEvents[0]?.ts ?? Infinity;
-  const oldestRecentHourStart = Number.isFinite(oldestRecentTs)
-    ? Math.floor(oldestRecentTs / HOUR_MS) * HOUR_MS
+  // Scope eviction detection to this window's canonical provider so fair per-provider retention
+  // never hides evicted history for another provider.
+  const windowSrc = canonicalUsageSource(window.sourceId);
+  let oldestProviderRecentTs = Infinity;
+  for (const ev of state.recentEvents) {
+    if (canonicalUsageSource(ev.provider) === windowSrc && ev.ts < oldestProviderRecentTs) {
+      oldestProviderRecentTs = ev.ts;
+    }
+  }
+  const oldestRecentHourStart = Number.isFinite(oldestProviderRecentTs)
+    ? Math.floor(oldestProviderRecentTs / HOUR_MS) * HOUR_MS
     : Infinity;
-  const distinctForSource = reportsBySource.get(canonicalUsageSource(window.sourceId));
+  const distinctForSource = reportsBySource.get(windowSrc);
   const singleAccount = !distinctForSource || distinctForSource.size <= 1;
   let hasEvictedHourlyHistory = false;
-  if (singleAccount && oldestRecentTs > fromMs) {
+  if (singleAccount && oldestProviderRecentTs > fromMs) {
     for (const bucket of Object.values(state.hourlyBuckets)) {
+      if (canonicalUsageSource(bucket.provider) !== windowSrc) continue;
       const hourStart = parseUtcHourKey(bucket.key);
       if (hourStart > 0 && hourStart < oldestRecentHourStart && hourStart + HOUR_MS > fromMs) {
         hasEvictedHourlyHistory = true;
@@ -1152,6 +1598,7 @@ function aggregateWindowUsage(
       )
     : fromMs;
 
+  let usedHourlyBackfill = false;
   if (hasEvictedHourlyHistory && stitchHourMs > fromMs) {
     for (const bucket of Object.values(state.hourlyBuckets)) {
       const hourStart = parseUtcHourKey(bucket.key);
@@ -1163,6 +1610,7 @@ function aggregateWindowUsage(
       const overlap = Math.min(hourEnd, stitchHourMs) - Math.max(hourStart, fromMs);
       const frac = Math.min(1, Math.max(0, overlap / HOUR_MS));
       if (frac <= 0) continue;
+      usedHourlyBackfill = true;
       const bTokens = bucket.uncachedInputTokens + bucket.cachedInputTokens + bucket.outputTokens;
       addModelUsage(
         bucket.provider,
@@ -1175,13 +1623,15 @@ function aggregateWindowUsage(
   }
 
   const eventFloorMs = hasEvictedHourlyHistory ? stitchHourMs : fromMs;
+  // At a stitch boundary `stitchHourMs` (exact UTC hour start), events with `ts === stitchHourMs`
+  // belong to the new UTC hour (not the `< stitchHourMs` hourly buckets), so always include `>=`.
+  const floorInclusive = hasEvictedHourlyHistory ? true : inclusiveStart;
   for (const ev of state.recentEvents) {
-    // At the stitch boundary `stitchHourMs` (an exact UTC hour start), events with `ts === stitchHourMs`
-    // belong to the new UTC hour (not the `< stitchHourMs` hourly buckets), so include `>= eventFloorMs`.
+    if (ignoreEventIds?.has(ev.id)) continue;
     const frac =
       ev.startedAt !== undefined && ev.startedAt < ev.ts
         ? eventContributionInWindow(ev, eventFloorMs, toMs)
-        : ev.ts >= eventFloorMs && ev.ts <= toMs
+        : (floorInclusive ? ev.ts >= eventFloorMs : ev.ts > eventFloorMs) && ev.ts <= toMs
           ? 1
           : 0;
     if (frac <= 0) continue;
@@ -1202,9 +1652,23 @@ function aggregateWindowUsage(
   return {
     totalCostUsd: roundUsd(totalCostUsd),
     totalTokens,
+    pricedTokens,
     unpricedTokens,
+    usedHourlyBackfill,
     byModel,
   };
+}
+
+function aggregateWindowUsage(
+  state: TelemetryState,
+  window: { reportId: string; sourceId: string; windowId: string },
+  fromMs: number,
+  toMs: number,
+  reportsBySource: ReadonlyMap<string, ReadonlySet<string>>,
+) {
+  return collectIntervalUsage(state, window, fromMs, toMs, reportsBySource, {
+    inclusiveStart: true,
+  });
 }
 
 function extractCycleSnapshots(
@@ -1260,7 +1724,11 @@ function interpolateCyclePctAt(
   return cycleSnaps[cycleSnaps.length - 1]!.usedPct;
 }
 
-export function buildQuotaCards(state: TelemetryState, now: number): CalibratedWindowCard[] {
+export function buildQuotaCards(
+  state: TelemetryState,
+  now: number,
+  options: QuotaCalibrationOptions = {},
+): CalibratedWindowCard[] {
   const cards: CalibratedWindowCard[] = [];
   const reportsBySource = countDistinctReportsBySource(state);
 
@@ -1270,8 +1738,58 @@ export function buildQuotaCards(state: TelemetryState, now: number): CalibratedW
 
     const samples = state.calibrationSamples[winKey] ?? [];
     const evalResult = evaluateWindowSamples(samples, latest.planLabel);
-    const { estimatedBudgetUsd, confidence, inlierCount, rejectedExternalCount, lastCalibratedAt } =
+    let { estimatedBudgetUsd, confidence, inlierCount, rejectedExternalCount, lastCalibratedAt } =
       evalResult;
+
+    // Cold-start provisional estimate for high-precision fractional quota windows (e.g. Antigravity)
+    // when no committed >= 1% calibration sample exists yet, using the latest unblocked in-cycle
+    // snapshot with >= 0.25% delta and exact local usage.
+    if (estimatedBudgetUsd === null) {
+      const anchor = state.calibrationAnchors?.[winKey];
+      if (
+        anchor &&
+        sameResetCycle(anchor, latest) &&
+        !planLabelChanged(anchor.planLabel, latest.planLabel)
+      ) {
+        const pending = collectPendingCycleSnapshots(snaps, anchor);
+        let latestUnblocked: QuotaSnapshotRecord | null = null;
+        for (const snap of pending) {
+          if (hasMatchingInFlightTurn(snap, snap.ts, options.inFlight, reportsBySource)) {
+            break;
+          }
+          latestUnblocked = snap;
+        }
+        if (
+          latestUnblocked &&
+          isFractionalPair(anchor.usedPct, latestUnblocked.usedPct) &&
+          latestUnblocked.usedPct - anchor.usedPct >= MIN_FRACTIONAL_PROVISIONAL_DELTA_PCT
+        ) {
+          const deltaPct = latestUnblocked.usedPct - anchor.usedPct;
+          const provisional = collectIntervalUsage(
+            state,
+            latestUnblocked,
+            anchor.ts,
+            latestUnblocked.ts,
+            reportsBySource,
+            { inclusiveStart: false },
+          );
+          const totalProvTokens = provisional.pricedTokens + provisional.unpricedTokens;
+          const mostlyPriced =
+            provisional.unpricedTokens === 0 ||
+            (totalProvTokens > 0 && provisional.unpricedTokens / totalProvTokens <= 0.05);
+          if (
+            !provisional.usedHourlyBackfill &&
+            provisional.totalCostUsd > 0.0001 &&
+            mostlyPriced
+          ) {
+            estimatedBudgetUsd = roundUsd(provisional.totalCostUsd / (deltaPct / 100));
+            confidence = 'low';
+            inlierCount = 1;
+            lastCalibratedAt = latestUnblocked.ts;
+          }
+        }
+      }
+    }
 
     const inferredDurationMs =
       (latest.durationSeconds ?? inferWindowDurationSeconds(latest.windowId, latest.windowLabel)) *
@@ -1664,6 +2182,7 @@ export function buildUsageDashboard(
     tzOffsetMinutes?: number;
   },
   now: number,
+  options: QuotaCalibrationOptions = {},
 ): UsageDashboardOutput {
   const offset = Math.max(-24, Math.min(0, Math.trunc(query.offset ?? 0)));
   const tzOffsetMinutes = Math.max(-840, Math.min(840, Math.trunc(query.tzOffsetMinutes ?? 0)));
@@ -1870,7 +2389,7 @@ export function buildUsageDashboard(
 
   const allInput = totalUncached + totalCached;
   const filterSource = filterProvider ? canonicalUsageSource(filterProvider) : '';
-  const quotas = buildQuotaCards(state, now).filter(
+  const quotas = buildQuotaCards(state, now, options).filter(
     (q) => !filterSource || canonicalUsageSource(q.sourceId) === filterSource,
   );
 
@@ -1911,11 +2430,13 @@ export function buildUsageSummary(
   connected: boolean,
   now: number,
   tzOffsetMinutes = 0,
+  options: QuotaCalibrationOptions = {},
 ): UsageSummaryOutput {
   const dash = buildUsageDashboard(
     state,
     { connected, period: 'day', offset: 0, tzOffsetMinutes },
     now,
+    options,
   );
   let maxQuotaUsedPct: number | null = null;
   for (const q of dash.quotas) {

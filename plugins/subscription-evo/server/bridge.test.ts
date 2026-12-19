@@ -611,3 +611,83 @@ test('a newly fetched but previously measured quota report cannot unlock continu
   entry.report.observedAt = 'invalid';
   assert.ok(Number.isNaN((await bridge.usage('a'))[0].fetchedAt));
 });
+
+test('observeAgents subscribes to status.usage_report_changed and forwards manual quota updates immediately', async (t) => {
+  const home = await temporaryHome(t);
+  const mock = clientFactory();
+  (mock.features as Record<string, boolean>).usageReportUpdates = true;
+  let subscribedEvents: string[] = [];
+  let rawHandler: ((msg: unknown) => void) | null = null;
+  let usageReleased = 0;
+  let ready!: () => void;
+  const attached = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+
+  const factory: typeof createHostClient = (endpoint, options) => {
+    const client = mock.factory(endpoint, options);
+    client.subscribeConnectionStatus = () => () => {};
+    client.observeAgents = () =>
+      ({
+        subscribe() {
+          ready();
+          return () => {};
+        },
+        async release() {},
+      }) as unknown as ReturnType<DaemonClient['observeAgents']>;
+    client.observeEvents = ((events: string[]) => {
+      subscribedEvents = events;
+      return {
+        subscribe() {
+          return () => {};
+        },
+        async release() {
+          usageReleased++;
+        },
+      };
+    }) as unknown as DaemonClient['observeEvents'];
+    client.subscribeRawMessages = ((handler: (msg: unknown) => void) => {
+      rawHandler = handler;
+      return () => {
+        rawHandler = null;
+      };
+    }) as unknown as DaemonClient['subscribeRawMessages'];
+    return client;
+  };
+
+  const bridge = await LocalBridge.open(home, 'simulation', factory);
+  const received: UsageReportEntry[] = [];
+  bridge.setUsageSink((entries) => {
+    received.push(...entries);
+  });
+  const stop = bridge.observeAgents({ onSnapshot() {}, onUpsert() {}, onRemove() {} });
+  await attached;
+
+  assert.deepEqual(subscribedEvents, ['status.usage_report_changed']);
+  assert.ok(rawHandler);
+
+  const pushedReport: UsageReportEntry = {
+    id: 'antigravity:acct',
+    account: {},
+    sourceId: 'antigravity',
+    sourceLabel: 'Antigravity',
+    refresh: 'manual',
+    fetchedAt: '2026-12-19T20:00:00Z',
+    report: {
+      status: 'available',
+      windows: [{ id: 'gemini-5h', label: 'Gemini · 5h', usedPct: 12.5, remainingPct: 87.5 }],
+    },
+  };
+  (rawHandler as (msg: unknown) => void)({
+    type: 'status',
+    payload: { status: 'usage_report_changed', report: pushedReport },
+  });
+
+  assert.equal(received.length, 1);
+  assert.equal(received[0]!.id, 'antigravity:acct');
+
+  stop();
+  assert.equal(rawHandler, null);
+  assert.equal(usageReleased, 1);
+  await bridge.close();
+});

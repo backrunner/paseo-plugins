@@ -5,6 +5,7 @@ import {
   buildQuotaCards,
   buildUsageDashboard,
   buildUsageSummary,
+  hasSettleableCalibrations,
   recordQuotaSnapshots,
   settleDeferredCalibrations,
   type IncomingQuotaWindow,
@@ -180,6 +181,7 @@ export class TelemetryCollector {
   private quotaTimer: ReturnType<typeof setInterval> | null = null;
   private initialQuotaTimer: ReturnType<typeof setTimeout> | null = null;
   private lastQuotaPollAt = 0;
+  private quotaPollInFlight: Promise<void> | null = null;
   private stopped = false;
 
   constructor(
@@ -198,6 +200,9 @@ export class TelemetryCollector {
             // Seed existing agents on connect/reconnect without fabricating usage spikes.
             this.observeAgent(agent, { seedOnly: !this.liveSeeded.has(agent.id) });
           }
+          // Now that live in-flight turns are known across all active agents, settle any
+          // previously deferred or migrated quota snapshots whose blocking turns have finished.
+          this.settleInFlightCalibrations();
         },
         onUpsert: (agent) => {
           this.observeAgent(agent, { seedOnly: false });
@@ -205,7 +210,9 @@ export class TelemetryCollector {
         onRemove: (agentId) => {
           this.trackers.delete(agentId);
           this.liveSeeded.delete(agentId);
-          this.turnStartTimes.delete(agentId);
+          if (this.turnStartTimes.delete(agentId)) {
+            this.settleInFlightCalibrations();
+          }
         },
       });
     }
@@ -291,22 +298,22 @@ export class TelemetryCollector {
   private settleInFlightCalibrations(): void {
     if (this.stopped) return;
     const inFlight = this.currentInFlightScopes();
+    if (!hasSettleableCalibrations(this.store.state, { inFlight })) return;
     const now = this.now();
-    const anchors = this.store.state.calibrationAnchors;
-    if (!anchors || !Object.keys(anchors).length) return;
-    // Only touch store when at least one deferred anchor actually has pending deltaPct >= 1%
-    let hasCandidate = false;
-    for (const [key, anchor] of Object.entries(anchors)) {
-      const latest = this.store.state.quotaSnapshots[key]?.at(-1);
-      if (latest && latest.usedPct - anchor.usedPct >= 1.0) {
-        hasCandidate = true;
-        break;
-      }
-    }
-    if (!hasCandidate) return;
     this.store.mutate((state) => {
       settleDeferredCalibrations(state, now, this.makeId, { inFlight });
     });
+  }
+
+  /**
+   * Called from `agent.close.after` / `agent.archive.after` hooks so a closed or archived
+   * agent never leaves a stale in-flight turn blocking quota calibration settlement.
+   */
+  onAgentInactive(agentId: string): void {
+    if (this.stopped) return;
+    if (this.turnStartTimes.delete(agentId)) {
+      this.settleInFlightCalibrations();
+    }
   }
 
   /**
@@ -382,13 +389,55 @@ export class TelemetryCollector {
 
   async pollCachedQuota(): Promise<void> {
     if (this.stopped || typeof this.bridge.cachedUsageList !== 'function') return;
+    if (this.quotaPollInFlight) return this.quotaPollInFlight;
     this.lastQuotaPollAt = this.now();
+    this.quotaPollInFlight = (async () => {
+      try {
+        const entries = await this.bridge.cachedUsageList!();
+        await this.resolveMultiAccountAgentBindings(entries);
+        this.ingestUsageReports(entries);
+      } catch {
+        // Never fail or spam retries on cached quota read failure.
+      } finally {
+        this.quotaPollInFlight = null;
+      }
+    })();
+    return this.quotaPollInFlight;
+  }
+
+  /**
+   * Gently syncs Paseo's in-memory quota cache (`forceRefresh: false`, zero upstream requests)
+   * when opening or refreshing the usage dashboard so manual quota refreshes appear immediately.
+   */
+  async syncCachedQuota(minIntervalMs = 5_000, timeoutMs = 2_000): Promise<void> {
+    if (this.stopped || typeof this.bridge.cachedUsageList !== 'function') return;
+    if (this.now() - this.lastQuotaPollAt < minIntervalMs && !this.quotaPollInFlight) {
+      this.settleInFlightCalibrations();
+      return;
+    }
+    const task = (async () => {
+      if (this.quotaPollInFlight) {
+        await this.quotaPollInFlight;
+        if (this.stopped) return;
+        if (this.now() - this.lastQuotaPollAt < minIntervalMs) return;
+      }
+      await this.pollCachedQuota();
+    })();
+    if (timeoutMs <= 0) {
+      await task;
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      const entries = await this.bridge.cachedUsageList();
-      await this.resolveMultiAccountAgentBindings(entries);
-      this.ingestUsageReports(entries);
-    } catch {
-      // Never fail or spam retries on cached quota read failure.
+      await Promise.race([
+        task,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -493,7 +542,9 @@ export class TelemetryCollector {
           agent.status !== 'running' &&
           agent.status !== 'initializing')
       ) {
-        this.turnStartTimes.delete(agent.id);
+        if (this.turnStartTimes.delete(agent.id) && !options.seedOnly) {
+          this.settleInFlightCalibrations();
+        }
       }
       if (!existing) {
         // If seeded on startup with an existing persisted session ID but unloaded `lastUsage`,
@@ -543,6 +594,15 @@ export class TelemetryCollector {
     const norm = normalizeUsageTokens(provider, raw);
 
     if (options.seedOnly) {
+      if (
+        !isStepProvider &&
+        !agent.activeTurn &&
+        agent.status &&
+        agent.status !== 'running' &&
+        agent.status !== 'initializing'
+      ) {
+        this.turnStartTimes.delete(agent.id);
+      }
       const sessionChanged = Boolean(
         existing?.sessionId && sessionId && existing.sessionId !== sessionId,
       );
@@ -886,11 +946,15 @@ export class TelemetryCollector {
       tzOffsetMinutes?: number;
     },
   ): UsageDashboardOutput {
-    return buildUsageDashboard(this.store.state, { connected, ...query }, this.now());
+    return buildUsageDashboard(this.store.state, { connected, ...query }, this.now(), {
+      inFlight: this.currentInFlightScopes(),
+    });
   }
 
   summary(connected: boolean, tzOffsetMinutes = 0): UsageSummaryOutput {
-    return buildUsageSummary(this.store.state, connected, this.now(), tzOffsetMinutes);
+    return buildUsageSummary(this.store.state, connected, this.now(), tzOffsetMinutes, {
+      inFlight: this.currentInFlightScopes(),
+    });
   }
 
   async savePricing(rules: ModelPriceRule[]): Promise<ModelPriceRule[]> {

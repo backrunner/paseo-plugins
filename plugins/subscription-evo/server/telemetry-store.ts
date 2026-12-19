@@ -1,7 +1,12 @@
 import { mkdir, readFile, open, rename, unlink, lstat, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { migrateCalibrationState, pruneTelemetryState } from '../shared/calibration';
+import {
+  MAX_INFLIGHT_HOLD_MS,
+  migrateCalibrationState,
+  pruneRecentEventsFairly,
+  pruneTelemetryState,
+} from '../shared/calibration';
 import {
   CURRENT_CALIBRATION_VERSION,
   freshTelemetryState,
@@ -36,9 +41,18 @@ export class TelemetryStore {
         const parsed = TelemetryState.safeParse(raw);
         if (parsed.success) {
           this.state = parsed.data;
-          const needsMigration = this.state.calibrationVersion !== CURRENT_CALIBRATION_VERSION;
+          const prevVersion = this.state.calibrationVersion ?? 1;
+          const needsMigration = prevVersion !== CURRENT_CALIBRATION_VERSION;
           if (needsMigration) {
-            migrateCalibrationState(this.state, this.now(), randomUUID);
+            // For v2 -> v3 upgrades, keep snapshots within the last MAX_INFLIGHT_HOLD_MS
+            // unsettled during offline open() so TelemetryCollector can settle them with exact
+            // live in-flight turn knowledge as soon as observeAgents connects.
+            migrateCalibrationState(
+              this.state,
+              this.now(),
+              randomUUID,
+              prevVersion === 2 ? { replayCutoffTs: this.now() - MAX_INFLIGHT_HOLD_MS } : undefined,
+            );
             this.dirty = true;
           }
           pruneTelemetryState(this.state, this.now());
@@ -143,7 +157,7 @@ export class TelemetryStore {
     let serialized = JSON.stringify(this.state);
     if (Buffer.byteLength(serialized) > MAX_TELEMETRY_BYTES) {
       // Emergency trim of fine-grained events while preserving daily/hourly aggregates
-      this.state.recentEvents = this.state.recentEvents.slice(-1500);
+      this.state.recentEvents = pruneRecentEventsFairly(this.state.recentEvents, 1500);
       for (const key of Object.keys(this.state.quotaSnapshots)) {
         this.state.quotaSnapshots[key] = this.state.quotaSnapshots[key]!.slice(-40);
       }

@@ -58,7 +58,7 @@ export const QuotaSnapshotRecord = z.object({
 });
 export type QuotaSnapshotRecord = z.infer<typeof QuotaSnapshotRecord>;
 
-export const CURRENT_CALIBRATION_VERSION = 2;
+export const CURRENT_CALIBRATION_VERSION = 3;
 
 export const CalibrationSample = z.object({
   id: z.string().min(1),
@@ -84,6 +84,7 @@ export const CalibrationAnchorRecord = z.object({
   resetsAt: z.string().nullable().optional(),
   planLabel: z.string().nullable().optional(),
   isExactBoundary: z.boolean(),
+  isSyntheticCycleStart: z.boolean().optional(),
 });
 export type CalibrationAnchorRecord = z.infer<typeof CalibrationAnchorRecord>;
 

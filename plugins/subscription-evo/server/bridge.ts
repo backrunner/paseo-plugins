@@ -372,8 +372,11 @@ export class LocalBridge implements Bridge, LaunchBridge {
   observeAgents(handlers: AgentObservationHandlers): () => void {
     let active = true;
     let unsub: (() => void) | null = null;
+    let unsubUsage: (() => void) | null = null;
+    let unsubRawUsage: (() => void) | null = null;
     let stopStatus: (() => void) | null = null;
     let releaseSub: (() => Promise<void>) | null = null;
+    let releaseUsageSub: (() => Promise<void>) | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let retryAttempt = 0;
 
@@ -382,9 +385,16 @@ export class LocalBridge implements Bridge, LaunchBridge {
       stopStatus = null;
       unsub?.();
       unsub = null;
+      unsubUsage?.();
+      unsubUsage = null;
+      unsubRawUsage?.();
+      unsubRawUsage = null;
       const r = releaseSub;
       releaseSub = null;
       if (r) void r().catch(() => {});
+      const ru = releaseUsageSub;
+      releaseUsageSub = null;
+      if (ru) void ru().catch(() => {});
     };
 
     const scheduleReconnect = () => {
@@ -430,6 +440,33 @@ export class LocalBridge implements Bridge, LaunchBridge {
           },
           error: scheduleReconnect,
         });
+        if (
+          client.getLastServerInfoMessage()?.features?.usageReportUpdates === true &&
+          typeof client.observeEvents === 'function' &&
+          typeof client.subscribeRawMessages === 'function'
+        ) {
+          const usageSub = client.observeEvents(['status.usage_report_changed']);
+          releaseUsageSub = () => usageSub.release?.() ?? Promise.resolve();
+          unsubUsage = usageSub.subscribe({
+            snapshot: () => {},
+            update: () => {},
+            error: () => {},
+          });
+          unsubRawUsage = client.subscribeRawMessages((message) => {
+            if (!active || this.stopped || message.type !== 'status') return;
+            const payload = message.payload;
+            if (
+              payload &&
+              typeof payload === 'object' &&
+              'status' in payload &&
+              payload.status === 'usage_report_changed' &&
+              'report' in payload &&
+              payload.report
+            ) {
+              this.usageSink?.([payload.report as UsageReportEntry]);
+            }
+          });
+        }
       } catch {
         scheduleReconnect();
       }

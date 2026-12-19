@@ -6,10 +6,12 @@ import {
   buildUsageDashboard,
   matchesWindowScope,
   migrateCalibrationState,
+  pruneTelemetryState,
   recordQuotaSnapshots,
+  settleDeferredCalibrations,
 } from './calibration';
 import { estimateUsageCost, normalizeUsageTokens } from './pricing';
-import { freshTelemetryState } from './usage-model';
+import { CURRENT_CALIBRATION_VERSION, freshTelemetryState } from './usage-model';
 
 test('token normalization handles inclusive Codex inputs vs exclusive Claude/Antigravity inputs', () => {
   const codex = normalizeUsageTokens('codex', {
@@ -902,6 +904,384 @@ test('plan upgrades reset tier scoping and v1 -> v2 migration heals poisoned cal
     },
   ];
   migrateCalibrationState(state, upgradeTs + 10 * 60_000, makeId);
-  assert.equal(state.calibrationVersion, 2);
+  assert.equal(state.calibrationVersion, CURRENT_CALIBRATION_VERSION);
   assert.equal(buildQuotaCards(state, upgradeTs + 10 * 60_000)[0]!.estimatedBudgetUsd, 240);
+});
+
+test('manual-refresh sparse 5h cycles calibrate from cycle start without fabricating cold-start or idle rejects', () => {
+  const day1 = Date.UTC(2026, 11, 14, 18, 0, 0);
+  const state = freshTelemetryState(day1);
+  let seq = 0;
+  const makeId = () => `sp-${++seq}`;
+
+  // Cold start: first-ever snapshot mid-cycle (24% already used before Paseo tracked anything) -> NO sample
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'antigravity:acct',
+        sourceId: 'antigravity',
+        sourceLabel: 'Antigravity',
+        fetchedAt: day1,
+        windowId: 'gemini-5h',
+        windowLabel: 'Gemini · 5h',
+        durationSeconds: 18_000,
+        usedPct: 24.161,
+        remainingPct: 75.839,
+        resetsAt: new Date(day1 + 2 * 60_000).toISOString(),
+      },
+    ],
+    day1,
+    makeId,
+  );
+  assert.equal(buildQuotaCards(state, day1)[0]!.estimatedBudgetUsd, null);
+  assert.equal(buildQuotaCards(state, day1)[0]!.rejectedExternalCount, 0);
+
+  // Cycle 2 (next day): user only used Antigravity externally ($0 local spend) -> NO false external reject
+  const day2Start = day1 + 20 * 3_600_000;
+  const day2Snap = day2Start + 3_600_000;
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'antigravity:acct',
+        sourceId: 'antigravity',
+        sourceLabel: 'Antigravity',
+        fetchedAt: day2Snap,
+        windowId: 'gemini-5h',
+        windowLabel: 'Gemini · 5h',
+        durationSeconds: 18_000,
+        usedPct: 5.5,
+        remainingPct: 94.5,
+        resetsAt: new Date(day2Start + 5 * 3_600_000).toISOString(),
+      },
+    ],
+    day2Snap,
+    makeId,
+  );
+  assert.equal(buildQuotaCards(state, day2Snap)[0]!.estimatedBudgetUsd, null);
+  assert.equal(buildQuotaCards(state, day2Snap)[0]!.rejectedExternalCount, 0);
+
+  // Cycle 3 & Cycle 4: 1 manual refresh per 5h cycle with local spend ($21 -> 6%, $28 -> 8% => $350 budget)
+  for (const [offsetHours, cost, pct] of [
+    [30, 21, 6.0],
+    [40, 28, 8.0],
+  ] as const) {
+    const cycleStart = day1 + offsetHours * 3_600_000;
+    const snapTs = cycleStart + 90 * 60_000;
+    appendUsageEvent(state, {
+      id: makeId(),
+      ts: cycleStart + 60 * 60_000,
+      startedAt: cycleStart + 10 * 60_000,
+      agentId: 'ag-1',
+      provider: 'antigravity',
+      model: 'gemini-4-neon',
+      uncachedInputTokens: 500_000,
+      cachedInputTokens: 10_000_000,
+      outputTokens: 100_000,
+      costUsd: cost,
+      costSource: 'estimated',
+      mode: 'delta',
+    });
+    recordQuotaSnapshots(
+      state,
+      [
+        {
+          reportId: 'antigravity:acct',
+          sourceId: 'antigravity',
+          sourceLabel: 'Antigravity',
+          fetchedAt: snapTs,
+          windowId: 'gemini-5h',
+          windowLabel: 'Gemini · 5h',
+          durationSeconds: 18_000,
+          usedPct: pct,
+          remainingPct: 100 - pct,
+          resetsAt: new Date(cycleStart + 5 * 3_600_000).toISOString(),
+        },
+      ],
+      snapTs,
+      makeId,
+    );
+  }
+
+  const [card] = buildQuotaCards(state, day1 + 42 * 3_600_000);
+  assert.ok(card);
+  assert.equal(card.sampleCount, 2);
+  assert.equal(card.estimatedBudgetUsd, 350);
+  assert.equal(card.rejectedExternalCount, 0);
+});
+
+test('deferred manual refreshes settle >5m later despite newer in-flight turns and coalesce straddling turns', () => {
+  const base = Date.UTC(2026, 11, 19, 18, 0, 0);
+  const resetsAt = new Date(base + 5 * 3_600_000).toISOString();
+  const state = freshTelemetryState(base);
+  let seq = 0;
+  const makeId = () => `df-${++seq}`;
+
+  const pushSnap = (
+    ts: number,
+    usedPct: number,
+    inFlight: { provider: string; model: string; sinceTs: number }[],
+  ) =>
+    recordQuotaSnapshots(
+      state,
+      [
+        {
+          reportId: 'antigravity:acct',
+          sourceId: 'antigravity',
+          sourceLabel: 'Antigravity',
+          fetchedAt: ts,
+          windowId: 'gemini-5h',
+          windowLabel: 'Gemini · 5h',
+          durationSeconds: 18_000,
+          usedPct,
+          remainingPct: 100 - usedPct,
+          resetsAt,
+        },
+      ],
+      ts,
+      makeId,
+      { inFlight },
+    );
+
+  // Initial anchor at 0%
+  pushSnap(base, 0, []);
+
+  // Long turn A runs 18:05 -> 19:15 ($14), shorter turn B runs 18:10 -> 18:40 ($14)
+  const turnA = { provider: 'antigravity', model: 'gemini-4-carbon', sinceTs: base + 5 * 60_000 };
+  appendUsageEvent(state, {
+    id: makeId(),
+    startedAt: base + 10 * 60_000,
+    ts: base + 40 * 60_000,
+    agentId: 'ag-b',
+    provider: 'antigravity',
+    model: 'gemini-4-neon',
+    uncachedInputTokens: 400_000,
+    cachedInputTokens: 8_000_000,
+    outputTokens: 80_000,
+    costUsd: 14,
+    costSource: 'estimated',
+    mode: 'delta',
+  });
+
+  // Two manual refreshes while turn A is still in-flight (18:50 and 19:05)
+  pushSnap(base + 50 * 60_000, 6.0, [turnA]);
+  pushSnap(base + 65 * 60_000, 7.5, [turnA]);
+  assert.equal(state.calibrationSamples['antigravity:acct::gemini-5h']?.length ?? 0, 0);
+
+  // At 19:10, a brand-new turn C starts (AFTER 19:05!). At 19:15 (10 min > 5 min after 19:05!), turn A ends.
+  const turnC = { provider: 'antigravity', model: 'gemini-4-neon', sinceTs: base + 70 * 60_000 };
+  appendUsageEvent(state, {
+    id: makeId(),
+    startedAt: base + 5 * 60_000,
+    ts: base + 75 * 60_000,
+    agentId: 'ag-a',
+    provider: 'antigravity',
+    model: 'gemini-4-carbon',
+    uncachedInputTokens: 400_000,
+    cachedInputTokens: 8_000_000,
+    outputTokens: 80_000,
+    costUsd: 14,
+    costSource: 'estimated',
+    mode: 'delta',
+  });
+
+  // Manual refresh #3 at 19:20 while turn C is running -> 19:20 is blocked by turn C,
+  // but 19:05 is NOT blocked by turn C and settles cleanly (coalescing straddled 18:50 into 19:05)!
+  pushSnap(base + 80 * 60_000, 8.2, [turnC]);
+  const samples = state.calibrationSamples['antigravity:acct::gemini-5h'] ?? [];
+  assert.equal(samples.length, 1);
+  assert.equal(samples[0]!.ts, base + 65 * 60_000);
+  assert.equal(samples[0]!.deltaPct, 7.5);
+  // Turn B ($14) + 60/70 of Turn A ($12) = $26 across 7.5% => ~$346.67
+  assert.ok(samples[0]!.estimatedBudgetUsd > 340 && samples[0]!.estimatedBudgetUsd < 355);
+
+  // When turn C ends at 19:35 (15m after 19:20) and another refresh arrives, settlement continues smoothly
+  const settled = settleDeferredCalibrations(state, base + 95 * 60_000, makeId, { inFlight: [] });
+  assert.equal(settled, 0); // 8.2 - 7.5 = 0.7 < 1.0, waits for next refresh or cycle end
+});
+
+test('fractional manual refreshes provide cold-start provisional estimate and end-of-cycle flush', () => {
+  const base = Date.UTC(2026, 11, 19, 10, 0, 0);
+  const resets1 = new Date(base + 5 * 3_600_000).toISOString();
+  const state = freshTelemetryState(base);
+  let seq = 0;
+  const makeId = () => `fr-${++seq}`;
+
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'antigravity:acct',
+        sourceId: 'antigravity',
+        sourceLabel: 'Antigravity',
+        fetchedAt: base,
+        windowId: 'gemini-5h',
+        windowLabel: 'Gemini · 5h',
+        durationSeconds: 18_000,
+        usedPct: 10.0,
+        remainingPct: 90.0,
+        resetsAt: resets1,
+      },
+    ],
+    base,
+    makeId,
+  );
+
+  // Spend $2.59 -> +0.740% (< 1.0% committed threshold, >= 0.25% provisional threshold)
+  appendUsageEvent(state, {
+    id: makeId(),
+    startedAt: base + 5 * 60_000,
+    ts: base + 10 * 60_000,
+    agentId: 'ag-1',
+    provider: 'antigravity',
+    model: 'gemini-4-neon',
+    uncachedInputTokens: 100_000,
+    cachedInputTokens: 2_000_000,
+    outputTokens: 20_000,
+    costUsd: 2.59,
+    costSource: 'estimated',
+    mode: 'delta',
+  });
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'antigravity:acct',
+        sourceId: 'antigravity',
+        sourceLabel: 'Antigravity',
+        fetchedAt: base + 15 * 60_000,
+        windowId: 'gemini-5h',
+        windowLabel: 'Gemini · 5h',
+        durationSeconds: 18_000,
+        usedPct: 10.74,
+        remainingPct: 89.26,
+        resetsAt: resets1,
+      },
+    ],
+    base + 15 * 60_000,
+    makeId,
+  );
+
+  // No committed sample yet (avoids fragmenting single ticks), but provisional estimate is immediately shown!
+  assert.equal(state.calibrationSamples['antigravity:acct::gemini-5h']?.length ?? 0, 0);
+  const [provisionalCard] = buildQuotaCards(state, base + 15 * 60_000);
+  assert.ok(provisionalCard);
+  assert.equal(provisionalCard.estimatedBudgetUsd, 350);
+  assert.equal(provisionalCard.confidence, 'low');
+  assert.equal(provisionalCard.sampleCount, 1);
+
+  // When a new 5h cycle arrives later, the finished cycle's 0.74% fractional delta flushes as a real sample
+  const cycle2 = base + 6 * 3_600_000;
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'antigravity:acct',
+        sourceId: 'antigravity',
+        sourceLabel: 'Antigravity',
+        fetchedAt: cycle2,
+        windowId: 'gemini-5h',
+        windowLabel: 'Gemini · 5h',
+        durationSeconds: 18_000,
+        usedPct: 0,
+        remainingPct: 100,
+        resetsAt: new Date(cycle2 + 5 * 3_600_000).toISOString(),
+      },
+    ],
+    cycle2,
+    makeId,
+  );
+  const committed = state.calibrationSamples['antigravity:acct::gemini-5h'] ?? [];
+  assert.equal(committed.length, 1);
+  assert.equal(committed[0]!.estimatedBudgetUsd, 350);
+});
+
+test('fair per-provider pruning prevents Codex steps from evicting Antigravity events and resists resetsAt drift', () => {
+  const base = Date.UTC(2026, 11, 15, 0, 0, 0);
+  const state = freshTelemetryState(base);
+
+  // Add 10 Antigravity events on Day 1
+  for (let i = 0; i < 10; i++) {
+    appendUsageEvent(state, {
+      id: `ag-${i}`,
+      ts: base + i * 60_000,
+      agentId: 'ag-1',
+      provider: 'antigravity',
+      model: 'gemini-4-neon',
+      uncachedInputTokens: 10_000,
+      cachedInputTokens: 100_000,
+      outputTokens: 1_000,
+      costUsd: 1,
+      costSource: 'estimated',
+      mode: 'delta',
+    });
+  }
+  // Flood with 6500 Codex step events on Day 2
+  const day2 = base + 86_400_000;
+  for (let i = 0; i < 6500; i++) {
+    appendUsageEvent(state, {
+      id: `cx-${i}`,
+      ts: day2 + i * 1000,
+      agentId: 'cx-1',
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      uncachedInputTokens: 1000,
+      cachedInputTokens: 5000,
+      outputTokens: 100,
+      costUsd: 0.01,
+      costSource: 'estimated',
+      mode: 'step',
+    });
+  }
+
+  pruneTelemetryState(state, day2 + 7_000_000);
+  assert.equal(state.recentEvents.length, 6000);
+  const keptAgy = state.recentEvents.filter((e) => e.provider === 'antigravity');
+  assert.equal(keptAgy.length, 10);
+
+  // Verify 5-minute resetsAt jitter mid-cycle never fabricates a fake cycle reset or 0% anchor
+  let seq = 0;
+  const makeId = () => `jr-${++seq}`;
+  const resetA = new Date(day2 + 5 * 86_400_000).toISOString();
+  const resetJitter = new Date(day2 + 5 * 86_400_000 + 5 * 60_000).toISOString();
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'codex:pro',
+        sourceId: 'codex',
+        sourceLabel: 'Codex',
+        fetchedAt: day2,
+        windowId: 'weekly',
+        windowLabel: 'Weekly',
+        durationSeconds: 604_800,
+        usedPct: 90,
+        remainingPct: 10,
+        resetsAt: resetA,
+      },
+    ],
+    day2,
+    makeId,
+  );
+  recordQuotaSnapshots(
+    state,
+    [
+      {
+        reportId: 'codex:pro',
+        sourceId: 'codex',
+        sourceLabel: 'Codex',
+        fetchedAt: day2 + 60_000,
+        windowId: 'weekly',
+        windowLabel: 'Weekly',
+        durationSeconds: 604_800,
+        usedPct: 90,
+        remainingPct: 10,
+        resetsAt: resetJitter,
+      },
+    ],
+    day2 + 60_000,
+    makeId,
+  );
+  assert.equal(state.calibrationSamples['codex:pro::weekly']?.length ?? 0, 0);
 });

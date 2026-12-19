@@ -360,6 +360,9 @@ export default function contribute(server: PluginServerContext) {
         Date.now(),
       );
     }
+    if (status.connected) {
+      await telemetry.syncCachedQuota();
+    }
     return telemetry.dashboard(status.connected, {
       period: input.period,
       offset: input.offset,
@@ -412,12 +415,14 @@ export default function contribute(server: PluginServerContext) {
     server.addHook('agent.permission.after', async ({ agent }) => {
       engine?.wakeAgent(agent.id);
     }),
-    server.addHook('agent.archive.after', ({ agent }) =>
-      guard(() => engine?.pauseAgent(agent.id, 'archived')),
-    ),
-    server.addHook('agent.close.after', ({ agent }) =>
-      guard(() => engine?.pauseAgent(agent.id, 'session-closed')),
-    ),
+    server.addHook('agent.archive.after', ({ agent }) => {
+      telemetry?.onAgentInactive(agent.id);
+      return guard(() => engine?.pauseAgent(agent.id, 'archived'));
+    }),
+    server.addHook('agent.close.after', ({ agent }) => {
+      telemetry?.onAgentInactive(agent.id);
+      return guard(() => engine?.pauseAgent(agent.id, 'session-closed'));
+    }),
   ];
   return async () => {
     closed = true;
