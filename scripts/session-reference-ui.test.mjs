@@ -691,7 +691,12 @@ test('toolbar and native picker bind the right pane, refresh drafts, and attach 
       useRpc: (contract) => async (input) => {
         if (contract.name === 'sessions.list') {
           list.push(input);
-          return { items: [sample] };
+          if (input.query) return { items: [] };
+          if (input.offset)
+            return {
+              items: [sample, { ...sample, agentId: 'local-2', title: 'Older conversation' }],
+            };
+          return { items: [sample], nextOffset: 1 };
         }
         assert.equal(contract.name, 'sessions.prepare');
         prepared.push(input);
@@ -704,9 +709,15 @@ test('toolbar and native picker bind the right pane, refresh drafts, and attach 
       Modal: Object.assign(({ children }) => children, { Content: 'Body' }),
       Icon: 'Icon',
       TextInput: 'TextInput',
-      FlatList: ({ data, renderItem }) =>
-        data.map((item, index) =>
-          React.createElement(React.Fragment, { key: item.agentId }, renderItem({ item, index })),
+      ScrollView: 'ScrollView',
+      FlatList: ({ data, renderItem, ListFooterComponent }) =>
+        React.createElement(
+          'FlatList',
+          {},
+          data.map((item, index) =>
+            React.createElement(React.Fragment, { key: item.agentId }, renderItem({ item, index })),
+          ),
+          ListFooterComponent,
         ),
       useToast: () => ({
         show() {},
@@ -807,6 +818,13 @@ test('toolbar and native picker bind the right pane, refresh drafts, and attach 
       limit: 40,
     });
     assert.equal(prepared.length, 0);
+    await press('Load more conversations');
+    assert.equal(list.at(-1).offset, 1);
+    const previews = () =>
+      renderer.root
+        .findAllByType('Pressable')
+        .filter((n) => n.props.accessibilityLabel.startsWith('Preview '));
+    assert.equal(previews().length, 2);
     const output = await host.searchPluginAttachments(
       attachment,
       async (name, input) => {
@@ -836,6 +854,15 @@ test('toolbar and native picker bind the right pane, refresh drafts, and attach 
     await press('Remove');
     await update(() => renderer.update(ui()));
     assert.equal(left.attachments.length, 0);
+    await press('Attach');
+    await update(() => renderer.update(ui()));
+    await update(() => field().onChangeText('missing'));
+    await update(() => new Promise((r) => setTimeout(r, 220)));
+    assert.equal(previews().length, 0);
+    await press('Remove A previous conversation');
+    await update(() => renderer.update(ui()));
+    assert.equal(left.attachments.length, 0);
+    await press('Clear search');
     await press('Attach');
     await update(() => renderer.update(ui()));
     await press('Done');

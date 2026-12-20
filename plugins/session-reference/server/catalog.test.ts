@@ -96,9 +96,9 @@ test('directory matching normalises separators without leaking into siblings or 
   ]);
 });
 
-test('only a full highest priority group ends the scan early, with or without workspace context', async () => {
+test('only a full highest priority group with a lookahead ends the scan early', async () => {
   const { paseo, calls } = catalog([
-    [makeAgent('here-1', 'here'), makeAgent('here-2', 'here')],
+    [makeAgent('here-1', 'here'), makeAgent('here-2', 'here'), makeAgent('here-3', 'here')],
     [makeAgent('old', 'here')],
   ]);
   for (const context of [{}, { workspaceId: 'here' }, { cwd: '/repo' }]) {
@@ -118,4 +118,28 @@ test('search stays bounded at ten pages when no entry matches', async () => {
   const { items } = await listCatalog(paseo, { workspaceId: 'here', scope: 'workspace' }, signal);
   assert.deepEqual(items, []);
   assert.equal(calls.length, 10);
+});
+
+test('load more crosses group boundaries without losing archived entries or the last page', async () => {
+  const { paseo } = catalog([
+    [
+      makeAgent('away', 'other', '/elsewhere'),
+      makeAgent('old', 'here', '/repo', true),
+      makeAgent('first', 'here'),
+      makeAgent('second', 'other'),
+    ],
+  ]);
+  const input = { workspaceId: 'here', limit: 2 };
+  const first = await listCatalog(paseo, input, signal);
+  assert.deepEqual(
+    first.items.map((x) => x.agentId),
+    ['first', 'old'],
+  );
+  assert.equal(first.nextOffset, 2);
+  const last = await listCatalog(paseo, { ...input, offset: first.nextOffset }, signal);
+  assert.deepEqual(
+    last.items.map((x) => x.agentId),
+    ['second', 'away'],
+  );
+  assert.equal(last.nextOffset, undefined);
 });

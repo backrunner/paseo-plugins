@@ -89,6 +89,7 @@ export interface ListCatalogOptions extends WorkspaceContext {
   scope?: 'all' | 'workspace';
   includeArchived?: boolean;
   limit?: number;
+  offset?: number;
 }
 
 interface Candidate {
@@ -174,10 +175,13 @@ export async function listCatalog(
   paseo: PaseoApi,
   options: ListCatalogOptions,
   signal: AbortSignal,
-): Promise<{ items: SessionSummary[] }> {
-  const candidates = await scanMatchingAgents(paseo, options, signal);
+): Promise<{ items: SessionSummary[]; nextOffset?: number }> {
+  const offset = options.offset ?? 0;
+  const end = Math.min(2000, offset + (options.limit ?? 30));
+  const candidates = await scanMatchingAgents(paseo, { ...options, limit: end + 1 }, signal);
   return {
-    items: candidates.map(({ agent, workspaceName, workspaceMatch }) => ({
+    ...(candidates.length > end ? { nextOffset: end } : {}),
+    items: candidates.slice(offset, end).map(({ agent, workspaceName, workspaceMatch }) => ({
       ...toSummary(agent, workspaceName),
       workspaceMatch,
     })),

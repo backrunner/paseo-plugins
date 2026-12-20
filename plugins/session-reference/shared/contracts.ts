@@ -82,9 +82,11 @@ export const listSessions = defineRpc({
     scope: z.enum(['all', 'workspace']).default('all'),
     includeArchived: z.boolean().default(true),
     limit: z.number().int().min(1).max(60).default(30),
+    offset: z.number().int().min(0).max(1999).optional(),
   }),
   output: z.object({
     items: z.array(sessionSummarySchema),
+    nextOffset: z.number().int().positive().max(1999).optional(),
   }),
 });
 
