@@ -9,12 +9,15 @@
     "OVERVIEW.*.md",
     "index.client.tsx",
     "index.server.ts",
+    "server/claude.ts",
     "server/git.ts",
+    "server/session.ts",
+    "server/shell.ts",
     "shared/contract.ts"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test server/git.test.ts"
+    "test": "tsx --test server/git.test.ts server/session.test.ts"
   },
   "engines": {
     "node": ">=22.13.0"

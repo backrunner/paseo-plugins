@@ -8,10 +8,9 @@ import {
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
 } from '@getpaseo/plugin/client';
-import { ComposerPill, ScrollView } from '@getpaseo/plugin/client/ui';
+import { ComposerPill, ScrollView, TextInput } from '@getpaseo/plugin/client/ui';
 import { useQuery } from '@tanstack/react-query';
-import { useState } from 'react';
-import { TextInput } from '@getpaseo/plugin/client/ui';
+import { useEffect, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { inspect, branches, switchBranch } from './shared/contract';
 
@@ -29,10 +28,11 @@ const messages = defineTranslations({
       empty: 'No other local branches',
       pending: 'Switching…',
       branch: 'Branch',
+      recorded: 'Last session branch',
       head: 'Detached HEAD',
       main: 'Main worktree',
       linked: 'Linked worktree',
-      cwd: 'Session directory',
+      cwd: 'Active directory',
       workspace: 'Workspace',
       directory: 'No Git repository',
       error: 'Git unavailable',
@@ -50,10 +50,11 @@ const messages = defineTranslations({
       empty: '没有其他本地分支',
       pending: '正在切换…',
       branch: '当前分支',
+      recorded: '会话上次分支',
       head: '分离的 HEAD',
       main: '主工作树',
       linked: '关联工作树',
-      cwd: '会话目录',
+      cwd: '当前目录',
       workspace: '工作区',
       directory: '非 Git 仓库',
       error: '无法读取 Git 状态',
@@ -62,6 +63,16 @@ const messages = defineTranslations({
   },
 });
 
+function normalizeDisplayPath(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, '');
+  return (trimmed || path).replace(/\\/g, '/').toLowerCase();
+}
+
+function sameDisplayPath(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  return normalizeDisplayPath(a) === normalizeDisplayPath(b);
+}
+
 function useCheckout({
   host,
   agentId,
@@ -69,14 +80,25 @@ function useCheckout({
 }: PluginComposerPillItemProps | PluginComposerPillPopoverProps) {
   const rpc = useRpc(inspect);
   const cwd = useAgent(agentId ?? '', (agent) => agent.cwd);
+  const agentStatus = useAgent(agentId ?? '', (agent) => agent.status);
+  const active = agentStatus === 'running' || agentStatus === 'initializing';
   const query = useQuery({
     queryKey: ['session-git', host.id, workspaceId, agentId, cwd],
     enabled: !!agentId && !!workspaceId,
     queryFn: () => rpc({ agentId: agentId!, workspaceId: workspaceId! }),
     retry: false,
-    refetchInterval: 10000,
+    refetchInterval: active ? 5000 : 10000,
     gcTime: 0,
   });
+  const prevStatus = useRef(agentStatus);
+  useEffect(() => {
+    if (prevStatus.current !== agentStatus) {
+      prevStatus.current = agentStatus;
+      if (agentId && workspaceId) {
+        void query.refetch();
+      }
+    }
+  }, [agentId, agentStatus, query.refetch, workspaceId]);
   const { t } = useTranslation(messages);
   return {
     t,
@@ -91,13 +113,18 @@ function Details(props: PluginComposerPillPopoverProps) {
   const { data, cwd, t, status, refetch } = useCheckout(props);
   const workspace = useWorkspace(props.workspaceId ?? '', (w) => w.directory);
   const colors = props.theme.colors;
+  const labelSize = props.theme.fontSize?.sm ?? 12;
+  const bodySize = props.theme.fontSize?.base ?? 14;
   const { agentId, workspaceId } = props;
   const session = { agentId: agentId!, workspaceId: workspaceId! };
   const list = useRpc(branches);
   const change = useRpc(switchBranch);
   const inactive = useAgent(
     agentId ?? '',
-    (a) => a.status === 'idle' && !a.backgroundWork?.count && a.attentionReason !== 'permission',
+    (a) =>
+      (a.status === 'idle' || a.status === 'closed') &&
+      !a.backgroundWork?.count &&
+      a.attentionReason !== 'permission',
   );
   const checkout = data?.kind === 'directory' ? undefined : data;
   const head = checkout?.branch ?? checkout?.commit;
@@ -122,10 +149,16 @@ function Details(props: PluginComposerPillPopoverProps) {
   const [pending, setPending] = useState(false);
   const busy = !inactive || options.data?.busy;
   const disabled = busy || pending || options.isError || !head;
-  const items =
+  const filtered =
     options.data?.items.filter(
       (b) => b.name !== checkout?.branch && b.name.toLowerCase().includes(filter.toLowerCase()),
     ) ?? [];
+  const items = checkout?.recordedBranch
+    ? [...filtered].sort((a, b) =>
+        a.name === checkout.recordedBranch ? -1 : b.name === checkout.recordedBranch ? 1 : 0,
+      )
+    : filtered;
+
   async function select(target: string) {
     if (!checkout || !head || disabled) return;
     setPending(true);
@@ -152,16 +185,45 @@ function Details(props: PluginComposerPillPopoverProps) {
       void options.refetch();
     }
   }
-  const rows: [string, string][] = [];
-  if (data && data.kind !== 'directory') {
-    rows.push(
-      [data.branch ? t('branch') : t('head'), data.branch ?? data.commit ?? '—'],
-      [t(data.kind), data.root],
-    );
-  } else rows.push([t('title'), data ? t('directory') : status]);
-  const path = data?.cwd ?? cwd;
-  if (path && path !== checkout?.root) rows.push([t('cwd'), path]);
-  if (workspace && workspace !== path) rows.push([t('workspace'), workspace]);
+
+  const rows: Array<{ label: string; value: string; warning?: boolean }> = [];
+  if (checkout) {
+    rows.push({
+      label: checkout.branch ? t('branch') : t('head'),
+      value: checkout.branch ?? checkout.commit ?? '—',
+    });
+    if (checkout.recordedBranch && checkout.recordedBranch !== checkout.branch) {
+      rows.push({
+        label: t('recorded'),
+        value: checkout.recordedBranch,
+        warning: true,
+      });
+    }
+    rows.push({ label: t(checkout.kind), value: checkout.root });
+  } else {
+    rows.push({ label: t('title'), value: data ? t('directory') : status });
+  }
+
+  const activePath = data?.cwd ?? cwd;
+  if (activePath && !sameDisplayPath(activePath, checkout?.root)) {
+    rows.push({ label: t('cwd'), value: activePath });
+  }
+  const workspacePath = data?.registeredCwd ?? workspace;
+  if (
+    workspacePath &&
+    !sameDisplayPath(workspacePath, checkout?.root) &&
+    !sameDisplayPath(workspacePath, activePath)
+  ) {
+    rows.push({ label: t('workspace'), value: workspacePath });
+  } else if (
+    workspace &&
+    !sameDisplayPath(workspace, checkout?.root) &&
+    !sameDisplayPath(workspace, activePath) &&
+    !sameDisplayPath(workspace, workspacePath)
+  ) {
+    rows.push({ label: t('workspace'), value: workspace });
+  }
+
   return (
     <ScrollView
       style={{ flexShrink: 1 }}
@@ -171,19 +233,26 @@ function Details(props: PluginComposerPillPopoverProps) {
         paddingBottom: props.layout.compact ? 28 : 16,
       }}
     >
-      {rows.map(([label, value]) => (
+      {rows.map(({ label, value, warning }) => (
         <View key={label} style={{ gap: 3 }}>
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{label}</Text>
-          <Text selectable style={{ fontSize: 14, lineHeight: 20, color: colors.foreground }}>
+          <Text style={{ fontSize: labelSize, color: colors.foregroundMuted }}>{label}</Text>
+          <Text
+            selectable
+            style={{
+              fontSize: bodySize,
+              lineHeight: bodySize + 6,
+              color: warning ? colors.statusWarning : colors.foreground,
+            }}
+          >
             {value}
           </Text>
         </View>
       ))}
       {checkout && (
         <View style={{ gap: 6, borderTopWidth: 1, borderColor: colors.border, paddingTop: 12 }}>
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t('choose')}</Text>
+          <Text style={{ fontSize: labelSize, color: colors.foregroundMuted }}>{t('choose')}</Text>
           {options.isError || pending || busy || notice ? (
-            <Text style={{ fontSize: 13, color: colors.statusWarning }}>
+            <Text style={{ fontSize: Math.max(12, bodySize - 1), color: colors.statusWarning }}>
               {pending ? t('pending') : busy ? t('busy') : options.isError ? t('error') : notice}
             </Text>
           ) : null}
@@ -205,7 +274,9 @@ function Details(props: PluginComposerPillPopoverProps) {
             />
           )}
           {options.data && !items.length && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t('empty')}</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: Math.max(12, bodySize - 1) }}>
+              {t('empty')}
+            </Text>
           )}
           {items.map(({ name, occupied }) => (
             <Pressable
@@ -223,14 +294,16 @@ function Details(props: PluginComposerPillPopoverProps) {
               <Text
                 style={{
                   flex: 1,
-                  fontSize: 14,
+                  fontSize: bodySize,
                   color: disabled || occupied ? colors.foregroundMuted : colors.accent,
                 }}
               >
                 {name}
               </Text>
               {occupied && (
-                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t('occupied')}</Text>
+                <Text style={{ fontSize: labelSize, color: colors.foregroundMuted }}>
+                  {t('occupied')}
+                </Text>
               )}
             </Pressable>
           ))}
@@ -257,11 +330,15 @@ function Pill(props: PluginComposerPillItemProps) {
       ? t('directory')
       : (data.branch ?? 'HEAD @ ' + data.commit);
   const label = shorten(ref, compact ? 26 : 46);
+  const title =
+    data && data.kind !== 'directory' && data.recordedBranch && data.recordedBranch !== data.branch
+      ? `${ref} (${t('recorded')}: ${data.recordedBranch})`
+      : ref;
   return (
     <ComposerPill
       icon="GitBranch"
       label={label}
-      title={ref}
+      title={title}
       onPress={() => props.openPopover(Details)}
     />
   );

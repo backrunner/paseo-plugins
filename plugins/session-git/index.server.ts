@@ -1,66 +1,102 @@
-import type { PluginServerContext, PluginHandlerContext } from '@getpaseo/plugin/server';
-import { isAbsolute, relative, sep } from 'node:path';
+import type { PluginServerContext } from '@getpaseo/plugin/server';
 import { inspect, branches, switchBranch } from './shared/contract';
-import { inspectGit, listBranches, changeBranch } from './server/git';
+import { changeBranch, isSamePath, listBranches } from './server/git';
+import {
+  SessionGitResolver,
+  isSwitchableStatus,
+  isWorkingAgent,
+  type SessionClient,
+  type SessionTarget,
+} from './server/session';
 
-type Client = PluginHandlerContext['paseo'];
-type Session = { agentId: string; workspaceId: string };
-
-async function current(paseo: Client, { agentId, workspaceId }: Session) {
+async function current(paseo: SessionClient, { agentId, workspaceId }: SessionTarget) {
   const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
   if (!agent || agent.workspaceId !== workspaceId || agent.archivedAt)
     throw new Error('Session unavailable');
   return agent;
 }
-function working(agent: Awaited<ReturnType<typeof current>>) {
-  return (
-    agent.status === 'running' ||
-    agent.status === 'initializing' ||
-    !!agent.activeTurn ||
-    !!agent.backgroundWork?.count ||
-    agent.attentionReason === 'permission'
-  );
-}
-async function idle(paseo: Client, input: Session, root: string, cwd: string) {
-  let cursor: string | undefined;
-  do {
-    const result = await paseo.agents.list({
-      scope: 'active',
-      includeBackground: true,
-      page: { limit: 200, cursor },
-    });
-    for (const { agent } of result.entries) {
-      if (!working(agent)) continue;
-      const path = relative(root, agent.cwd);
-      if (
-        agent.workspaceId === input.workspaceId ||
-        (!isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep))
-      )
-        return false;
-    }
-    if (!result.pageInfo.hasMore) break;
-    if (!result.pageInfo.nextCursor || result.pageInfo.nextCursor === cursor) return false;
-    cursor = result.pageInfo.nextCursor;
-  } while (cursor);
-  const agent = await current(paseo, input);
-  return agent.cwd === cwd && agent.status === 'idle' && !working(agent);
-}
+
 export default function contribute(server: PluginServerContext) {
-  server.handle(inspect, async (input, { paseo }) => inspectGit((await current(paseo, input)).cwd));
-  server.handle(branches, async (input, { paseo }) => {
+  const resolver = new SessionGitResolver();
+
+  server.handle(inspect, async (input, { paseo }) => {
     const agent = await current(paseo, input);
-    const state = await inspectGit(agent.cwd);
-    if (state.kind === 'directory') return { busy: true, items: [] };
+    const resolved = await resolver.resolve(paseo, agent);
+    if (resolved.kind === 'directory') {
+      return {
+        kind: 'directory' as const,
+        cwd: resolved.cwd,
+        registeredCwd: resolved.registeredCwd,
+      };
+    }
     return {
-      busy: working(agent) || !(await idle(paseo, input, state.root, agent.cwd)),
-      items: await listBranches(agent.cwd),
+      kind: resolved.kind,
+      cwd: resolved.cwd,
+      registeredCwd: resolved.registeredCwd,
+      root: resolved.root,
+      branch: resolved.branch,
+      commit: resolved.commit,
+      source: resolved.source,
+      recordedBranch: resolved.recordedBranch,
     };
   });
+
+  server.handle(branches, async (input, { paseo }) => {
+    const agent = await current(paseo, input);
+    const state = await resolver.resolve(paseo, agent, { bypassCache: true });
+    if (state.kind === 'directory') return { busy: true, items: [] };
+    const [idle, items] = await Promise.all([
+      isWorkingAgent(agent) || !isSwitchableStatus(agent.status)
+        ? Promise.resolve(false)
+        : resolver.isWorktreeIdle(paseo, input, state.root, state.commonDir),
+      listBranches(state.root),
+    ]);
+    return { busy: !idle, items };
+  });
+
   server.handle(switchBranch, async (input, { paseo }) => {
     const agent = await current(paseo, input);
-    if (working(agent) || agent.status !== 'idle') return 'busy' as const;
-    if (agent.cwd !== input.cwd) return 'changed' as const;
-    return changeBranch(input, () => idle(paseo, input, input.root, input.cwd));
+    if (isWorkingAgent(agent) || !isSwitchableStatus(agent.status)) return 'busy' as const;
+    const state = await resolver.resolve(paseo, agent, { bypassCache: true });
+    if (state.kind === 'directory' || !isSamePath(state.root, input.root)) {
+      return 'changed' as const;
+    }
+    const result = await changeBranch(
+      {
+        root: state.root,
+        cwd: state.cwd,
+        head: input.head,
+        target: input.target,
+      },
+      () => resolver.isWorktreeIdle(paseo, input, state.root, state.commonDir),
+    );
+    if (result === 'ok') {
+      resolver.recordManualSwitch(input.agentId, state.root, input.target);
+    }
+    return result;
   });
-  return () => {};
+
+  const stopTurnAfter = server.addHook('agent.turn.after', async ({ agent }, { paseo }) => {
+    await resolver.observeTurnFinished(paseo, agent.id);
+  });
+  const stopWorktreeCreate = server.addHook('worktree.create.after', async () => {
+    resolver.invalidateAllWorktrees();
+  });
+  const stopCloseAfter = server.addHook('agent.close.after', async ({ agent }) => {
+    resolver.invalidateAgent(agent.id);
+  });
+  const stopArchiveAfter = server.addHook('agent.archive.after', async ({ agent }) => {
+    resolver.removeAgent(agent.id);
+  });
+  const stopWorkspaceArchive = server.addHook('workspace.archive.after', async () => {
+    resolver.invalidateAllWorktrees();
+  });
+
+  return () => {
+    stopTurnAfter();
+    stopWorktreeCreate();
+    stopCloseAfter();
+    stopArchiveAfter();
+    stopWorkspaceArchive();
+  };
 }
