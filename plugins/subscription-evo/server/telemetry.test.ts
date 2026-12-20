@@ -712,3 +712,269 @@ test('TelemetryCollector settles long-deferred manual refreshes across overlappi
   assert.equal(store.state.calibrationSamples['antigravity:acct::gemini-5h']!.length, 2);
   await collector.stop();
 });
+test('picker changes do not rebill the previous model, even across an idle final snapshot and reload', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-switch-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TelemetryStore(dir);
+  await store.open();
+  const opus = 'claude-opus-5-5',
+    fable = 'claude-fable-5-2';
+  const initial = fakeAgent({
+    id: 'a',
+    provider: 'claude',
+    model: opus,
+    status: 'idle',
+    runtimeInfo: { provider: 'claude', sessionId: 's', model: opus },
+    lastUsage: { inputTokens: 11, cachedInputTokens: 100, outputTokens: 5, totalCostUsd: 2 },
+  });
+  const collector = new TelemetryCollector(store, { snapshot: async () => initial });
+  collector.observeAgent(initial);
+  const switched = { ...initial, model: 'anthropic/claude-fable-5.2[1m]' };
+  assert.equal(collector.observeAgent(switched), false);
+  const turn = {
+    ...switched,
+    activeTurn: { turnId: 'f1', startedAt: null },
+    status: 'running' as const,
+  };
+  collector.observeAgent(turn);
+  collector.observeAgent({ ...turn, lastUsage: { contextWindowUsedTokens: 100000 } });
+  const pending = collector.dashboard(true, { period: 'day' });
+  assert.deepEqual(pending.pendingModels, [fable]);
+  assert.equal(pending.summary.totalTokens, 116);
+  assert.deepEqual(
+    pending.byModel.map((x) => x.model),
+    [opus],
+  );
+  // The composer already points at the next model when the bill arrives.
+  const final = {
+    ...initial,
+    lastUsage: { inputTokens: 18, cachedInputTokens: 200, outputTokens: 10, totalCostUsd: 2.75 },
+  };
+  collector.observeAgent(final);
+  const dashboard = collector.dashboard(true, { period: 'day', model: fable });
+  assert.deepEqual(dashboard.pendingModels, []);
+  assert.equal(dashboard.summary.totalTokens, 228);
+  assert.equal(dashboard.summary.costUsd, 0.75);
+  assert.equal(dashboard.summary.cacheHitRate, null);
+  assert.equal(store.state.recentEvents.at(-1)?.turnId, 'f1');
+  assert.equal(collector.observeAgent({ ...final, model: fable }), false);
+  assert.equal(collector.observeAgent(final), false);
+  await collector.stop();
+  const reopened = new TelemetryStore(dir);
+  await reopened.open();
+  const after = new TelemetryCollector(reopened, { snapshot: async () => final });
+  assert.equal(after.observeAgent({ ...final, model: fable }), false);
+  after.observeAgent({
+    ...final,
+    activeTurn: { turnId: 't3', startedAt: null },
+    lastUsage: { ...final.lastUsage, totalCostUsd: 3 },
+  });
+  const total = after.dashboard(true, { period: 'day' }).summary;
+  assert.equal(total.costUsd, 3);
+  assert.equal(total.totalTokens, 116 + 228 * 2);
+  assert.equal(total.turns, 3);
+  await after.stop();
+});
+
+test('Claude verification is opt-in, precedes settlement, and never replaces reported cost or duplicates a result', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-check-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TelemetryStore(dir);
+  await store.open();
+  let observer!: AgentObservationHandlers;
+  let reads = 0;
+  const agent = fakeAgent({
+    id: 'a',
+    provider: 'claude',
+    model: 'claude-opus-5-5',
+    status: 'idle',
+    lastUsage: { inputTokens: 10, cachedInputTokens: 80, outputTokens: 25, totalCostUsd: 1 },
+  });
+  const collector = new TelemetryCollector(
+    store,
+    {
+      snapshot: async () => agent,
+      observeAgents(h) {
+        observer = h;
+        return () => {};
+      },
+    },
+    Date.now,
+    undefined,
+    async () => {
+      reads++;
+      return { model: 'claude-fable-5-2', cacheWriteTokens: 10, oneHourTokens: 5 };
+    },
+  );
+  collector.start();
+  observer.onUpsert({ ...agent, id: 'default' });
+  assert.equal(reads, 0);
+  store.state.verifyClaudeUsage = true;
+  observer.onSnapshot([{ ...agent, id: 'seed' }]);
+  observer.onUpsert({
+    ...agent,
+    status: 'running',
+    activeTurn: { turnId: 't', startedAt: null },
+    lastUsage: undefined,
+  });
+  observer.onUpsert(agent);
+  observer.onUpsert(agent);
+  await collector.onTurnAfter('a', 't');
+  assert.equal(reads, 1);
+  const dash = collector.dashboard(true, { period: 'day', model: 'claude-fable-5-2' });
+  assert.equal(dash.summary.cacheWriteTokens, 10);
+  assert.equal(dash.summary.cacheHitRate, 0.8);
+  assert.equal(dash.summary.totalTokens, 125);
+  assert.equal(dash.summary.reportedCostUsd, 1);
+  assert.equal(dash.byModel[0]?.totalTokens, 125);
+  assert.equal(dash.byProvider[0]?.cacheHitRate, 0.8);
+  assert.equal(
+    dash.series.reduce((n, p) => n + p.totalTokens, 0),
+    125,
+  );
+  assert.equal(collector.dashboard(true, { period: 'day' }).summary.cacheHitRate, null);
+  await collector.stop();
+  const reopened = new TelemetryStore(dir);
+  await reopened.open();
+  assert.equal(reopened.state.recentEvents.at(-1)?.cacheWriteTokens, 10);
+  assert.equal(reopened.state.verifyClaudeUsage, true);
+  await reopened.close();
+});
+
+test('unknown resumed session totals are never assigned to a single model turn', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-baseline-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TelemetryStore(dir);
+  await store.open();
+  const agent = fakeAgent({
+    id: 'a',
+    provider: 'claude',
+    model: 'claude-fable-5-2',
+    status: 'closed',
+    persistence: { provider: 'claude', sessionId: 'a' },
+  });
+  const collector = new TelemetryCollector(store, { snapshot: async () => agent });
+  collector.observeAgent(agent, { seedOnly: true });
+  collector.observeAgent({
+    ...agent,
+    status: 'idle',
+    lastUsage: { inputTokens: 10, cachedInputTokens: 1000000, totalCostUsd: 3 },
+  });
+  assert.equal(store.state.recentEvents[0]?.costSource, 'estimated');
+  assert.equal(store.state.recentEvents[0]?.costUsd, 0.20008);
+  collector.observeAgent({
+    ...agent,
+    status: 'idle',
+    lastUsage: { inputTokens: 12, cachedInputTokens: 1200000, totalCostUsd: 3.5 },
+  });
+  assert.equal(store.state.recentEvents[1]?.costUsd, 0.5);
+  await collector.stop();
+});
+test('detached conflicting model evidence stays unattributed and a missing bill cannot be charged twice', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-ambiguous-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TelemetryStore(dir);
+  await store.open();
+  const snap = fakeAgent({
+    id: 'a',
+    status: 'idle',
+    provider: 'claude',
+    model: 'claude-opus-5-5',
+    runtimeInfo: { provider: 'claude', model: 'claude-fable-5-2', sessionId: 'one' },
+    lastUsage: { inputTokens: 1, outputTokens: 20, cachedInputTokens: 120, totalCostUsd: 1 },
+  });
+  const collector = new TelemetryCollector(store, { snapshot: async () => snap });
+  collector.observeAgent(snap);
+  assert.equal(store.state.recentEvents[0]?.model, 'unknown');
+  collector.observeAgent({
+    ...snap,
+    model: null,
+    lastUsage: { inputTokens: 5, cachedInputTokens: 1000000, outputTokens: 25 },
+  });
+  collector.observeAgent({
+    ...snap,
+    model: null,
+    lastUsage: { inputTokens: 10, cachedInputTokens: 1000000, outputTokens: 40, totalCostUsd: 4 },
+  });
+  assert.deepEqual(
+    store.state.recentEvents.map((x) => x.costSource),
+    ['reported', 'estimated', 'estimated'],
+  );
+  assert.equal(store.state.recentEvents.at(-1)?.model, 'claude-fable-5-2');
+  collector.observeAgent({
+    ...snap,
+    model: null,
+    lastUsage: { inputTokens: 10, cachedInputTokens: 1000000, outputTokens: 45, totalCostUsd: 4.5 },
+  });
+  assert.equal(store.state.recentEvents.at(-1)?.costUsd, 0.5);
+  await collector.stop();
+});
+
+test('an automatic or family selection can resolve after the turn starts', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-late-resolution-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TelemetryStore(dir);
+  await store.open();
+  const collector = new TelemetryCollector(store, {
+    snapshot: async () => {
+      throw new Error('unused');
+    },
+  });
+  for (const [model, stale] of [
+    ['auto', 'claude-opus-5-5'],
+    ['fable', 'claude-fable-5-1'],
+  ] as const) {
+    const start = fakeAgent({
+      id: model,
+      provider: 'claude',
+      model,
+      activeTurn: { turnId: 't1', startedAt: null },
+      runtimeInfo: { provider: 'claude', sessionId: 'session', model: stale },
+    });
+    collector.observeAgent(start);
+    collector.observeAgent({
+      ...start,
+      status: 'idle',
+      activeTurn: undefined,
+      runtimeInfo: { provider: 'claude', sessionId: 'session', model: 'claude-fable-5-2' },
+      lastUsage: { inputTokens: 5, cachedInputTokens: 40, outputTokens: 20, totalCostUsd: 0.1 },
+    });
+    assert.equal(store.state.recentEvents.at(-1)?.model, 'claude-fable-5-2');
+  }
+  await collector.stop();
+});
+
+test('a reload during a Claude turn cannot subtract the previous result from the new turn', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-in-flight-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TelemetryStore(dir);
+  await store.open();
+  const old = fakeAgent({
+    id: 'a',
+    provider: 'claude',
+    model: 'claude-opus-5-5',
+    activeTurn: { turnId: 'old', startedAt: null },
+    lastUsage: { inputTokens: 5, cachedInputTokens: 40, outputTokens: 20, totalCostUsd: 1 },
+  });
+  const collector = new TelemetryCollector(store, { snapshot: async () => old });
+  collector.observeAgent(old);
+  await collector.stop();
+  const reopened = new TelemetryStore(dir);
+  await reopened.open();
+  const running = {
+    ...old,
+    model: 'claude-fable-5-2',
+    activeTurn: { turnId: 'new', startedAt: null },
+  };
+  const fresh = new TelemetryCollector(reopened, { snapshot: async () => running });
+  fresh.observeAgent(running, { seedOnly: true });
+  fresh.observeAgent({
+    ...running,
+    lastUsage: { inputTokens: 10, cachedInputTokens: 80, outputTokens: 40, totalCostUsd: 2 },
+  });
+  const summary = fresh.dashboard(true, { period: 'day', model: 'claude-fable-5-2' }).summary;
+  assert.equal(summary.totalTokens, 130);
+  assert.equal(summary.turns, 1);
+  assert.equal(summary.costUsd, 1);
+  await fresh.stop();
+});

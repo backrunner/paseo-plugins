@@ -120,6 +120,30 @@ function TokenDetails({
         label={c('缓存读取', 'Cached input')}
         value={row.cachedInputTokens.toLocaleString()}
       />
+      {row.cacheWriteTokens || row.incompleteCache ? (
+        <Detail
+          theme={theme}
+          label={c('缓存写入', 'Cache writes')}
+          value={
+            row.incompleteCache
+              ? row.cacheWriteTokens
+                ? c(
+                    `至少 ${row.cacheWriteTokens.toLocaleString()}`,
+                    `At least ${row.cacheWriteTokens.toLocaleString()}`,
+                  )
+                : c('未提供', 'Unavailable')
+              : (row.cacheWriteTokens ?? 0).toLocaleString()
+          }
+        />
+      ) : null}
+      {row.incompleteCache ? (
+        <Text style={usageStyles(theme).muted}>
+          {c(
+            '缺少部分缓存写入量，无法计算命中率。可在「单价与数据」中核对新回合的 Claude 用量。',
+            'Some cache writes are missing, so the hit rate is unavailable. To verify future Claude turns, open Pricing & data.',
+          )}
+        </Text>
+      ) : null}
       <Detail theme={theme} label={c('输出', 'Output')} value={row.outputTokens.toLocaleString()} />
       {row.reportedCostUsd > 0 ? (
         <Detail
@@ -140,8 +164,9 @@ function TokenDetails({
 }
 
 function hitRate(row: UsageDashboardOutput['summary'] | UsageModelBreakdown) {
-  return row.uncachedInputTokens + row.cachedInputTokens
-    ? Math.round(row.cacheHitRate * 100) + '%'
+  return row.cacheHitRate != null &&
+    row.uncachedInputTokens + row.cachedInputTokens + (row.cacheWriteTokens ?? 0)
+    ? Math.round(row.cacheHitRate * 1000) / 10 + '%'
     : '—';
 }
 
@@ -157,9 +182,13 @@ export function UsageSummary({
   const c = useCopy();
   const { muted, title, number } = usageStyles(theme);
   const items = [
-    [c('Token 总量', 'Total tokens'), tokens(summary.totalTokens)],
     [
-      summary.unpricedTokens && summary.unpricedTokens < summary.totalTokens
+      summary.incompleteCache ? c('已知 Token', 'Known tokens') : c('Token 总量', 'Total tokens'),
+      tokens(summary.totalTokens),
+    ],
+    [
+      summary.partialCost ||
+      (summary.unpricedTokens && summary.unpricedTokens < summary.totalTokens)
         ? c('已计价部分', 'Partial est. cost')
         : c('预估 API 费用', 'Est. API cost'),
       estimate(summary, c('未计价', 'Unpriced')),
@@ -342,7 +371,11 @@ export function ModelUsage({
               </Text>
               <Detail
                 theme={theme}
-                label={c('Token 总量', 'Total tokens')}
+                label={
+                  row.incompleteCache
+                    ? c('已知 Token', 'Known tokens')
+                    : c('Token 总量', 'Total tokens')
+                }
                 value={row.totalTokens.toLocaleString()}
               />
               <TokenDetails theme={theme} row={row} />
@@ -358,7 +391,11 @@ export function ModelUsage({
               />
               <Detail
                 theme={theme}
-                label={c('预估 API 费用', 'Est. API cost')}
+                label={
+                  row.partialCost
+                    ? c('已计价部分', 'Partial est. cost')
+                    : c('预估 API 费用', 'Est. API cost')
+                }
                 value={estimate(row, c('未计价', 'Unpriced'))}
               />
             </Disclosure>
@@ -426,12 +463,21 @@ function QuotaBreakdown({ theme, card }: { theme: Theme; card: CalibratedWindowC
   const { muted, number } = usageStyles(theme);
   const showShare = card.modelShares.some((m) => m.estimatedQuotaPct !== null);
   const [width, setWidth] = useState(0);
+  const cost = estimate(
+    {
+      costUsd: card.windowLocalCostUsd,
+      totalTokens: card.windowLocalTokens,
+      unpricedTokens: card.windowUnpricedTokens,
+      partialCost: card.windowPartialCost,
+    },
+    c('未计价', 'Unpriced'),
+  );
   if (!card.modelShares.length) {
     return (
       <Detail
         theme={theme}
         label={c('本期 Paseo 用量', 'Paseo usage')}
-        value={`${tokens(card.windowLocalTokens)} tokens (${usd(card.windowLocalCostUsd)})`}
+        value={`${tokens(card.windowLocalTokens)} tokens (${cost})`}
       />
     );
   }
@@ -487,14 +533,14 @@ function QuotaBreakdown({ theme, card }: { theme: Theme; card: CalibratedWindowC
           </Text>
           {values(
             tokens(m.tokens),
-            usd(m.costUsd),
+            estimate({ ...m, totalTokens: m.tokens }, c('未计价', 'Unpriced')),
             m.estimatedQuotaPct === null ? '—' : percent(m.estimatedQuotaPct),
           )}
         </View>
       ))}
       <View style={rowStyle}>
         <Text style={name}>{c('合计', 'Total')}</Text>
-        {values(tokens(card.windowLocalTokens), usd(card.windowLocalCostUsd), '')}
+        {values(tokens(card.windowLocalTokens), cost, '')}
       </View>
     </View>
   );

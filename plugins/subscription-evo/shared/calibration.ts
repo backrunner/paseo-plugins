@@ -81,6 +81,7 @@ export function quotaWindowKey(reportId: string, windowId: string): string {
 }
 
 const USAGE_SOURCE_ALIASES = new Map<string, string>([
+  ['anthropic', 'claude'],
   ['copilot', 'copilot'],
   ['github-copilot', 'copilot'],
   ['github_copilot', 'copilot'],
@@ -126,16 +127,27 @@ export function matchesWindowScope(
 ): boolean {
   const src = canonicalUsageSource(sourceId);
   const prov = canonicalUsageSource(provider);
-  const win = windowId.toLowerCase();
+  const win = windowId.trim().toLowerCase();
   const mod = normalizeModelName(model, provider).toLowerCase();
 
   if (src !== prov) return false;
 
   if (src === 'claude') {
-    if (win.includes('fable')) return mod.includes('fable');
-    if (win.includes('opus')) return mod.includes('opus');
-    if (win.includes('sonnet')) return mod.includes('sonnet');
-    if (win.includes('haiku')) return mod.includes('haiku');
+    const slug = normalizeSlug(win);
+    const scoped =
+      /(?:^|[-:])(?:model-)?(?:claude-)?(fable|opus|sonnet|haiku|mythos)((?:-\d+)*)(?=$|[-:])/.exec(
+        slug,
+      );
+    if (scoped) {
+      const family = /^claude-(fable|opus|sonnet|haiku|mythos)((?:-\d+)*)(?:-preview)?$/.exec(mod);
+      return (
+        !!family &&
+        family[1] === scoped[1] &&
+        (!scoped[2] || family[2] === scoped[2] || family[2]!.startsWith(scoped[2] + '-'))
+      );
+    }
+    // An unrecognized model-specific allowance is never account-wide.
+    if (/(?:^|[-:])model-/.test(slug)) return false;
   }
 
   if (src === 'antigravity') {
@@ -258,6 +270,32 @@ function rawMedian(values: readonly number[]): number | null {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+function tokenCount(
+  row: Pick<
+    UsageEventRecord,
+    'uncachedInputTokens' | 'cachedInputTokens' | 'cacheWriteTokens' | 'outputTokens'
+  >,
+) {
+  return (
+    row.uncachedInputTokens + row.cachedInputTokens + (row.cacheWriteTokens ?? 0) + row.outputTokens
+  );
+}
+
+// Claude reports input, cache reads and writes separately. Old buckets and
+// Paseo snapshots without writes cannot supply a cache hit denominator.
+function missingCacheWrites(row: UsageBucket | UsageEventRecord) {
+  return canonicalUsageSource(row.provider) === 'claude' && row.cacheWriteTokens == null;
+}
+
+function partialEstimate(row: UsageBucket | UsageEventRecord) {
+  if ('costSource' in row) return row.costSource === 'estimated' && missingCacheWrites(row);
+  // Older buckets only distinguished reported costs from token estimates.
+  return (
+    row.partialCost ??
+    ((missingCacheWrites(row) || !!row.incompleteCache) && row.costUsd > row.reportedCostUsd)
+  );
+}
+
 function addToBucket(
   map: Record<string, UsageBucket>,
   timeKey: string,
@@ -265,13 +303,13 @@ function addToBucket(
   isNewTurn: boolean,
 ) {
   const key = `${timeKey}|${event.provider}|${event.model}`;
-  const unpricedTokens =
-    event.costSource === 'unpriced'
-      ? event.uncachedInputTokens + event.cachedInputTokens + event.outputTokens
-      : 0;
+  const unpricedTokens = event.costSource === 'unpriced' ? tokenCount(event) : 0;
   const existing = map[key];
   if (existing) {
     if (unpricedTokens) existing.unpricedTokens = (existing.unpricedTokens ?? 0) + unpricedTokens;
+    existing.partialCost = partialEstimate(existing) || partialEstimate(event);
+    if (missingCacheWrites(existing) || missingCacheWrites(event)) existing.incompleteCache = true;
+    existing.cacheWriteTokens = (existing.cacheWriteTokens ?? 0) + (event.cacheWriteTokens ?? 0);
     existing.uncachedInputTokens += event.uncachedInputTokens;
     existing.cachedInputTokens += event.cachedInputTokens;
     existing.outputTokens += event.outputTokens;
@@ -288,6 +326,8 @@ function addToBucket(
     key: timeKey,
     provider: event.provider,
     model: event.model,
+    cacheWriteTokens: event.cacheWriteTokens,
+    partialCost: partialEstimate(event),
     uncachedInputTokens: event.uncachedInputTokens,
     cachedInputTokens: event.cachedInputTokens,
     outputTokens: event.outputTokens,
@@ -319,7 +359,14 @@ function hasMatchingInFlightTurn(
   if (!inFlight?.length) return false;
   for (const item of inFlight) {
     if (item.sinceTs > atTs || atTs - item.sinceTs > MAX_INFLIGHT_HOLD_MS) continue;
-    if (!matchesWindowScope(window.sourceId, window.windowId, item.provider, item.model)) continue;
+    const unresolved =
+      ['unknown', 'auto', 'default'].includes(item.model.toLowerCase()) &&
+      canonicalUsageSource(window.sourceId) === canonicalUsageSource(item.provider);
+    if (
+      !unresolved &&
+      !matchesWindowScope(window.sourceId, window.windowId, item.provider, item.model)
+    )
+      continue;
     if (!matchesAccountScope(window.reportId, window.sourceId, item.reportId, reportsBySource))
       continue;
     return true;
@@ -641,9 +688,10 @@ function emitCalibrationSample(
   const totalIntervalTokens = pricedTokens + unpricedTokens;
 
   if (
-    unpricedTokens > 0 &&
-    (deltaCostUsd <= 0.0001 ||
-      (totalIntervalTokens > 0 && unpricedTokens / totalIntervalTokens > 0.05))
+    intervalUsage.partialCost ||
+    (unpricedTokens > 0 &&
+      (deltaCostUsd <= 0.0001 ||
+        (totalIntervalTokens > 0 && unpricedTokens / totalIntervalTokens > 0.05)))
   ) {
     valid = false;
     rejectReason = 'zero_cost';
@@ -1168,6 +1216,7 @@ export function migrateCalibrationState(
       {
         provider: ev.provider,
         model: ev.model,
+        cacheWriteTokens: ev.cacheWriteTokens,
         uncachedInputTokens: ev.uncachedInputTokens,
         cachedInputTokens: ev.cachedInputTokens,
         outputTokens: ev.outputTokens,
@@ -1561,6 +1610,15 @@ function evaluateWindowSamples(
   };
 }
 
+interface IntervalModelUsage {
+  provider: string;
+  model: string;
+  tokens: number;
+  costUsd: number;
+  unpricedTokens: number;
+  partialCost: boolean;
+}
+
 function collectIntervalUsage(
   state: TelemetryState,
   window: { reportId: string; sourceId: string; windowId: string },
@@ -1576,20 +1634,19 @@ function collectIntervalUsage(
   totalTokens: number;
   pricedTokens: number;
   unpricedTokens: number;
+  partialCost: boolean;
   usedHourlyBackfill: boolean;
-  byModel: Map<string, { provider: string; model: string; tokens: number; costUsd: number }>;
+  byModel: Map<string, IntervalModelUsage>;
 } {
   const { inclusiveStart = true, ignoreEventIds } = options;
-  const byModel = new Map<
-    string,
-    { provider: string; model: string; tokens: number; costUsd: number }
-  >();
+  const byModel = new Map<string, IntervalModelUsage>();
   if (toMs <= fromMs) {
     return {
       totalCostUsd: 0,
       totalTokens: 0,
       pricedTokens: 0,
       unpricedTokens: 0,
+      partialCost: false,
       usedHourlyBackfill: false,
       byModel,
     };
@@ -1600,20 +1657,33 @@ function collectIntervalUsage(
   let pricedTokens = 0;
   let unpricedTokens = 0;
 
+  let partialCost = false;
   const addModelUsage = (
     provider: string,
     model: string,
     tokens: number,
     costUsd: number,
     unpriced: number,
+    partial: boolean,
   ) => {
     if (tokens <= 0 && costUsd <= 0) return;
     totalCostUsd += costUsd;
     totalTokens += tokens;
     unpricedTokens += unpriced;
     pricedTokens += Math.max(0, tokens - unpriced);
+    model = normalizeModelName(model, provider);
     const mk = `${provider}::${model}`;
-    const agg = byModel.get(mk) ?? { provider, model, tokens: 0, costUsd: 0 };
+    const agg = byModel.get(mk) ?? {
+      provider,
+      model,
+      tokens: 0,
+      costUsd: 0,
+      unpricedTokens: 0,
+      partialCost: false,
+    };
+    agg.partialCost ||= partial;
+    partialCost ||= partial;
+    agg.unpricedTokens += unpriced;
     agg.tokens += tokens;
     agg.costUsd += costUsd;
     byModel.set(mk, agg);
@@ -1667,13 +1737,14 @@ function collectIntervalUsage(
       const frac = Math.min(1, Math.max(0, overlap / HOUR_MS));
       if (frac <= 0) continue;
       usedHourlyBackfill = true;
-      const bTokens = bucket.uncachedInputTokens + bucket.cachedInputTokens + bucket.outputTokens;
+      const bTokens = tokenCount(bucket);
       addModelUsage(
         bucket.provider,
         bucket.model,
         Math.round(bTokens * frac),
         bucket.costUsd * frac,
         Math.round((bucket.unpricedTokens ?? 0) * frac),
+        partialEstimate(bucket),
       );
     }
   }
@@ -1694,7 +1765,9 @@ function collectIntervalUsage(
     if (!matchesWindowScope(window.sourceId, window.windowId, ev.provider, ev.model)) continue;
     if (!matchesAccountScope(window.reportId, window.sourceId, ev.reportId, reportsBySource))
       continue;
-    const evTokens = ev.uncachedInputTokens + ev.cachedInputTokens + ev.outputTokens;
+    // A provider bill already includes writes. A token-only estimate
+    // without them is a lower bound and cannot calibrate an allowance.
+    const evTokens = tokenCount(ev);
     const evUnpriced = ev.costSource === 'unpriced' ? Math.round(evTokens * frac) : 0;
     addModelUsage(
       ev.provider,
@@ -1702,6 +1775,7 @@ function collectIntervalUsage(
       Math.round(evTokens * frac),
       ev.costUsd * frac,
       evUnpriced,
+      partialEstimate(ev),
     );
   }
 
@@ -1710,6 +1784,7 @@ function collectIntervalUsage(
     totalTokens,
     pricedTokens,
     unpricedTokens,
+    partialCost,
     usedHourlyBackfill,
     byModel,
   };
@@ -1783,7 +1858,7 @@ function interpolateCyclePctAt(
 export function buildQuotaCards(
   state: TelemetryState,
   now: number,
-  options: QuotaCalibrationOptions = {},
+  options: QuotaCalibrationOptions & { model?: string } = {},
 ): CalibratedWindowCard[] {
   const cards: CalibratedWindowCard[] = [];
   const reportsBySource = countDistinctReportsBySource(state);
@@ -1834,6 +1909,7 @@ export function buildQuotaCards(
             provisional.unpricedTokens === 0 ||
             (totalProvTokens > 0 && provisional.unpricedTokens / totalProvTokens <= 0.05);
           if (
+            !provisional.partialCost &&
             !provisional.usedHourlyBackfill &&
             provisional.totalCostUsd > 0.0001 &&
             mostlyPriced
@@ -1868,10 +1944,15 @@ export function buildQuotaCards(
       effectiveEndMs,
       reportsBySource,
     );
-    const windowLocalCostUsd = windowUsage.totalCostUsd;
-    const windowLocalTokens = windowUsage.totalTokens;
+    // The provider allowance and its calibration always cover the full window.
+    // Only filter the local contributions, before ranking and truncating.
+    const local = [...windowUsage.byModel.values()].filter(
+      (m) => !options.model || m.model === normalizeModelName(options.model, m.provider),
+    );
+    const windowLocalCostUsd = roundUsd(local.reduce((n, m) => n + m.costUsd, 0));
+    const windowLocalTokens = local.reduce((n, m) => n + m.tokens, 0);
 
-    const modelShares: ModelQuotaShare[] = [...windowUsage.byModel.values()]
+    const modelShares: ModelQuotaShare[] = local
       .sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens)
       .slice(0, 8)
       .map((m) => ({
@@ -1879,8 +1960,10 @@ export function buildQuotaCards(
         model: m.model,
         tokens: m.tokens,
         costUsd: roundUsd(m.costUsd),
+        unpricedTokens: m.unpricedTokens,
+        partialCost: m.partialCost,
         estimatedQuotaPct:
-          estimatedBudgetUsd && estimatedBudgetUsd > 0
+          !m.partialCost && !m.unpricedTokens && estimatedBudgetUsd && estimatedBudgetUsd > 0
             ? Math.round((m.costUsd / estimatedBudgetUsd) * 1000) / 10
             : null,
       }));
@@ -1960,11 +2043,8 @@ export function buildQuotaCards(
           rateWindowStartMs === windowStartMs && latestObsMs === effectiveEndMs
             ? windowUsage
             : aggregateWindowUsage(state, latest, rateWindowStartMs, latestObsMs, reportsBySource);
-        if (rateUsage.totalCostUsd > 0 || burnRatePctPerHour === 0) {
-          burnRateUsdPerHour =
-            rateUsage.totalCostUsd > 0
-              ? Math.round((rateUsage.totalCostUsd / rateWindowHours) * 1000) / 1000
-              : null;
+        if (!rateUsage.partialCost && !rateUsage.unpricedTokens && rateUsage.totalCostUsd > 0) {
+          burnRateUsdPerHour = Math.round((rateUsage.totalCostUsd / rateWindowHours) * 1000) / 1000;
         }
       }
     }
@@ -2014,7 +2094,12 @@ export function buildQuotaCards(
       (obsUsage.totalCostUsd === 0 ||
         obsUsage.unpricedTokens / Math.max(1, obsUsage.totalTokens) > 0.1);
 
-    if (!hasSignificantUnpriced && latest.usedPct >= 10) {
+    if (
+      !obsUsage.partialCost &&
+      !hasSignificantUnpriced &&
+      latest.usedPct >= 10 &&
+      !hasMatchingInFlightTurn(latest, latestObsMs, options.inFlight, reportsBySource)
+    ) {
       let preTrackingBaselinePct = 0;
       const firstCycleSnap = cycleSnaps[0]!;
       if (firstCycleSnap.ts > windowStartMs && firstCycleSnap.usedPct > 0) {
@@ -2073,6 +2158,8 @@ export function buildQuotaCards(
       lastCalibratedAt,
       windowStartMs,
       windowLocalCostUsd,
+      windowPartialCost: local.some((m) => m.partialCost),
+      windowUnpricedTokens: local.reduce((n, m) => n + m.unpricedTokens, 0),
       windowLocalTokens,
       burnRateUsdPerHour,
       burnRatePctPerHour,
@@ -2250,12 +2337,16 @@ export function buildUsageDashboard(
   // Collect all known providers & models across all stored daily buckets
   const providerSet = new Set<string>();
   const modelSet = new Set<string>();
+  const modelSources = new Set<string>();
   let trackingSinceMs: number | null = null;
 
   for (const b of Object.values(state.dailyBuckets)) {
     providerSet.add(b.provider);
     if (!filterProvider || b.provider === filterProvider) {
-      modelSet.add(b.model);
+      const model = normalizeModelName(b.model, b.provider);
+      modelSet.add(model);
+      if (filterModel && model === normalizeModelName(filterModel, b.provider))
+        modelSources.add(canonicalUsageSource(b.provider));
     }
     const dayStart = parseUtcDayKey(b.key);
     if (dayStart > 0 && (trackingSinceMs === null || dayStart < trackingSinceMs)) {
@@ -2298,53 +2389,53 @@ export function buildUsageDashboard(
     });
   }
 
-  const providerTotals = new Map<
-    string,
-    {
-      uncachedInputTokens: number;
-      cachedInputTokens: number;
-      outputTokens: number;
-      costUsd: number;
-      reportedCostUsd: number;
-      turns: number;
-    }
-  >();
-  const modelTotals = new Map<
-    string,
-    {
-      provider: string;
-      model: string;
-      unpricedTokens: number;
-      uncachedInputTokens: number;
-      cachedInputTokens: number;
-      outputTokens: number;
-      costUsd: number;
-      reportedCostUsd: number;
-      turns: number;
-    }
-  >();
+  const totals = () => ({
+    uncachedInputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteTokens: 0,
+    incompleteCache: false,
+    partialCost: false,
+    outputTokens: 0,
+    costUsd: 0,
+    reportedCostUsd: 0,
+    turns: 0,
+    unpricedTokens: 0,
+  });
+  type Totals = ReturnType<typeof totals>;
+  const total = totals();
+  const providerTotals = new Map<string, Totals>();
+  const modelTotals = new Map<string, Totals & { provider: string; model: string }>();
 
-  let totalUncached = 0;
-  let totalCached = 0;
-  let totalOutput = 0;
-  let totalCost = 0;
-  let totalReportedCost = 0;
-  let totalTurns = 0;
+  function add(row: Totals, bucket: UsageBucket) {
+    row.uncachedInputTokens += bucket.uncachedInputTokens;
+    row.cachedInputTokens += bucket.cachedInputTokens;
+    row.cacheWriteTokens += bucket.cacheWriteTokens ?? 0;
+    row.partialCost ||= partialEstimate(bucket);
+    row.incompleteCache ||= !!bucket.incompleteCache || missingCacheWrites(bucket);
+    row.outputTokens += bucket.outputTokens;
+    row.costUsd = roundUsd(row.costUsd + bucket.costUsd);
+    row.reportedCostUsd = roundUsd(row.reportedCostUsd + bucket.reportedCostUsd);
+    row.turns += bucket.turns;
+    row.unpricedTokens += bucket.unpricedTokens ?? 0;
+  }
 
   for (const { bucket, ts } of sourceBuckets) {
     if (ts < range.rangeStartMs || ts >= range.rangeEndMs) continue;
     if (filterProvider && bucket.provider !== filterProvider) continue;
-    if (filterModel && bucket.model !== filterModel) continue;
+    const model = normalizeModelName(bucket.model, bucket.provider);
+    if (filterModel && model !== normalizeModelName(filterModel, bucket.provider)) continue;
 
     // Locate matching slot
     const slot = range.slots.find((s) => ts >= s.startMs && ts < s.endMs);
     if (!slot) continue;
 
     const pt = seriesMap.get(slot.key)!;
+    if (partialEstimate(bucket)) pt.partialCost = true;
     if (bucket.unpricedTokens) pt.unpricedTokens = (pt.unpricedTokens ?? 0) + bucket.unpricedTokens;
-    const bTotal = bucket.uncachedInputTokens + bucket.cachedInputTokens + bucket.outputTokens;
+    const bTotal = tokenCount(bucket);
     pt.uncachedInputTokens += bucket.uncachedInputTokens;
     pt.cachedInputTokens += bucket.cachedInputTokens;
+    pt.cacheWriteTokens = (pt.cacheWriteTokens ?? 0) + (bucket.cacheWriteTokens ?? 0);
     pt.outputTokens += bucket.outputTokens;
     pt.totalTokens += bTotal;
     pt.costUsd = roundUsd(pt.costUsd + bucket.costUsd);
@@ -2353,100 +2444,64 @@ export function buildUsageDashboard(
     provSlot.tokens += bTotal;
     provSlot.costUsd = roundUsd(provSlot.costUsd + bucket.costUsd);
 
-    totalUncached += bucket.uncachedInputTokens;
-    totalCached += bucket.cachedInputTokens;
-    totalOutput += bucket.outputTokens;
-    totalCost = roundUsd(totalCost + bucket.costUsd);
-    totalReportedCost = roundUsd(totalReportedCost + bucket.reportedCostUsd);
-    totalTurns += bucket.turns;
-
-    const pAgg = providerTotals.get(bucket.provider) ?? {
-      uncachedInputTokens: 0,
-      cachedInputTokens: 0,
-      outputTokens: 0,
-      costUsd: 0,
-      reportedCostUsd: 0,
-      turns: 0,
-    };
-    pAgg.uncachedInputTokens += bucket.uncachedInputTokens;
-    pAgg.cachedInputTokens += bucket.cachedInputTokens;
-    pAgg.outputTokens += bucket.outputTokens;
-    pAgg.costUsd = roundUsd(pAgg.costUsd + bucket.costUsd);
-    pAgg.reportedCostUsd = roundUsd(pAgg.reportedCostUsd + bucket.reportedCostUsd);
-    pAgg.turns += bucket.turns;
+    add(total, bucket);
+    const pAgg = providerTotals.get(bucket.provider) ?? totals();
+    add(pAgg, bucket);
     providerTotals.set(bucket.provider, pAgg);
-
-    const mk = `${bucket.provider}::${bucket.model}`;
-    const mAgg = modelTotals.get(mk) ?? {
-      provider: bucket.provider,
-      model: bucket.model,
-      unpricedTokens: 0,
-      uncachedInputTokens: 0,
-      cachedInputTokens: 0,
-      outputTokens: 0,
-      costUsd: 0,
-      reportedCostUsd: 0,
-      turns: 0,
-    };
-    mAgg.unpricedTokens += bucket.unpricedTokens ?? 0;
-    mAgg.uncachedInputTokens += bucket.uncachedInputTokens;
-    mAgg.cachedInputTokens += bucket.cachedInputTokens;
-    mAgg.outputTokens += bucket.outputTokens;
-    mAgg.costUsd = roundUsd(mAgg.costUsd + bucket.costUsd);
-    mAgg.reportedCostUsd = roundUsd(mAgg.reportedCostUsd + bucket.reportedCostUsd);
-    mAgg.turns += bucket.turns;
+    const mk = JSON.stringify([bucket.provider, model]);
+    const mAgg = modelTotals.get(mk) ?? { ...totals(), provider: bucket.provider, model };
+    add(mAgg, bucket);
     modelTotals.set(mk, mAgg);
   }
 
-  const grandTotalTokens = totalUncached + totalCached + totalOutput;
-  const shareDenom = totalCost > 0 ? totalCost : grandTotalTokens;
-
-  const byProvider: UsageProviderBreakdown[] = [...providerTotals.entries()]
-    .map(([provider, v]) => {
-      const totalTokens = v.uncachedInputTokens + v.cachedInputTokens + v.outputTokens;
-      const inputTotal = v.uncachedInputTokens + v.cachedInputTokens;
-      const shareNum = totalCost > 0 ? v.costUsd : totalTokens;
-      return {
-        provider,
-        uncachedInputTokens: v.uncachedInputTokens,
-        cachedInputTokens: v.cachedInputTokens,
-        outputTokens: v.outputTokens,
-        totalTokens,
-        costUsd: v.costUsd,
-        reportedCostUsd: v.reportedCostUsd,
-        cacheHitRate: inputTotal > 0 ? v.cachedInputTokens / inputTotal : 0,
-        turns: v.turns,
-        sharePct: shareDenom > 0 ? Math.round((shareNum / shareDenom) * 1000) / 10 : 0,
-      };
-    })
-    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
-
+  function metrics(row: Totals) {
+    const totalTokens = tokenCount(row);
+    const input = totalTokens - row.outputTokens;
+    return {
+      ...row,
+      totalTokens,
+      cacheHitRate: row.incompleteCache || !input ? null : row.cachedInputTokens / input,
+    };
+  }
+  function breakdown(row: Totals) {
+    const values = metrics(row);
+    const numerator = total.costUsd > 0 ? row.costUsd : values.totalTokens;
+    const denominator = total.costUsd > 0 ? total.costUsd : tokenCount(total);
+    return {
+      ...values,
+      sharePct: denominator > 0 ? Math.round((numerator / denominator) * 1000) / 10 : 0,
+    };
+  }
+  const rank = (a: UsageProviderBreakdown, b: UsageProviderBreakdown) =>
+    b.costUsd - a.costUsd || b.totalTokens - a.totalTokens;
+  const byProvider = [...providerTotals]
+    .map(([provider, row]) => ({ provider, ...breakdown(row) }))
+    .sort(rank);
   const byModel: UsageModelBreakdown[] = [...modelTotals.values()]
-    .map((v) => {
-      const totalTokens = v.uncachedInputTokens + v.cachedInputTokens + v.outputTokens;
-      const inputTotal = v.uncachedInputTokens + v.cachedInputTokens;
-      const shareNum = totalCost > 0 ? v.costUsd : totalTokens;
-      return {
-        provider: v.provider,
-        model: v.model,
-        unpricedTokens: v.unpricedTokens,
-        uncachedInputTokens: v.uncachedInputTokens,
-        cachedInputTokens: v.cachedInputTokens,
-        outputTokens: v.outputTokens,
-        totalTokens,
-        costUsd: v.costUsd,
-        reportedCostUsd: v.reportedCostUsd,
-        cacheHitRate: inputTotal > 0 ? v.cachedInputTokens / inputTotal : 0,
-        turns: v.turns,
-        sharePct: shareDenom > 0 ? Math.round((shareNum / shareDenom) * 1000) / 10 : 0,
-      };
-    })
-    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
+    .map((row) => ({
+      provider: row.provider,
+      model: row.model,
+      ...breakdown(row),
+    }))
+    .sort(rank);
 
-  const allInput = totalUncached + totalCached;
+  const pendingModels = new Set<string>();
+  for (const item of options.inFlight ?? []) {
+    providerSet.add(item.provider);
+    if (filterProvider && item.provider !== filterProvider) continue;
+    modelSet.add(item.model);
+    if (filterModel && item.model === normalizeModelName(filterModel, item.provider))
+      modelSources.add(canonicalUsageSource(item.provider));
+    if (!offset && (!filterModel || item.model === normalizeModelName(filterModel, item.provider)))
+      pendingModels.add(item.model);
+  }
   const filterSource = filterProvider ? canonicalUsageSource(filterProvider) : '';
-  const quotas = buildQuotaCards(state, now, options).filter(
-    (q) => !filterSource || canonicalUsageSource(q.sourceId) === filterSource,
+  const quotas = buildQuotaCards(state, now, { ...options, model: filterModel }).filter(
+    (q) =>
+      (!filterSource || canonicalUsageSource(q.sourceId) === filterSource) &&
+      (!filterModel ||
+        (modelSources.has(canonicalUsageSource(q.sourceId)) &&
+          matchesWindowScope(q.sourceId, q.windowId, q.sourceId, filterModel))),
   );
 
   return {
@@ -2456,16 +2511,10 @@ export function buildUsageDashboard(
     rangeLabel: range.rangeLabel,
     rangeStartMs: range.rangeStartMs,
     rangeEndMs: range.rangeEndMs,
+    verifyClaudeUsage: state.verifyClaudeUsage === true,
+    pendingModels: [...pendingModels].sort(),
     summary: {
-      unpricedTokens: byModel.reduce((n, row) => n + (row.unpricedTokens ?? 0), 0),
-      uncachedInputTokens: totalUncached,
-      cachedInputTokens: totalCached,
-      outputTokens: totalOutput,
-      totalTokens: grandTotalTokens,
-      costUsd: totalCost,
-      reportedCostUsd: totalReportedCost,
-      cacheHitRate: allInput > 0 ? totalCached / allInput : 0,
-      turns: totalTurns,
+      ...metrics(total),
       activeModels: byModel.length,
       activeProviders: byProvider.length,
     },

@@ -94,12 +94,24 @@ export function normalizeModelName(
   model: string | null | undefined,
   provider?: string | null,
 ): string {
-  const clean = (model ?? '').trim();
-  if (clean) return clean;
+  let clean = (model ?? '').trim();
   const prov = (provider ?? '').trim();
   const slash = prov.indexOf('/');
-  if (slash >= 0 && prov.slice(slash + 1).trim()) return prov.slice(slash + 1).trim();
-  return 'unknown';
+  if (!clean && slash >= 0) clean = prov.slice(slash + 1).trim();
+  if (pricingProvider(normalizeProviderName(prov)) === 'anthropic') {
+    // Keep the full version (and any dated release). Never promote a family
+    // alias such as "fable" to whichever model happens to be newest.
+    const id = clean
+      .toLowerCase()
+      .replace(/^(?:anthropic|claude)\//, '')
+      .replace(/\[1m\]$/, '')
+      .replace(/[ ._]+/g, '-');
+    const match = /^(?:claude-)?((?:fable|opus|sonnet|haiku|mythos)(?:-\d+)*(?:-preview)?)$/.exec(
+      id,
+    );
+    if (match) return 'claude-' + match[1];
+  }
+  return clean || 'unknown';
 }
 
 /**
@@ -122,7 +134,9 @@ export function normalizeUsageTokens(
 
   let uncachedInputTokens = rawInput;
   const cachedInputTokens = rawCached;
-  if (INCLUSIVE_INPUT_PROVIDERS.has(prov) && rawCached > 0 && rawInput >= rawCached) {
+  if (INCLUSIVE_INPUT_PROVIDERS.has(prov)) {
+    // A partial snapshot can carry a cache read larger than its input.
+    // Count that read once, never convert input into a second charge.
     uncachedInputTokens = Math.max(0, rawInput - rawCached);
   }
 
@@ -142,11 +156,13 @@ function clampToken(value: number | undefined): number {
 function ruleScore(rule: ModelPriceRule, provider: string, model: string): number {
   const ruleProvider = rule.provider ? normalizeProviderName(rule.provider) : '';
   if (ruleProvider && ruleProvider !== provider) return -1;
-  const needle = rule.match.trim().toLowerCase();
+  const needle = normalizeModelName(rule.match, provider).toLowerCase();
   if (!needle) return -1;
   const hay = model.toLowerCase();
   const combined = `${provider}/${hay}`;
   if (hay === needle || combined === needle) return 1000 + needle.length + (ruleProvider ? 50 : 0);
+  // A versioned Claude override is a quote for that exact release.
+  if (pricingProvider(provider) === 'anthropic' && /^claude-[a-z]+-\d/.test(needle)) return -1;
   if (hay.startsWith(needle) || combined.startsWith(needle))
     return 500 + needle.length + (ruleProvider ? 50 : 0);
   if (hay.includes(needle) || combined.includes(needle))
@@ -173,16 +189,20 @@ export function resolveModelPrice(
   return best ?? builtinPrice(prov, mod);
 }
 
+interface UsageCostInput {
+  provider: string;
+  model: string;
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens?: number;
+  oneHourTokens?: number;
+  outputTokens: number;
+  reportedCostUsd?: number;
+  hasReportedCost?: boolean;
+}
+
 export function estimateUsageCost(
-  input: {
-    provider: string;
-    model: string;
-    uncachedInputTokens: number;
-    cachedInputTokens: number;
-    outputTokens: number;
-    reportedCostUsd?: number;
-    hasReportedCost?: boolean;
-  },
+  input: UsageCostInput,
   customRules: readonly ModelPriceRule[] = [],
 ): { costUsd: number; costSource: CostSource; matchedRuleId?: string } {
   if (
@@ -198,8 +218,20 @@ export function estimateUsageCost(
     return { costUsd: 0, costSource: 'unpriced' };
   }
 
+  const writes = input.cacheWriteTokens ?? 0;
+  const hour = input.oneHourTokens ?? 0;
+  if (
+    writes &&
+    (input.oneHourTokens == null ||
+      hour > writes ||
+      hour < 0 ||
+      pricingProvider(normalizeProviderName(input.provider)) !== 'anthropic')
+  ) {
+    return { costUsd: 0, costSource: 'unpriced' };
+  }
+  // Anthropic prompt caching: 5-minute writes cost 1.25x input, 1-hour writes 2x.
   const cost =
-    (input.uncachedInputTokens * rule.inputPerMillion +
+    ((input.uncachedInputTokens + (writes - hour) * 1.25 + hour * 2) * rule.inputPerMillion +
       input.cachedInputTokens * (rule.cachedInputPerMillion ?? 0) +
       input.outputTokens * rule.outputPerMillion) /
     1_000_000;
@@ -212,26 +244,24 @@ export function estimateUsageCost(
 }
 
 export function maxPlausibleTurnCostUsd(
-  input: {
-    provider: string;
-    model: string;
-    uncachedInputTokens: number;
-    cachedInputTokens: number;
-    outputTokens: number;
-  },
+  input: UsageCostInput,
   customRules: readonly ModelPriceRule[] = [],
 ): number | null {
   const rule = resolveModelPrice(input.provider, input.model, customRules);
   if (!rule) return null;
   const baseCost =
-    (input.uncachedInputTokens * rule.inputPerMillion +
+    ((input.uncachedInputTokens + (input.cacheWriteTokens ?? 0) * 2) * rule.inputPerMillion +
       input.cachedInputTokens * (rule.cachedInputPerMillion ?? rule.inputPerMillion) +
       input.outputTokens * rule.outputPerMillion) /
     1_000_000;
-  const cacheWriteAllowance =
-    ((input.uncachedInputTokens + input.cachedInputTokens * 0.4) * rule.inputPerMillion) /
-    1_000_000;
-  return roundUsd(Math.max((baseCost + cacheWriteAllowance) * 3, baseCost + 5));
+  // Retain the historical migration's generous ceiling for old events
+  // without write counts. This is never used as a billable quantity.
+  const legacyAllowance =
+    input.cacheWriteTokens === undefined
+      ? ((input.uncachedInputTokens + input.cachedInputTokens * 0.4) * rule.inputPerMillion) /
+        1_000_000
+      : 0;
+  return roundUsd(Math.max((baseCost + legacyAllowance) * 3, baseCost + 5));
 }
 
 export function roundUsd(value: number): number {

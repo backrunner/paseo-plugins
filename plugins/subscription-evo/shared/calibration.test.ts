@@ -1381,3 +1381,142 @@ test('dynamic estimation adapts to moderate quota shifts (2x up / 0.5x down), ti
   assert.equal(state.calibrationSamples[winKey]!.length, 3);
   assert.equal(state.calibrationSamples[winKey]![0]!.estimatedBudgetUsd, 1000);
 });
+test('model filters scope local costs before ranking without recalibrating account windows', () => {
+  const t = Date.UTC(2026, 11, 18, 6);
+  const state = freshTelemetryState(t);
+  const makeId = () => String(++i);
+  let i = 0;
+  const reports = (ts: number, usedPct: number) =>
+    ['weekly', 'weekly_model_fable', 'weekly_model_opus'].map((windowId) => ({
+      reportId: 'r',
+      sourceId: 'claude',
+      sourceLabel: 'Claude',
+      windowId,
+      windowLabel: windowId,
+      durationSeconds: 604800,
+      fetchedAt: ts,
+      usedPct,
+      remainingPct: 100 - usedPct,
+      resetsAt: new Date(t + 604800000).toISOString(),
+    }));
+  recordQuotaSnapshots(state, reports(t, 0), t, makeId);
+  const usage = {
+    ts: t + 120000,
+    agentId: 'a',
+    provider: 'claude',
+    uncachedInputTokens: 10,
+    cachedInputTokens: 80,
+    cacheWriteTokens: 10,
+    outputTokens: 25,
+    costSource: 'reported' as const,
+    mode: 'delta' as const,
+  };
+  appendUsageEvent(state, { ...usage, id: makeId(), model: 'claude-opus-5-5', costUsd: 8 });
+  appendUsageEvent(state, {
+    ...usage,
+    id: makeId(),
+    model: 'anthropic/claude-fable-5.2',
+    costUsd: 2,
+  });
+  const now = t + 600000;
+  recordQuotaSnapshots(state, reports(now, 10), now, makeId);
+  const dashboard = () =>
+    buildUsageDashboard(state, { connected: true, period: 'day', model: 'claude-fable-5-2' }, now);
+  const dash = dashboard();
+  assert.equal(dash.summary.totalTokens, 125);
+  assert.equal(dash.summary.cacheHitRate, 0.8);
+  assert.equal(dash.quotas.length, 2);
+  assert.equal(dash.quotas.find((x) => x.windowId === 'weekly')?.estimatedBudgetUsd, 100);
+  assert.equal(
+    dash.quotas.find((x) => x.windowId === 'weekly_model_fable')?.estimatedBudgetUsd,
+    20,
+  );
+  for (const q of dash.quotas) {
+    assert.equal(q.windowLocalCostUsd, 2);
+    assert.equal(q.windowLocalTokens, 125);
+    assert.deepEqual(
+      q.modelShares.map((m) => m.model),
+      ['claude-fable-5-2'],
+    );
+  }
+  state.recentEvents = [];
+  assert.deepEqual(
+    dashboard().quotas.map((q) => q.modelShares.map((x) => x.model)),
+    [['claude-fable-5-2'], ['claude-fable-5-2']],
+  );
+  assert.equal(
+    matchesWindowScope('claude', 'weekly_model_future', 'claude', 'claude-fable-5-2'),
+    false,
+  );
+  assert.equal(
+    matchesWindowScope('claude', 'weekly_model_opus', 'claude', 'my-opus-wrapper'),
+    false,
+  );
+  assert.equal(
+    matchesWindowScope('claude', 'weekly_model_fable_5_1', 'claude', 'claude-fable-5-2'),
+    false,
+  );
+  assert.equal(
+    matchesWindowScope('claude', 'weekly_model_fable', 'anthropic', 'Claude Fable 5.2'),
+    true,
+  );
+  assert.equal(
+    matchesWindowScope('claude', 'weekly_model_opus', 'claude', 'claude-fable-5-2'),
+    false,
+  );
+  assert.equal(
+    normalizeUsageTokens('codex', { inputTokens: 10, cachedInputTokens: 50 }).totalTokens,
+    50,
+  );
+});
+test('Claude estimates missing writes never train quota budgets from an incomplete price', () => {
+  const t = Date.UTC(2026, 11, 18, 6);
+  const state = freshTelemetryState(t);
+  let i = 0;
+  const makeId = () => String(++i);
+  const record = (ts: number, usedPct: number) =>
+    recordQuotaSnapshots(
+      state,
+      [
+        {
+          reportId: 'r',
+          sourceId: 'claude',
+          sourceLabel: 'Claude',
+          windowId: 'weekly_model_fable',
+          windowLabel: 'Fable',
+          durationSeconds: 604800,
+          fetchedAt: ts,
+          usedPct,
+          remainingPct: 100 - usedPct,
+          resetsAt: new Date(t + 604800000).toISOString(),
+        },
+      ],
+      ts,
+      makeId,
+    );
+  record(t, 0);
+  appendUsageEvent(state, {
+    id: 'u',
+    ts: t + 120000,
+    agentId: 'a',
+    provider: 'claude',
+    model: 'claude-fable-5-2',
+    uncachedInputTokens: 10,
+    cachedInputTokens: 80,
+    outputTokens: 25,
+    costSource: 'estimated',
+    costUsd: 5,
+    mode: 'delta',
+  });
+  record(t + 600000, 10);
+  const [card] = buildQuotaCards(state, t + 600000);
+  assert.equal(card?.estimatedBudgetUsd, null);
+  assert.equal(card?.windowLocalCostUsd, 5);
+  assert.equal(card?.windowPartialCost, true);
+  assert.equal(card?.modelShares[0]?.estimatedQuotaPct, null);
+  const data = buildUsageDashboard(state, { connected: true, period: 'day' }, t + 600000);
+  assert.equal(data.summary.partialCost, true);
+  assert.equal(data.summary.incompleteCache, true);
+  assert.equal(data.byModel[0]?.partialCost, true);
+  assert.equal(data.series.find((p) => p.totalTokens)?.partialCost, true);
+});

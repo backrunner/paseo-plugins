@@ -267,8 +267,9 @@ export const usageChartHtml = `<!doctype html>
               line('Tokens', pt.totalLabel);
               line(zh ? '预估费用' : 'Est. cost', pt.costLabel);
               if (pt.tokens) {
+                if (pt.writes) line(zh ? '缓存写入' : 'Cache writes', pt.writes);
                 const parts = el(tip, 'div', { class: 'parts' });
-                const labels = zh ? ['未缓存', '缓存', '输出'] : ['Input', 'Cached', 'Output'];
+                const labels = zh ? ['未缓存', '缓存读取', '输出'] : ['Input', 'Cache reads', 'Output'];
                 [pt.input, pt.cached, pt.output].forEach((n, i) => {
                   const part = el(parts, 'div', {});
                   el(part, 'div', {}, labels[i]);

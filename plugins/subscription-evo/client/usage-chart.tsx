@@ -26,11 +26,11 @@ export function formatUsdCompact(n: number): string {
 }
 
 export function estimate(
-  row: { costUsd: number; totalTokens: number; unpricedTokens?: number },
+  row: { costUsd: number; totalTokens: number; unpricedTokens?: number; partialCost?: boolean },
   unpricedLabel: string,
 ) {
-  if (!row.unpricedTokens) return formatUsdCompact(row.costUsd);
-  if (row.unpricedTokens === row.totalTokens) return unpricedLabel;
+  if (!row.unpricedTokens && !row.partialCost) return formatUsdCompact(row.costUsd);
+  if (row.unpricedTokens && row.unpricedTokens === row.totalTokens) return unpricedLabel;
   return formatUsdCompact(row.costUsd) + '+';
 }
 
@@ -60,7 +60,7 @@ export function UsageChartCard({
       cost ? entry.costUsd : entry.tokens;
     for (const point of series) {
       for (const [name, entry] of Object.entries(point.byProvider)) {
-        if (value(entry) > 0) totals.set(name, (totals.get(name) ?? 0) + entry.tokens);
+        if (value(entry) > 0) totals.set(name, (totals.get(name) ?? 0) + value(entry));
       }
     }
     // Keep every provider in the totals without repeating legend colors.
@@ -77,6 +77,7 @@ export function UsageChartCard({
       costLabel: estimate(pt, unpricedLabel),
       input: formatTokensCompact(pt.uncachedInputTokens),
       cached: formatTokensCompact(pt.cachedInputTokens),
+      writes: pt.cacheWriteTokens ? formatTokensCompact(pt.cacheWriteTokens) : null,
       output: formatTokensCompact(pt.outputTokens),
       segments: groups.map((group) => {
         const amount = group.reduce((sum, name) => {

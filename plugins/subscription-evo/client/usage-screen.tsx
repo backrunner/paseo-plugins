@@ -503,6 +503,18 @@ function UsageScreen({
             ) : null}
           </View>
         ) : null}
+        {data?.connected && data.pendingModels?.length ? (
+          <View
+            style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}
+            accessibilityLiveRegion="polite"
+          >
+            <Icon name="Clock" size={14} color={theme.colors.foregroundMuted} />
+            <Text style={[muted, { flex: 1 }]}>
+              {data.pendingModels.join(', ')} ·{' '}
+              {c('进行中，回合结束后结算用量', 'In progress. Usage settles after the turn.')}
+            </Text>
+          </View>
+        ) : null}
         {data && hasUsage ? (
           <>
             <UsageSummary {...controls} summary={data.summary} />
@@ -530,7 +542,7 @@ function UsageScreen({
               <UsageChartCard {...controls} metric={metric} locale={locale} dashboard={data} />
             </View>
           </>
-        ) : data?.connected ? (
+        ) : data?.connected && !data.pendingModels?.length ? (
           <View style={{ alignItems: 'center', gap: 10, paddingVertical: 40 }}>
             <Icon name="ChartColumn" color={theme.colors.foregroundMuted} size={26} />
             <Text style={body}>
@@ -566,6 +578,14 @@ function UsageScreen({
               </View>
             ) : null}
             <View style={columns ? { flex: 1, minWidth: 0 } : undefined}>
+              {model ? (
+                <Text style={[muted, { marginBottom: 8 }]}>
+                  {c(
+                    '额度与预估余额覆盖整个窗口，明细仅显示所选模型。',
+                    'Limits and estimates apply to the full subscription period. Local usage shows the selected model.',
+                  )}
+                </Text>
+              ) : null}
               <QuotaUsage theme={theme} quotas={data.quotas} />
             </View>
           </View>

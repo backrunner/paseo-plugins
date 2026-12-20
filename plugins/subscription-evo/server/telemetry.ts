@@ -13,7 +13,6 @@ import {
 } from '../shared/calibration';
 import {
   estimateUsageCost,
-  maxPlausibleTurnCostUsd,
   normalizeModelName,
   normalizeProviderName,
   normalizeUsageTokens,
@@ -30,6 +29,7 @@ import {
 } from '../shared/usage-model';
 import { quotaReadingTime, remainingCapacity } from '../shared/policy';
 import type { Agent, Bridge } from './bridge';
+import { readClaudeUsage, type ClaudeUsageDetails } from './claude-usage';
 import type { TelemetryStore } from './telemetry-store';
 
 const QUOTA_POLL_INTERVAL_MS = 5 * 60_000; // Matches Paseo daemon's 5-min built-in cache TTL
@@ -66,7 +66,7 @@ export type ObservedAgentInput = Pick<
   Agent,
   'id' | 'provider' | 'model' | 'lastUsage' | 'activeTurn' | 'internal'
 > &
-  Partial<Pick<Agent, 'runtimeInfo' | 'persistence' | 'usageScopeKey' | 'status'>>;
+  Partial<Pick<Agent, 'cwd' | 'runtimeInfo' | 'persistence' | 'usageScopeKey' | 'status'>>;
 
 function readRawSignature(usage: Agent['lastUsage']): RawUsageSignature | null {
   if (!usage) return null;
@@ -111,8 +111,54 @@ function finiteNonNeg(value: number | undefined): number {
 }
 
 function extractSessionId(agent: ObservedAgentInput): string | null {
-  return agent.persistence?.sessionId ?? agent.runtimeInfo?.sessionId ?? null;
+  const provider = normalizeProviderName(agent.provider);
+  if (
+    normalizeProviderName(agent.persistence?.provider) === provider &&
+    agent.persistence?.sessionId
+  )
+    return agent.persistence.sessionId;
+  return normalizeProviderName(agent.runtimeInfo?.provider) === provider
+    ? (agent.runtimeInfo?.sessionId ?? null)
+    : null;
 }
+
+// The picker can change before runtimeInfo refreshes, or while the prior turn
+// is finishing. Prefer an explicit Claude selection over a stale family. Runtime
+// resolution is useful for "default", family aliases and non-Claude providers.
+function selectedModel(agent: ObservedAgentInput, configured: string, pickerObserved: boolean) {
+  const provider = normalizeProviderName(agent.provider);
+  const runtime = agent.runtimeInfo;
+  const valid =
+    runtime &&
+    normalizeProviderName(runtime.provider) === provider &&
+    (!runtime.sessionId || runtime.sessionId === extractSessionId(agent));
+  const resolved = valid ? runtime.model?.trim() : undefined;
+  if (provider === 'claude' && configured.startsWith('claude-')) {
+    const actual = normalizeModelName(resolved, provider);
+    if (actual.startsWith(configured + '-') && !/-\d/.test(configured)) return actual;
+    if (
+      actual.startsWith('claude-') &&
+      actual !== configured &&
+      !configured.startsWith(actual + '-') &&
+      !pickerObserved
+    ) {
+      // A detached final snapshot offers no way to identify which side
+      // changed. Keep the cost in the account total without guessing a family.
+      return 'unknown';
+    }
+    return configured;
+  }
+  return resolved && !/^(default|unknown|auto)$/i.test(resolved)
+    ? normalizeModelName(resolved, provider)
+    : configured;
+}
+
+type Observation = {
+  seedOnly?: boolean;
+  turnId?: string | null;
+  turnEnded?: boolean;
+  details?: ClaudeUsageDetails;
+};
 
 function toBaselineRecord(tracker: AgentUsageTracker, ts: number): AgentBaselineRecord {
   return {
@@ -167,15 +213,20 @@ export function extractQuotaWindows(entries: readonly UsageReportEntry[]): Incom
 }
 
 /**
- * Pure Paseo-side token usage & Mode A quota auto-calibration collector.
+ * Paseo token usage and quota calibration collector.
  *
- * - Never scans external CLI files on disk.
+ * - Optional Claude verification reads only the exact local session on new results.
  * - Never triggers `forceRefresh: true` upstream quota calls (only reads Paseo's 5-min cache
  *   and piggybacks on reports already fetched by UsageMonitor).
  */
 export class TelemetryCollector {
   private trackers = new Map<string, AgentUsageTracker>();
   private liveSeeded = new Set<string>();
+  private runningTurns = new Map<
+    string,
+    { turnId: string; provider: string; sessionId: string | null; model: string; selection: string }
+  >();
+  private verifying = new Map<string, Promise<void>>();
   private turnStartTimes = new Map<string, number>();
   private stopObserver: (() => void) | null = null;
   private quotaTimer: ReturnType<typeof setInterval> | null = null;
@@ -183,12 +234,14 @@ export class TelemetryCollector {
   private lastQuotaPollAt = 0;
   private quotaPollInFlight: Promise<void> | null = null;
   private stopped = false;
+  private closing = false;
 
   constructor(
     readonly store: TelemetryStore,
     private readonly bridge: Pick<Bridge, 'snapshot' | 'cachedUsageList' | 'observeAgents'>,
     private readonly now: () => number = Date.now,
     private readonly makeId: () => string = randomUUID,
+    private readonly verifyUsage = readClaudeUsage,
   ) {}
 
   start(): void {
@@ -198,16 +251,19 @@ export class TelemetryCollector {
         onSnapshot: (agents) => {
           for (const agent of agents) {
             // Seed existing agents on connect/reconnect without fabricating usage spikes.
-            this.observeAgent(agent, { seedOnly: !this.liveSeeded.has(agent.id) });
+            void this.observeLive(agent, { seedOnly: !this.liveSeeded.has(agent.id) })?.catch(
+              () => {},
+            );
           }
           // Now that live in-flight turns are known across all active agents, settle any
           // previously deferred or migrated quota snapshots whose blocking turns have finished.
           this.settleInFlightCalibrations();
         },
         onUpsert: (agent) => {
-          this.observeAgent(agent, { seedOnly: false });
+          void this.observeLive(agent)?.catch(() => {});
         },
         onRemove: (agentId) => {
+          this.runningTurns.delete(agentId);
           this.trackers.delete(agentId);
           this.liveSeeded.delete(agentId);
           if (this.turnStartTimes.delete(agentId)) {
@@ -232,7 +288,7 @@ export class TelemetryCollector {
   }
 
   async stop(): Promise<void> {
-    this.stopped = true;
+    this.closing = true;
     this.stopObserver?.();
     this.stopObserver = null;
     if (this.initialQuotaTimer) {
@@ -243,6 +299,8 @@ export class TelemetryCollector {
       clearInterval(this.quotaTimer);
       this.quotaTimer = null;
     }
+    await Promise.allSettled(this.verifying.values());
+    this.stopped = true;
     await this.store.close();
   }
 
@@ -287,7 +345,7 @@ export class TelemetryCollector {
       if (!tracker || STEP_BASED_PROVIDERS.has(tracker.provider)) continue;
       out.push({
         provider: tracker.provider,
-        model: tracker.model,
+        model: this.runningTurns.get(agentId)?.model ?? tracker.model,
         reportId: tracker.reportId,
         sinceTs,
       });
@@ -311,6 +369,7 @@ export class TelemetryCollector {
    */
   onAgentInactive(agentId: string): void {
     if (this.stopped) return;
+    this.runningTurns.delete(agentId);
     if (this.turnStartTimes.delete(agentId)) {
       this.settleInFlightCalibrations();
     }
@@ -350,14 +409,14 @@ export class TelemetryCollector {
         before === this.hydrateTracker(agentId)?.lastRaw &&
         (!turnId || !snap.activeTurn || turnId === snap.activeTurn.turnId)
       ) {
-        this.observeAgent(snap, { seedOnly: false, turnId: turnId ?? null, turnEnded: true });
+        await this.observeLive(snap, { turnId: turnId ?? null, turnEnded: true });
       }
     } catch {
       // Ignore transient host errors.
     }
-    if (this.turnStartTimes.delete(agentId)) {
-      this.settleInFlightCalibrations();
-    }
+    await this.verifying.get(agentId);
+    const running = this.runningTurns.get(agentId);
+    if (!running || !turnId || running.turnId === turnId) this.onAgentInactive(agentId);
     if (this.now() - this.lastQuotaPollAt >= TURN_AFTER_QUOTA_THROTTLE_MS) {
       void this.pollCachedQuota();
     }
@@ -480,8 +539,55 @@ export class TelemetryCollector {
     }
   }
 
+  // Preserve upsert/turn.after order while a local Claude result is being
+  // checked. Other sessions and all ordinary streaming snapshots stay synchronous.
+  private observeLive(agent: ObservedAgentInput, options: Observation = {}) {
+    if (this.closing) return;
+    if (!this.store.state.verifyClaudeUsage && !this.verifying.size) {
+      this.observeAgent(agent, options);
+      return;
+    }
+    const prior = this.verifying.get(agent.id);
+    const raw = readRawSignature(agent.lastUsage);
+    const needsCheck = () => {
+      if (
+        !this.store.state.verifyClaudeUsage ||
+        options.seedOnly ||
+        !raw ||
+        agent.internal ||
+        normalizeProviderName(agent.provider) !== 'claude'
+      )
+        return false;
+      const prev = this.hydrateTracker(agent.id);
+      return (
+        !prev ||
+        !sameRawTokens(prev.lastRaw, raw) ||
+        (prev.lastRaw.hasReportedCost && raw.totalCostUsd > prev.lastReportedCostUsd)
+      );
+    };
+    if (!prior && !needsCheck()) {
+      this.observeAgent(agent, options);
+      return;
+    }
+    const work = (async () => {
+      await prior;
+      if (this.stopped) return;
+      let details: ClaudeUsageDetails | undefined;
+      if (raw && needsCheck()) {
+        details = await this.verifyUsage(agent.cwd, extractSessionId(agent), raw, this.now()).catch(
+          () => undefined,
+        );
+      }
+      this.observeAgent(agent, { ...options, details });
+    })().finally(() => {
+      if (this.verifying.get(agent.id) === work) this.verifying.delete(agent.id);
+    });
+    this.verifying.set(agent.id, work);
+    return work;
+  }
+
   /**
-   * Core pure-Paseo token delta/step extractor.
+   * Token delta/step extractor for runtime snapshots.
    *
    * - Codex / OpenAI: `lastUsage` represents each individual model step (`last_token_usage`),
    *   so every distinct non-zero step change is recorded directly (`mode: 'step'`).
@@ -491,20 +597,57 @@ export class TelemetryCollector {
    *   - `totalCostUsd` (when reported by Claude or ACP `usage_update`) is session-cumulative across turns,
    *     so we track `lastReportedCostUsd` independently and persist it across reloads and idle session closes.
    */
-  observeAgent(
-    agent: ObservedAgentInput,
-    options: { seedOnly?: boolean; turnId?: string | null; turnEnded?: boolean } = {},
-  ): boolean {
+  observeAgent(agent: ObservedAgentInput, options: Observation = {}): boolean {
     if (this.stopped || agent.internal) return false;
     this.liveSeeded.add(agent.id);
 
     const raw = readRawSignature(agent.lastUsage);
     const provider = normalizeProviderName(agent.provider);
-    const model = normalizeModelName(agent.runtimeInfo?.model ?? agent.model, agent.provider);
     const sessionId = extractSessionId(agent);
     const usageScopeKey = agent.usageScopeKey ?? null;
-    const turnId = options.turnId ?? agent.activeTurn?.turnId ?? null;
     const isStepProvider = STEP_BASED_PROVIDERS.has(provider);
+    const running = this.runningTurns.get(agent.id);
+    const sameSession =
+      running?.provider === provider &&
+      (!running.sessionId || !sessionId || running.sessionId === sessionId);
+    const turnId =
+      options.turnId ?? agent.activeTurn?.turnId ?? (sameSession ? running.turnId : null);
+    const existing = this.hydrateTracker(agent.id);
+    // Keep the choice made at the start, not the runtime resolution from
+    // the previous turn. Auto and family aliases can resolve much later.
+    const active =
+      sameSession && running.turnId === turnId && provider === 'claude' ? running : null;
+    const selection = active?.selection ?? normalizeModelName(agent.model, agent.provider);
+    const pickerObserved =
+      !!active ||
+      !!agent.activeTurn ||
+      !raw ||
+      (!!existing && sameRawSignature(existing.lastRaw, raw));
+    let model = selectedModel(agent, selection, pickerObserved);
+    if (
+      active &&
+      active.model.startsWith('claude-') &&
+      (!model.startsWith('claude-') || active.model.startsWith(model + '-'))
+    ) {
+      // Idle snapshots may drop runtimeInfo or only retain the family alias.
+      model = active.model;
+    }
+    const turnFinished =
+      Boolean(options.turnEnded) ||
+      (!agent.activeTurn && (!agent.status || !['running', 'initializing'].includes(agent.status)));
+    if (turnFinished || !sameSession) this.runningTurns.delete(agent.id);
+    if (running && (!sameSession || running.turnId !== turnId))
+      this.turnStartTimes.delete(agent.id);
+    if (agent.activeTurn && !turnFinished) {
+      this.runningTurns.set(agent.id, {
+        turnId: agent.activeTurn.turnId,
+        selection,
+        model,
+        sessionId,
+        provider,
+      });
+    }
+    if (options.details) model = options.details.model;
 
     // Track turn start times for non-step providers so long turns match mid-turn quota ticks
     if (!isStepProvider) {
@@ -524,7 +667,6 @@ export class TelemetryCollector {
       }
     }
 
-    const existing = this.hydrateTracker(agent.id);
     if (
       existing &&
       usageScopeKey &&
@@ -581,7 +723,7 @@ export class TelemetryCollector {
         if (existing.provider !== provider || sessionChanged) {
           existing.lastReportedCostUsd = 0;
           existing.costBaselineUnknown = Boolean(options.seedOnly && sessionId && !isStepProvider);
-          existing.reportId = existing.provider !== provider ? null : existing.reportId;
+          existing.reportId = null;
         }
         existing.provider = provider;
         existing.model = model;
@@ -611,14 +753,24 @@ export class TelemetryCollector {
         : existing && existing.provider === provider && !sessionChanged
           ? existing.lastReportedCostUsd
           : 0;
+      // Claude publishes usage at completion. A turn in progress still
+      // carries the last completed turn's counters across a plugin reload.
+      const priorResult = provider === 'claude' && agent.activeTurn;
+      const priorTracker =
+        existing &&
+        existing.provider === provider &&
+        !sessionChanged &&
+        sameRawSignature(existing.lastRaw, raw)
+          ? existing
+          : undefined;
       const tracker: AgentUsageTracker = {
         provider,
         model,
         sessionId: sessionId ?? existing?.sessionId ?? null,
         usageScopeKey: usageScopeKey ?? existing?.usageScopeKey ?? null,
         reportId: existing && existing.provider === provider ? existing.reportId : null,
-        lastTurnId: turnId,
-        countedTurnId: turnId,
+        lastTurnId: priorResult ? (priorTracker?.lastTurnId ?? null) : turnId,
+        countedTurnId: priorResult ? (priorTracker?.countedTurnId ?? null) : turnId,
         lastRaw: raw,
         lastNormalized: {
           uncachedInputTokens: norm.uncachedInputTokens,
@@ -626,7 +778,7 @@ export class TelemetryCollector {
           outputTokens: norm.outputTokens,
         },
         lastReportedCostUsd: preservedCost,
-        costBaselineUnknown: false,
+        costBaselineUnknown: provider === 'claude' && !raw.hasReportedCost,
       };
       this.trackers.set(agent.id, tracker);
       this.persistBaselineOnly(agent.id, tracker);
@@ -635,9 +787,6 @@ export class TelemetryCollector {
 
     const nowTs = this.now();
     const observedTurnStart = this.turnStartTimes.get(agent.id);
-    const turnFinished =
-      Boolean(options.turnEnded) ||
-      (!agent.activeTurn && (!agent.status || agent.status !== 'running'));
 
     if (!existing) {
       const tracker: AgentUsageTracker = {
@@ -655,7 +804,7 @@ export class TelemetryCollector {
           outputTokens: norm.outputTokens,
         },
         lastReportedCostUsd: raw.hasReportedCost ? raw.totalCostUsd : 0,
-        costBaselineUnknown: false,
+        costBaselineUnknown: provider === 'claude' && !raw.hasReportedCost,
       };
       this.trackers.set(agent.id, tracker);
       const startedAt =
@@ -681,24 +830,37 @@ export class TelemetryCollector {
         hasReportedCost: raw.hasReportedCost,
         mode: isStepProvider ? 'step' : 'delta',
         isNewTurn: true,
+        details: options.details,
         tracker,
         settleDeferred: !isStepProvider && turnFinished,
       });
     }
 
     // Exact duplicate snapshot (e.g. agent_update followed by agent.turn.after fetch) -> ignore!
-    if (
-      sameRawSignature(existing.lastRaw, raw) &&
-      existing.provider === provider &&
-      existing.model === model
-    ) {
+    if (sameRawSignature(existing.lastRaw, raw)) {
+      // Paseo retains lastUsage on picker and lifecycle changes. Updating
+      // metadata must not move the old charge into another model's bucket.
+      if (
+        existing.provider !== provider ||
+        (existing.sessionId && sessionId && existing.sessionId !== sessionId)
+      ) {
+        existing.lastReportedCostUsd = 0;
+        existing.reportId = null;
+        existing.costBaselineUnknown = !isStepProvider;
+      }
+      existing.provider = provider;
+      existing.model = model;
+      existing.sessionId = sessionId ?? existing.sessionId;
+      existing.usageScopeKey = usageScopeKey ?? existing.usageScopeKey;
+      this.persistBaselineOnly(agent.id, existing);
       if (!isStepProvider && turnFinished && this.turnStartTimes.delete(agent.id)) {
         this.settleInFlightCalibrations();
       }
       return false;
     }
 
-    const providerOrModelChanged = existing.provider !== provider || existing.model !== model;
+    const providerChanged = existing.provider !== provider;
+    const providerOrModelChanged = providerChanged || existing.model !== model;
     const sessionChanged = Boolean(
       existing.sessionId && sessionId && existing.sessionId !== sessionId,
     );
@@ -713,8 +875,18 @@ export class TelemetryCollector {
     let deltaReportedCost: number | undefined;
     let effectiveHasReportedCost = false;
 
+    // Two Claude turns can have identical token counts. A new result with
+    // a rising cumulative bill is evidence of a new turn, unlike a picker change.
+    const repeatedCounts =
+      provider === 'claude' &&
+      existing.lastRaw.hasReportedCost &&
+      raw.totalCostUsd > existing.lastReportedCostUsd &&
+      (turnId === null || isNewTurn);
     const tokensUnchanged =
-      sameRawTokens(existing.lastRaw, raw) && !providerOrModelChanged && !sessionChanged;
+      sameRawTokens(existing.lastRaw, raw) &&
+      !sessionChanged &&
+      !providerChanged &&
+      !repeatedCounts;
 
     if (isStepProvider) {
       if (!tokensUnchanged) {
@@ -755,25 +927,10 @@ export class TelemetryCollector {
 
       if (raw.hasReportedCost) {
         if (existing.costBaselineUnknown) {
-          // Unloaded pre-existing session resumed for the first time: `raw.totalCostUsd` includes
-          // all historical turns of that session. Guard against dumping historical cost into one turn.
-          const maxSingleTurn = maxPlausibleTurnCostUsd(
-            {
-              provider,
-              model,
-              uncachedInputTokens: deltaUncached,
-              cachedInputTokens: deltaCached,
-              outputTokens: deltaOutput,
-            },
-            this.store.state.pricingOverrides,
-          );
-          if (maxSingleTurn !== null && raw.totalCostUsd > maxSingleTurn) {
-            deltaReportedCost = undefined;
-            effectiveHasReportedCost = false;
-          } else {
-            deltaReportedCost = raw.totalCostUsd;
-            effectiveHasReportedCost = true;
-          }
+          // A resumed session total has no known origin. Even a plausible
+          // amount may include earlier turns. Price this turn by its tokens
+          // and use the new cumulative value only as the next baseline.
+          deltaReportedCost = undefined;
         } else if (
           !sessionChanged &&
           existing.provider === provider &&
@@ -788,9 +945,7 @@ export class TelemetryCollector {
       }
     }
 
-    if (existing.provider !== provider) {
-      existing.reportId = null;
-    }
+    if (providerChanged || sessionChanged) existing.reportId = null;
     existing.provider = provider;
     existing.model = model;
     existing.sessionId = sessionId ?? (sessionChanged ? null : existing.sessionId);
@@ -808,7 +963,11 @@ export class TelemetryCollector {
     if (raw.hasReportedCost) {
       existing.lastReportedCostUsd = raw.totalCostUsd;
       existing.costBaselineUnknown = false;
-    } else if (sessionChanged || providerOrModelChanged) {
+    } else if (provider === 'claude' && (deltaUncached || deltaCached || deltaOutput)) {
+      // An estimated turn bridges a gap in the cumulative series. Subtracting
+      // an older total on the next turn would bill this one again.
+      existing.costBaselineUnknown = true;
+    } else if (sessionChanged || providerChanged) {
       existing.lastReportedCostUsd = 0;
       existing.costBaselineUnknown = false;
     }
@@ -850,6 +1009,7 @@ export class TelemetryCollector {
       hasReportedCost: effectiveHasReportedCost,
       mode: isStepProvider ? 'step' : 'delta',
       isNewTurn,
+      details: options.details,
       tracker: existing,
       settleDeferred: !isStepProvider && turnFinished,
     });
@@ -861,6 +1021,14 @@ export class TelemetryCollector {
       saved &&
       saved.provider === tracker.provider &&
       saved.model === tracker.model &&
+      saved.lastTurnId === tracker.lastTurnId &&
+      saved.countedTurnId === tracker.countedTurnId &&
+      (saved.sessionId ?? null) === tracker.sessionId &&
+      sameRawTokens(
+        { ...saved.lastRaw, hasReportedCost: !!saved.lastRaw.hasReportedCost },
+        tracker.lastRaw,
+      ) &&
+      saved.lastRaw.totalCostUsd === tracker.lastRaw.totalCostUsd &&
       Math.abs(saved.lastReportedCostUsd - tracker.lastReportedCostUsd) < 1e-9 &&
       Boolean(saved.costBaselineUnknown) === tracker.costBaselineUnknown &&
       (saved.reportId ?? null) === tracker.reportId
@@ -889,6 +1057,7 @@ export class TelemetryCollector {
     hasReportedCost: boolean;
     mode: 'delta' | 'step';
     isNewTurn: boolean;
+    details?: ClaudeUsageDetails;
     tracker: AgentUsageTracker;
     settleDeferred: boolean;
   }): boolean {
@@ -896,6 +1065,8 @@ export class TelemetryCollector {
       {
         provider: input.provider,
         model: input.model,
+        cacheWriteTokens: input.details?.cacheWriteTokens,
+        oneHourTokens: input.details?.oneHourTokens,
         uncachedInputTokens: input.uncachedInputTokens,
         cachedInputTokens: input.cachedInputTokens,
         outputTokens: input.outputTokens,
@@ -920,6 +1091,7 @@ export class TelemetryCollector {
           provider: input.provider,
           model: input.model,
           turnId: input.turnId,
+          ...(input.details ? { cacheWriteTokens: input.details.cacheWriteTokens } : {}),
           uncachedInputTokens: input.uncachedInputTokens,
           cachedInputTokens: input.cachedInputTokens,
           outputTokens: input.outputTokens,

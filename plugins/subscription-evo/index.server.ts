@@ -385,6 +385,14 @@ export default function contribute(server: PluginServerContext) {
     const rules = await telemetry.savePricing(input.rules);
     return { ok: true, rules };
   });
+  server.handle(rpc.usageVerification, async ({ enabled }) => {
+    await requireEngine();
+    if (!telemetry) throw new Error('Telemetry store unavailable');
+    await telemetry.store.mutateAndFlush((state) => {
+      state.verifyClaudeUsage = enabled;
+    });
+    return { enabled };
+  });
   server.handle(rpc.usageManage, async (input) => {
     await requireEngine();
     if (!telemetry) throw new Error('Telemetry store unavailable');

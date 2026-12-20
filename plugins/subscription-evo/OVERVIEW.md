@@ -18,9 +18,13 @@ Requires Paseo 0.21.1 or later. Scheduled delivery checks the host’s support f
 
 Open **Token usage** from the sidebar or Command Center. Choose a day, week, or month and filter by provider or model. Switching between **Tokens** and **Cost** updates both the chart and model ranking. Expand a model to see input, cache, and output counts.
 
-Usage comes from Paseo runtime events. The plugin does not scan external CLI logs. Subscription limits reflect the latest cached reports even when viewing past usage. Estimates use changes in reported quota and local usage without additional provider requests. Estimated API costs may differ from actual charges.
+Usage comes from Paseo runtime events. Claude turns appear as pending until the result arrives. The model filter narrows local contributions and hides unrelated model limits. Shared limits and budget estimates still cover the full account window. Subscription limits reflect the latest cached reports even when viewing past usage. Estimates use changes in reported quota and local usage without additional provider requests. Estimated API costs may differ from actual charges.
 
 Under **Settings → Plugins → SubscriptionEvo → Pricing & data**, set prices for future estimates or export and clear usage history. Exported JSON includes account labels and conversation IDs.
+
+**Verify local Claude usage** is off by default. When enabled, new Claude results can be checked against the matching Claude Code file under `~/.claude/projects` on the host. Evo reads up to 32 MiB from the end of that file, checks the session, time, input, cache reads and output, and keeps usage data only. It does not save conversation text or rewrite older events. A verified multi-model result with a single bill is marked `mixed`. Unresolved model conflicts are marked `unknown`.
+
+Codex input already includes cache reads. Claude counts input, cache reads and writes separately. If writes are unavailable, totals include only known tokens and the hit rate is unavailable. Estimates missing writes do not train the budget model. With verified lifetimes, five-minute and one-hour writes use 1.25 and 2 times the input price respectively. When a resumed session lacks a previous cost reading, the first new result starts a fresh baseline and its cost is estimated from that turn.
 
 Choose **Built-in prices → View** to search by model or provider. The date links to the LiteLLM snapshot. Reported costs take precedence over custom prices, followed by built-in base text rates. These rates exclude long-context tiers, media and extra fees. A dash indicates a missing rate. Usage that needs that rate is marked unpriced.
 

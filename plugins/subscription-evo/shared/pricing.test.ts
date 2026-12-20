@@ -65,3 +65,33 @@ test('Paseo aliases resolve exact IDs without inheriting a sibling or foreign ve
   };
   assert.equal(resolveModelPrice('codex', 'gpt-5.4', [override]), override);
 });
+test('Claude versions resolve to their own prices and cache write lifetimes are priced separately', () => {
+  const rule = {
+    id: 'own',
+    provider: 'claude',
+    match: 'claude-fable-5',
+    inputPerMillion: 4,
+    cachedInputPerMillion: 0.2,
+    outputPerMillion: 20,
+  };
+  for (const model of ['anthropic/CLAUDE-FABLE-5.2[1m]', 'Claude Fable 5.2', 'fable-5-2']) {
+    assert.equal(
+      resolveModelPrice('claude', model, [rule])?.id,
+      'builtin:anthropic/claude-fable-5-2',
+    );
+    const usage = {
+      provider: 'claude',
+      model,
+      uncachedInputTokens: 1000000,
+      cachedInputTokens: 1000000,
+      outputTokens: 1000000,
+      cacheWriteTokens: 2000000,
+    };
+    assert.equal(estimateUsageCost(usage).costSource, 'unpriced');
+    assert.equal(estimateUsageCost({ ...usage, oneHourTokens: 1000000 }).costUsd, 74.2);
+    assert.equal(estimateUsageCost({ ...usage, reportedCostUsd: 2 }).costUsd, 2);
+  }
+  assert.equal(resolveModelPrice('claude', 'fable'), null);
+  assert.equal(resolveModelPrice('claude', 'claude-fable-5-99'), null);
+  assert.equal(resolveModelPrice('claude', 'claude-opus-5.5', [rule])?.inputPerMillion, 4);
+});

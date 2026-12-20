@@ -7,6 +7,7 @@ import {
   SettingsAction,
   SettingsCard,
   SettingsSection,
+  SettingsSwitch,
   TextInput,
   copyText,
   useToast,
@@ -32,6 +33,7 @@ function Pricing({ theme, layout, host }: PluginSurfaceProps) {
   const queryClient = useQueryClient();
   const fetchDashboard = useRpc(rpc.usageDashboard);
   const savePricing = useRpc(rpc.usagePricingSave);
+  const verification = useRpc(rpc.usageVerification);
   const manage = useRpc(rpc.usageManage);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
@@ -96,7 +98,17 @@ function Pricing({ theme, layout, host }: PluginSurfaceProps) {
       else setError(c('操作失败，请重试。', 'Action failed. Try again.'));
     },
   });
-  const busy = save.isPending || changeData.isPending;
+  const verify = useMutation({
+    mutationFn: (enabled: boolean) => verification({ enabled }),
+    onSuccess: async ({ enabled }) => {
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData<typeof query.data>(queryKey, (data) =>
+        data ? { ...data, verifyClaudeUsage: enabled } : data,
+      );
+    },
+    onError: () => toast.error(c('未能保存设置', 'Could not save setting')),
+  });
+  const busy = save.isPending || changeData.isPending || verify.isPending;
   const disabled = busy || !query.data?.connected || query.isError;
   const controls = { theme, compact: layout.compact, busy };
   const body = { color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14 };
@@ -166,6 +178,16 @@ function Pricing({ theme, layout, host }: PluginSurfaceProps) {
       </SettingsSection>
       <SettingsSection title={c('用量数据', 'Usage data')}>
         <SettingsCard>
+          <SettingsSwitch
+            label={c('核对 Claude 本地用量', 'Verify local Claude usage')}
+            hint={c(
+              '新回合结束时读取主机上对应的 Claude Code 会话文件，核对模型和缓存写入。仅保存用量数据，不保存聊天内容。',
+              'Read the matching Claude Code session file on the host after new turns to verify the model and cache writes. Only usage data is saved.',
+            )}
+            value={!!query.data?.verifyClaudeUsage}
+            disabled={disabled}
+            onValueChange={(enabled) => verify.mutate(enabled)}
+          />
           <SettingsAction
             label={c('导出用量', 'Export usage')}
             hint={c('包含账户标识和会话 ID', 'Includes account labels and conversation IDs')}

@@ -346,6 +346,7 @@ async function clientFixture({
         trackingSinceMs: Date.now() - 86_400_000,
       };
     }
+    if (contract.name === 'usage.verification') return { enabled: input.enabled };
     if (contract.name === 'usage.pricing.save') {
       if (fail) throw new Error('Write failed');
       return { ok: true, rules: input.rules };
@@ -2460,6 +2461,98 @@ test('ScheduleLaunch stays hidden on running agent composers and LaunchCard show
       .map((node) => node.props.children)
       .filter((v) => typeof v === 'string');
     assert.ok(texts.some((t) => t.includes('新建工作区 · Worktree · feat/auto')));
+  } finally {
+    await f.dispose();
+  }
+});
+test('local Claude usage verification is off by default and requires a settings action', async () => {
+  const f = await clientFixture({ surface: 'pricing' });
+  try {
+    const label = 'Verify local Claude usage';
+    const toggle = () => setting(f, 'SettingsSwitch', label);
+    assert.equal(toggle().value, false);
+    assert.ok(!f.usageRequests.some((x) => x.name === 'usage.verification'));
+    await toggleRule(f, label, true);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    assert.equal(toggle().value, true);
+    await toggleRule(f, label, false);
+    assert.deepEqual(
+      f.usageRequests.filter((x) => x.name === 'usage.verification').map((x) => x.input.enabled),
+      [true, false],
+    );
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('pending models appear before the first result and do not fabricate a zero-usage period', async () => {
+  const f = await clientFixture({
+    surface: 'usage-screen',
+    compact: true,
+    usageResponse: () => ({
+      connected: true,
+      byModel: [],
+      pendingModels: ['claude-fable-5-2'],
+      quotas: [],
+      rangeLabel: 'Today',
+    }),
+  });
+  try {
+    assert.match(usageTexts(f), /claude-fable-5-2.*In progress/);
+    assert.doesNotMatch(usageTexts(f), /No usage in this period/);
+    await f.setLocale('zh-CN');
+    assert.match(usageTexts(f), /回合结束后结算用量/);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('incomplete cache data shows known counts and partial estimates without a false hit rate', async () => {
+  const summary = {
+    incompleteCache: true,
+    partialCost: true,
+    cacheHitRate: null,
+    cacheWriteTokens: 10,
+    uncachedInputTokens: 10,
+    cachedInputTokens: 80,
+    outputTokens: 20,
+    totalTokens: 120,
+    costUsd: 3,
+    reportedCostUsd: 2,
+    turns: 2,
+    activeProviders: 1,
+    activeModels: 1,
+  };
+  const f = await clientFixture({
+    surface: 'usage-screen',
+    compact: true,
+    usageResponse: () => ({
+      connected: true,
+      rangeLabel: 'Today',
+      summary,
+      series: [],
+      byModel: [{ ...summary, model: 'claude-fable-5-2', provider: 'claude' }],
+      quotas: [],
+      availableProviders: ['claude'],
+      availableModels: ['claude-fable-5-2'],
+    }),
+  });
+  try {
+    assert.match(
+      usageTexts(f),
+      /Known tokens\n120\nPartial est. cost\n\$3\.00\+\nCache hit rate\n—/,
+    );
+    const expand = f.renderer.root
+      .findAllByType('Pressable')
+      .find((node) =>
+        node.findAllByType('Text').some((child) => child.props.children === 'Known tokens'),
+      );
+    await act(async () => expand.props.onPress());
+    assert.match(usageTexts(f), /Cache writes\nAt least 10/);
+    await f.setLocale('zh-CN');
+    assert.match(usageTexts(f), /缺少部分缓存写入量/);
   } finally {
     await f.dispose();
   }

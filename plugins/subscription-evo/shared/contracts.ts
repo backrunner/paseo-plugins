@@ -187,6 +187,11 @@ export const usagePricingSave = defineRpc({
   }),
   output: z.object({ ok: z.boolean(), rules: z.array(ModelPriceRule) }),
 });
+export const usageVerification = defineRpc({
+  name: 'usage.verification',
+  input: z.object({ enabled: z.boolean() }),
+  output: z.object({ enabled: z.boolean() }),
+});
 export const usageManage = defineRpc({
   name: 'usage.manage',
   input: z.object({

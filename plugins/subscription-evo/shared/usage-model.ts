@@ -7,6 +7,7 @@ export type UsagePeriod = z.infer<typeof UsagePeriod>;
 export const CostSourceSchema = z.enum(['reported', 'estimated', 'unpriced']);
 
 export const UsageEventRecord = z.object({
+  cacheWriteTokens: z.number().int().nonnegative().optional(),
   id: z.string().min(1),
   ts: z.number().int().nonnegative(),
   startedAt: z.number().int().nonnegative().optional(),
@@ -25,6 +26,9 @@ export const UsageEventRecord = z.object({
 export type UsageEventRecord = z.infer<typeof UsageEventRecord>;
 
 export const UsageBucket = z.object({
+  partialCost: z.boolean().optional(),
+  cacheWriteTokens: z.number().int().nonnegative().optional(),
+  incompleteCache: z.boolean().optional(),
   unpricedTokens: z.number().int().nonnegative().optional(),
   key: z.string().min(1),
   provider: z.string().min(1),
@@ -109,6 +113,7 @@ export const AgentBaselineRecord = z.object({
 export type AgentBaselineRecord = z.infer<typeof AgentBaselineRecord>;
 
 export const TelemetryState = z.object({
+  verifyClaudeUsage: z.boolean().optional(),
   version: z.literal(1),
   calibrationVersion: z.number().int().nonnegative().optional(),
   revision: z.number().int().nonnegative(),
@@ -142,6 +147,8 @@ export function freshTelemetryState(now = 0): TelemetryState {
 }
 
 export const UsageSeriesPoint = z.object({
+  partialCost: z.boolean().optional(),
+  cacheWriteTokens: z.number().int().nonnegative().optional(),
   unpricedTokens: z.number().int().nonnegative().optional(),
   key: z.string(),
   label: z.string(),
@@ -162,6 +169,9 @@ export const UsageSeriesPoint = z.object({
 export type UsageSeriesPoint = z.infer<typeof UsageSeriesPoint>;
 
 export const UsageProviderBreakdown = z.object({
+  partialCost: z.boolean().optional(),
+  incompleteCache: z.boolean().optional(),
+  cacheWriteTokens: z.number().int().nonnegative().optional(),
   provider: z.string(),
   uncachedInputTokens: z.number().int().nonnegative(),
   cachedInputTokens: z.number().int().nonnegative(),
@@ -169,7 +179,7 @@ export const UsageProviderBreakdown = z.object({
   totalTokens: z.number().int().nonnegative(),
   costUsd: z.number().finite().nonnegative(),
   reportedCostUsd: z.number().finite().nonnegative(),
-  cacheHitRate: z.number().finite().min(0).max(1),
+  cacheHitRate: z.number().finite().min(0).max(1).nullable(),
   turns: z.number().int().nonnegative(),
   sharePct: z.number().finite().min(0).max(100),
 });
@@ -182,6 +192,8 @@ export const UsageModelBreakdown = UsageProviderBreakdown.extend({
 export type UsageModelBreakdown = z.infer<typeof UsageModelBreakdown>;
 
 export const ModelQuotaShare = z.object({
+  partialCost: z.boolean().optional(),
+  unpricedTokens: z.number().int().nonnegative().optional(),
   provider: z.string(),
   model: z.string(),
   tokens: z.number().int().nonnegative(),
@@ -213,6 +225,8 @@ export const CalibratedWindowCard = z.object({
   lastCalibratedAt: z.number().nullable(),
   windowStartMs: z.number(),
   windowLocalCostUsd: z.number(),
+  windowPartialCost: z.boolean().optional(),
+  windowUnpricedTokens: z.number().int().nonnegative().optional(),
   windowLocalTokens: z.number().int().nonnegative(),
   burnRateUsdPerHour: z.number().nullable(),
   burnRatePctPerHour: z.number().nullable(),
@@ -224,6 +238,8 @@ export const CalibratedWindowCard = z.object({
 export type CalibratedWindowCard = z.infer<typeof CalibratedWindowCard>;
 
 export const UsageDashboardOutput = z.object({
+  verifyClaudeUsage: z.boolean().optional(),
+  pendingModels: z.array(z.string()).optional(),
   connected: z.boolean(),
   period: UsagePeriod,
   offset: z.number().int(),
@@ -231,6 +247,9 @@ export const UsageDashboardOutput = z.object({
   rangeStartMs: z.number(),
   rangeEndMs: z.number(),
   summary: z.object({
+    incompleteCache: z.boolean().optional(),
+    partialCost: z.boolean().optional(),
+    cacheWriteTokens: z.number().int().nonnegative().optional(),
     unpricedTokens: z.number().int().nonnegative().optional(),
     uncachedInputTokens: z.number().int().nonnegative(),
     cachedInputTokens: z.number().int().nonnegative(),
@@ -238,7 +257,7 @@ export const UsageDashboardOutput = z.object({
     totalTokens: z.number().int().nonnegative(),
     costUsd: z.number().finite().nonnegative(),
     reportedCostUsd: z.number().finite().nonnegative(),
-    cacheHitRate: z.number().finite().min(0).max(1),
+    cacheHitRate: z.number().finite().min(0).max(1).nullable(),
     turns: z.number().int().nonnegative(),
     activeModels: z.number().int().nonnegative(),
     activeProviders: z.number().int().nonnegative(),
