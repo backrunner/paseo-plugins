@@ -5,6 +5,9 @@ import {
   extractAttachedAgentId,
   presentSession,
   presentSummaryDescription,
+  resolveLocale,
+  timeLabel,
+  toAttachmentItem,
 } from './presentation';
 
 const now = Date.parse('2026-11-15T04:00:00Z');
@@ -106,4 +109,65 @@ test('extractAttachedAgentId and presentSummaryDescription work across URL and c
     now,
   );
   assert.match(desc, /Paseo Plugins · claude · 12分钟前 · 运行中/);
+});
+
+test('works cleanly on runtimes without Intl.RelativeTimeFormat or Intl.DateTimeFormat (Hermes)', () => {
+  const originalRtf = Intl.RelativeTimeFormat;
+  const originalDtf = Intl.DateTimeFormat;
+  try {
+    Object.defineProperty(Intl, 'RelativeTimeFormat', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(timeLabel('2026-11-15T03:48:00Z', 'zh-CN', now), '12分钟前');
+    assert.equal(timeLabel('2026-11-15T03:48:00Z', 'en', now), '12m ago');
+    assert.equal(timeLabel('2026-11-15T01:00:00Z', 'zh-CN', now), '3小时前');
+    assert.equal(timeLabel('2026-11-15T01:00:00Z', 'en', now), '3h ago');
+    assert.equal(timeLabel('2026-11-14T04:00:00Z', 'zh-CN', now), '昨天');
+    assert.equal(timeLabel('2026-11-14T04:00:00Z', 'en', now), 'yesterday');
+    assert.equal(timeLabel('2026-11-12T04:00:00Z', 'zh-CN', now), '3天前');
+    assert.equal(timeLabel('2026-11-12T04:00:00Z', 'en', now), '3d ago');
+    assert.equal(presentSession(item, 'zh-CN', now).subtitle, 'paseo-plugins · 12分钟前');
+
+    Object.defineProperty(Intl, 'DateTimeFormat', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(timeLabel('2026-10-05T04:00:00Z', 'zh-CN', now), '10/5');
+    assert.equal(timeLabel('2025-10-05T04:00:00Z', 'en', now), '2025/10/5');
+  } finally {
+    Object.defineProperty(Intl, 'RelativeTimeFormat', {
+      value: originalRtf,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(Intl, 'DateTimeFormat', {
+      value: originalDtf,
+      configurable: true,
+      writable: true,
+    });
+  }
+});
+
+test('handles missing/undefined locale, nullish inputs, and strips internal details from attachments', () => {
+  assert.equal(resolveLocale(undefined), 'en');
+  assert.equal(resolveLocale(null), 'en');
+  assert.equal(resolveLocale('   '), 'en');
+  assert.equal(extractAttachedAgentId(null), null);
+  assert.equal(extractAttachedAgentId(undefined), null);
+  const presented = presentSession(item, undefined as unknown as string, now);
+  assert.ok(presented.subtitle!.includes('paseo-plugins'));
+  const stripped = toAttachmentItem(presented);
+  assert.equal('details' in stripped, false);
+  assert.deepEqual(Object.keys(stripped).sort(), [
+    'id',
+    'identifier',
+    'resourceType',
+    'subtitle',
+    'text',
+    'title',
+    'url',
+  ]);
 });

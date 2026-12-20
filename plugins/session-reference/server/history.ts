@@ -57,32 +57,35 @@ export function checkPage(page: Page, agentId: string, epoch?: string): void {
 }
 
 function formatUserMessage(item: Extract<Entry['item'], { type: 'user_message' }>): string {
-  const images = item.images;
-  if (!images || images.length === 0) return item.text;
+  const text = typeof item.text === 'string' ? item.text : '';
+  const images = Array.isArray(item.images) ? item.images : [];
+  if (images.length === 0) return text;
   const names = images
-    .map((img) => img.fileName)
-    .filter((name) => typeof name === 'string' && name.trim().length > 0)
+    .map((img) => img?.fileName)
+    .filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
     .slice(0, 4);
   const label = images.length === 1 ? '1 attached image' : `${images.length} attached images`;
   const note = names.length ? `[${label}: ${names.join(', ')}]` : `[${label}]`;
-  return item.text.length > 0 ? `${item.text}\n${note}` : note;
+  return text.length > 0 ? `${text}\n${note}` : note;
 }
 
 export function content(entry: Entry, includeTools: boolean): string | null {
   const item = entry.item;
+  if (!item || typeof item !== 'object') return null;
   switch (item.type) {
     case 'user_message':
       return formatUserMessage(item);
     case 'assistant_message':
-      return item.text;
+      return typeof item.text === 'string' ? item.text : '';
     case 'todo':
-      return item.items
+      return (Array.isArray(item.items) ? item.items : [])
         .map(
-          (task) => `[${task.status ?? (task.completed ? 'completed' : 'pending')}] ${task.text}`,
+          (task) =>
+            `[${task.status ?? (task.completed ? 'completed' : 'pending')}] ${task.text ?? ''}`,
         )
         .join('\n');
     case 'error':
-      return item.message;
+      return typeof item.message === 'string' ? item.message : '';
     case 'provider_switch': {
       const from = item.fromModel ? `${item.fromProvider} (${item.fromModel})` : item.fromProvider;
       const to = item.toModel ? `${item.toProvider} (${item.toModel})` : item.toProvider;

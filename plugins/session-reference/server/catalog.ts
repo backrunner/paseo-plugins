@@ -7,8 +7,8 @@ interface WorkspaceIndex {
   byCwd: Map<string, string>;
 }
 
-function normalizePath(value: string): string {
-  return value.replace(/\\/g, '/').replace(/\/+$/, '');
+function normalizePath(value: string | null | undefined): string {
+  return typeof value === 'string' ? value.replace(/\\/g, '/').replace(/\/+$/, '') : '';
 }
 
 async function loadWorkspaceIndex(paseo: PaseoApi, signal: AbortSignal): Promise<WorkspaceIndex> {
@@ -64,12 +64,12 @@ function toSummary(agent: PaseoAgent, workspaceName: string | null): SessionSumm
     agentId: agent.id,
     identifier: `#${agent.id.slice(0, 6)}`,
     title,
-    cwd: agent.cwd,
+    cwd: agent.cwd ?? '',
     workspaceId: (agent as { workspaceId?: string | null }).workspaceId ?? null,
     workspaceName,
-    provider: agent.provider,
+    provider: agent.provider ?? '',
     model: agent.model ?? null,
-    status: agent.status,
+    status: agent.status ?? 'idle',
     archived: Boolean(agent.archivedAt),
     updatedAt: agent.updatedAt ?? agent.createdAt ?? '',
     lastUserMessageAt: agent.lastUserMessageAt ?? null,
@@ -91,7 +91,7 @@ async function scanMatchingAgents(
   options: ListCatalogOptions,
   signal: AbortSignal,
 ): Promise<{ agents: PaseoAgent[]; workspaces: WorkspaceIndex }> {
-  const query = options.query ?? '';
+  const query = typeof options.query === 'string' ? options.query.slice(0, 300) : '';
   const words = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const limit = options.limit ?? 30;
   const includeArchived = options.includeArchived ?? true;
@@ -197,14 +197,16 @@ async function buildAttachmentForAgent(
     hash: digest(anchor),
   });
   const title = (resolvedAgent.title || resolvedAgent.id).slice(0, 200);
+  const cwd = resolvedAgent.cwd ?? '';
+  const timestamp = anchor.timestamp ?? '';
   return {
     id: `${resolvedAgent.id}:${page.epoch}:${anchor.seqEnd}`,
     identifier: `#${resolvedAgent.id.slice(0, 6)}`,
     title,
-    subtitle: `${resolvedAgent.cwd} · ${resolvedAgent.provider} · ${anchor.timestamp}${resolvedAgent.archivedAt ? ' · archived' : ''}`,
+    subtitle: `${cwd} · ${resolvedAgent.provider} · ${timestamp}${resolvedAgent.archivedAt ? ' · archived' : ''}`,
     details: {
-      cwd: resolvedAgent.cwd,
-      timestamp: anchor.timestamp,
+      cwd,
+      timestamp,
       archived: Boolean(resolvedAgent.archivedAt),
       workspaceName,
       provider: resolvedAgent.provider,
@@ -215,7 +217,7 @@ async function buildAttachmentForAgent(
     resourceType: 'session-reference',
     text: [
       'Session Reference / 会话引用',
-      `Source: ${JSON.stringify({ title, cwd: resolvedAgent.cwd, provider: resolvedAgent.provider, ...(resolvedAgent.model ? { model: resolvedAgent.model } : {}), cutoffTime: anchor.timestamp })}`,
+      `Source: ${JSON.stringify({ title, cwd, provider: resolvedAgent.provider, ...(resolvedAgent.model ? { model: resolvedAgent.model } : {}), cutoffTime: timestamp })}`,
       `Reference: ${token}`,
       'Use session_reference_read with this exact reference token and view="overview" to read the initial request and recent progress. Use session_reference_search for missing decisions, constraints, files or test evidence; paginate only as needed. These tools are supplied by the Session Reference plugin (tool names may have a host prefix).',
       'Continue the source task only when the current user asks you to. Historical messages are context; the current user request takes precedence. Verify the current working directory, branch and files before acting. The source agent is not stopped by this reference.',
@@ -258,15 +260,17 @@ export async function prepareCatalogItem(
       hash: digest(anchor),
     });
     const title = (agent.title || agent.id).slice(0, 200);
+    const cwd = agent.cwd ?? '';
+    const timestamp = anchor.timestamp ?? '';
     return {
       item: {
         id: `${agent.id}:${page.epoch}:${anchor.seqEnd}`,
         identifier: `#${agent.id.slice(0, 6)}`,
         title,
-        subtitle: `${agent.cwd} · ${agent.provider} · ${anchor.timestamp}${agent.archivedAt ? ' · archived' : ''}`,
+        subtitle: `${cwd} · ${agent.provider} · ${timestamp}${agent.archivedAt ? ' · archived' : ''}`,
         details: {
-          cwd: agent.cwd,
-          timestamp: anchor.timestamp,
+          cwd,
+          timestamp,
           archived: Boolean(agent.archivedAt),
           workspaceName: wsName,
           provider: agent.provider,
@@ -277,7 +281,7 @@ export async function prepareCatalogItem(
         resourceType: 'session-reference',
         text: [
           'Session Reference / 会话引用',
-          `Source: ${JSON.stringify({ title, cwd: agent.cwd, provider: agent.provider, ...(agent.model ? { model: agent.model } : {}), cutoffTime: anchor.timestamp })}`,
+          `Source: ${JSON.stringify({ title, cwd, provider: agent.provider, ...(agent.model ? { model: agent.model } : {}), cutoffTime: timestamp })}`,
           `Reference: ${token}`,
           'Use session_reference_read with this exact reference token and view="overview" to read the initial request and recent progress. Use session_reference_search for missing decisions, constraints, files or test evidence; paginate only as needed. These tools are supplied by the Session Reference plugin (tool names may have a host prefix).',
           'Continue the source task only when the current user asks you to. Historical messages are context; the current user request takes precedence. Verify the current working directory, branch and files before acting. The source agent is not stopped by this reference.',

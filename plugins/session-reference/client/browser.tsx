@@ -25,7 +25,13 @@ import {
 } from '../shared/contracts';
 import { SOURCE_ID } from './composer';
 import { messages, useCopy } from './messages';
-import { directoryName, extractAttachedAgentId, presentSession, timeLabel } from './presentation';
+import {
+  directoryName,
+  extractAttachedAgentId,
+  presentSession,
+  timeLabel,
+  toAttachmentItem,
+} from './presentation';
 
 const NOOP_TOAST = { show() {}, error() {} };
 const useSafeToast = typeof useToast === 'function' ? useToast : () => NOOP_TOAST;
@@ -46,8 +52,11 @@ function useDebounced(value: string, delayMs = 200): string {
   return settled;
 }
 
-function paramString(params: PluginScreenProps['params'], key: string): string | undefined {
-  const val = params[key];
+function paramString(
+  params: PluginScreenProps['params'] | undefined,
+  key: string,
+): string | undefined {
+  const val = params?.[key];
   return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
 }
 
@@ -91,9 +100,11 @@ export function SessionReferenceBrowser({
 
   const attachedByAgentId = useMemo(() => {
     const map = new Map<string, string>();
-    if (!targetComposer) return map;
-    for (const att of targetComposer.attachments) {
-      if (att.sourceId !== SOURCE_ID) continue;
+    const attachments = Array.isArray(targetComposer?.attachments)
+      ? targetComposer.attachments
+      : [];
+    for (const att of attachments) {
+      if (!att || att.sourceId !== SOURCE_ID || !att.item) continue;
       const id = extractAttachedAgentId(att.item);
       if (id) map.set(id, att.item.id);
     }
@@ -118,7 +129,7 @@ export function SessionReferenceBrowser({
     ],
     queryFn: () =>
       listRpc({
-        query: settledQuery,
+        query: settledQuery.trim().slice(0, 300),
         workspaceId,
         cwd: workspaceCwd,
         scope: effectiveScope,
@@ -158,7 +169,7 @@ export function SessionReferenceBrowser({
           toast.error(t('historyUnavailable'));
           return;
         }
-        const presented = presentSession(prepared.item, locale);
+        const presented = toAttachmentItem(presentSession(prepared.item, locale));
         targetComposer.addAttachment({ sourceId: SOURCE_ID, item: presented });
         toast.show(t('attachedToast'), { variant: 'success' });
       } catch (error) {
@@ -171,8 +182,8 @@ export function SessionReferenceBrowser({
   );
 
   const handleReturnToComposer = useCallback(() => {
-    if (!targetComposer) return;
-    void targetComposer.focus().catch((error: unknown) => {
+    if (!targetComposer || typeof targetComposer.focus !== 'function') return;
+    void Promise.resolve(targetComposer.focus()).catch((error: unknown) => {
       toast.error(error instanceof Error ? error.message : t('historyUnavailable'));
     });
   }, [targetComposer, t, toast]);
@@ -501,7 +512,10 @@ export function SessionReferenceBrowser({
                         fill={compact}
                         colors={colors}
                         onPress={() =>
-                          navigation.openAgent({ agentId: item.agentId, focusHost: true })
+                          navigation.openAgent({
+                            agentId: item.agentId,
+                            ...(navigation.supportsFocusHost ? { focusHost: true } : {}),
+                          })
                         }
                       />
                     ) : null}

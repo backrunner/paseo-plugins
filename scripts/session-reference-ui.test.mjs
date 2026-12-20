@@ -388,3 +388,174 @@ test('browser screen avoids Yoga column flex:1 collapse in compact mobile mode',
     i18n.dispose();
   }
 });
+
+test('composer combobox handles Hermes without Intl.RelativeTimeFormat, clamps long queries, and strips details on attach', async () => {
+  const source = fileURLToPath(new URL('../plugins/session-reference', import.meta.url));
+  const require = createRequire(resolve(source, 'package.json'));
+  const React = createRequire(import.meta.url)('react');
+  const TestRenderer = createRequire(import.meta.url)('react-test-renderer');
+  const { act } = TestRenderer;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const host = require('@getpaseo/plugin/client/host');
+  const i18n = new host.PluginTranslationRuntime({
+    getLocale: () => 'zh-CN',
+    subscribe: () => () => {},
+  });
+  const code = await compileClient(source);
+
+  let lastComboboxProps;
+  const added = [];
+  const removed = [];
+  const listCalls = [];
+  const mockUi = {
+    Combobox: (props) => {
+      lastComboboxProps = props;
+      return React.createElement('Combobox', props);
+    },
+    Icon: () => null,
+    ProviderIcon: () => null,
+    ScrollView: () => null,
+    TextInput: () => null,
+    FlatList: () => null,
+    useToast: () => ({ show() {}, error() {} }),
+  };
+
+  let attachments = [];
+  const mockClient = {
+    defineTranslations: require('@getpaseo/plugin/client').defineTranslations,
+    useTranslation: (defs) => ({
+      locale: 'zh-CN',
+      t: (key, vars) => i18n.t(defs, key, vars),
+    }),
+    useComposer: () => ({
+      context: 'new-workspace',
+      prompt: '',
+      attachments,
+      agent: {
+        provider: 'codex',
+        model: null,
+        mode: null,
+        thinking: null,
+        options: {},
+        metadata: {},
+      },
+      addAttachment: (entry) => {
+        added.push(entry);
+        attachments = [...attachments, entry];
+      },
+      removeAttachment: (entry) => {
+        removed.push(entry);
+      },
+      focus: undefined,
+    }),
+    useRpc: (contract) => async (input) => {
+      if (contract.name === 'sessions.list') {
+        listCalls.push(input);
+        return {
+          items: [
+            {
+              agentId: 'agent-1',
+              identifier: '#agent1',
+              title: 'Hermes 兼容验证会话',
+              provider: 'codex',
+              model: 'gpt-5.4',
+              workspaceId: 'ws-1',
+              workspaceName: 'paseo-plugins',
+              cwd: '/repo/paseo-plugins',
+              status: 'idle',
+              archived: false,
+              updatedAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+              lastUserMessageAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+            },
+          ],
+        };
+      }
+      if (contract.name === 'sessions.prepare') {
+        return {
+          item: {
+            id: 'agent-1:e1:10',
+            identifier: '#agent1',
+            title: 'Hermes 兼容验证会话',
+            subtitle: 'raw',
+            url: 'paseo://h/srv_1/agent/agent-1',
+            text: 'Reference: token',
+            resourceType: 'session-reference',
+            details: {
+              cwd: '/repo/paseo-plugins',
+              timestamp: new Date(Date.now() - 5 * 60_000).toISOString(),
+              archived: false,
+              workspaceName: 'paseo-plugins',
+              provider: 'codex',
+              model: 'gpt-5.4',
+              status: 'idle',
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected RPC ${contract.name}`);
+    },
+  };
+
+  const customRequire = (specifier) => {
+    if (specifier === 'react') return React;
+    if (specifier === 'react/jsx-runtime') return require('react/jsx-runtime');
+    if (specifier === '@getpaseo/plugin/client') return mockClient;
+    if (specifier === '@getpaseo/plugin/client/ui') return mockUi;
+    if (specifier === 'react-native') return { Pressable: 'Pressable', Text: 'Text', View: 'View' };
+    return require(specifier);
+  };
+
+  const contribute = new Function(
+    'require',
+    `const module={exports:{}}; ${code}; return module.exports.default;`,
+  )(customRequire);
+
+  const composerItems = [];
+  const cleanup = contribute({
+    i18n,
+    addAttachmentSource: () => () => {},
+    addComposerItem: (item) => {
+      composerItems.push(item);
+      return () => {};
+    },
+    addScreen: () => () => {},
+    addCommandCenterItem: () => () => {},
+    addSlashCommand: () => () => {},
+  });
+
+  const originalRtf = Intl.RelativeTimeFormat;
+  let renderer;
+  try {
+    Object.defineProperty(Intl, 'RelativeTimeFormat', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    const ComposerItem = composerItems[0].Component;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(ComposerItem, {}));
+    });
+    const results = await lastComboboxProps.search({ query: 'a'.repeat(450) });
+    assert.equal(listCalls[0].query.length, 300);
+    assert.equal(results.length, 1);
+    assert.match(results[0].description, /5分钟前/);
+    await lastComboboxProps.onSelect({ item: results[0] });
+    assert.equal(added.length, 1);
+    assert.equal(added[0].sourceId, 'sessions');
+    assert.equal('details' in added[0].item, false);
+  } finally {
+    Object.defineProperty(Intl, 'RelativeTimeFormat', {
+      value: originalRtf,
+      configurable: true,
+      writable: true,
+    });
+    if (renderer) {
+      await act(async () => {
+        renderer.unmount();
+      });
+    }
+    cleanup();
+    i18n.dispose();
+  }
+});

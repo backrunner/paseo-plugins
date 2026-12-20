@@ -13,6 +13,7 @@ import {
   extractAttachedAgentId,
   presentSession,
   presentSummaryDescription,
+  toAttachmentItem,
 } from './presentation';
 
 export const SOURCE_ID = 'sessions';
@@ -33,8 +34,9 @@ export function SessionReferenceComposerItem(_props: PluginComposerItemProps) {
 
   const attachedByAgentId = useMemo(() => {
     const map = new Map<string, string>();
-    for (const att of composer.attachments) {
-      if (att.sourceId !== SOURCE_ID) continue;
+    const attachments = Array.isArray(composer.attachments) ? composer.attachments : [];
+    for (const att of attachments) {
+      if (!att || att.sourceId !== SOURCE_ID || !att.item) continue;
       const agentId = extractAttachedAgentId(att.item);
       if (agentId) map.set(agentId, att.item.id);
     }
@@ -44,7 +46,8 @@ export function SessionReferenceComposerItem(_props: PluginComposerItemProps) {
   const attachedCount = attachedByAgentId.size;
   const value = useMemo<ComboboxItem | null>(() => {
     if (attachedCount === 0) return null;
-    const lastKey = Array.from(attachedByAgentId.keys()).at(-1) ?? 'selected';
+    const keys = Array.from(attachedByAgentId.keys());
+    const lastKey = keys[keys.length - 1] ?? 'selected';
     return {
       id: lastKey,
       label: t('attachedCount', { count: attachedCount }),
@@ -53,8 +56,9 @@ export function SessionReferenceComposerItem(_props: PluginComposerItemProps) {
 
   const search = useCallback(
     async ({ query }: { query: string }): Promise<readonly SessionComboboxItem[]> => {
+      const normalizedQuery = typeof query === 'string' ? query.trim().slice(0, 300) : '';
       const response = await list({
-        query,
+        query: normalizedQuery,
         includeArchived: true,
         scope: 'all',
         limit: 25,
@@ -62,7 +66,7 @@ export function SessionReferenceComposerItem(_props: PluginComposerItemProps) {
       const now = Date.now();
       return response.items.map((summary) => {
         const isAttached = attachedByAgentId.has(summary.agentId);
-        const title = compactTitle(summary.title || t('untitled'), 34);
+        const title = compactTitle(summary.title || t('untitled'), 34, normalizedQuery);
         return {
           id: summary.agentId,
           label: `${isAttached ? '✓ ' : ''}${summary.identifier} ${title}`,
@@ -89,10 +93,12 @@ export function SessionReferenceComposerItem(_props: PluginComposerItemProps) {
       if (prepared.error || !prepared.item) {
         throw new Error(t('historyUnavailable'));
       }
-      const presented = presentSession(prepared.item, locale);
+      const presented = toAttachmentItem(presentSession(prepared.item, locale));
       composer.addAttachment({ sourceId: SOURCE_ID, item: presented });
       toast.show(t('attachedToast'), { variant: 'success' });
-      void composer.focus().catch(() => {});
+      if (typeof composer.focus === 'function') {
+        void Promise.resolve(composer.focus()).catch(() => {});
+      }
     },
     [attachedByAgentId, composer, locale, prepare, t, toast],
   );

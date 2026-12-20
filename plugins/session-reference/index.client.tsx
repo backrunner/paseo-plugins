@@ -4,10 +4,24 @@ import { Combobox } from '@getpaseo/plugin/client/ui';
 import { SessionReferenceBrowser } from './client/browser';
 import { SessionReferenceComposerItem, SOURCE_ID } from './client/composer';
 import { messages } from './client/messages';
-import { presentSession } from './client/presentation';
+import { presentSession, toAttachmentItem } from './client/presentation';
 import { searchSessions } from './shared/contracts';
 
 const BROWSER_SCREEN_ID = 'browser';
+
+function buildBrowserParams(input: {
+  targetAgentId?: string;
+  workspaceId?: string;
+  cwd?: string;
+  query?: string;
+}): Record<string, string> {
+  const params: Record<string, string> = {};
+  if (input.targetAgentId) params.targetAgentId = input.targetAgentId;
+  if (input.workspaceId) params.workspaceId = input.workspaceId;
+  if (input.cwd) params.cwd = input.cwd;
+  if (input.query) params.query = input.query;
+  return params;
+}
 
 export default function contribute(client: PluginClientContext) {
   const cleanups: (() => void)[] = [];
@@ -26,9 +40,11 @@ export default function contribute(client: PluginClientContext) {
             if (error === 'history-unavailable') {
               throw new Error(client.i18n.t(messages, 'historyUnavailable'));
             }
-            const locale = client.i18n.locale;
+            const locale = client.i18n?.locale ?? 'en';
             return {
-              items: items.map((item) => presentSession(item, locale, Date.now(), query ?? '')),
+              items: items.map((item) =>
+                toAttachmentItem(presentSession(item, locale, Date.now(), query ?? '')),
+              ),
             };
           }),
         },
@@ -36,7 +52,9 @@ export default function contribute(client: PluginClientContext) {
     ),
   );
 
-  if (typeof client.addComposerItem === 'function' && typeof Combobox === 'function') {
+  const hasCombobox =
+    typeof Combobox === 'function' || (typeof Combobox === 'object' && Combobox !== null);
+  if (typeof client.addComposerItem === 'function' && hasCombobox) {
     cleanups.push(
       client.addComposerItem({
         id: 'session-reference',
@@ -66,11 +84,11 @@ export default function contribute(client: PluginClientContext) {
         onSelect({ agent, workspace, openScreen }) {
           openScreen({
             screenId: BROWSER_SCREEN_ID,
-            params: {
-              targetAgentId: agent.id,
-              workspaceId: workspace.id,
-              cwd: workspace.directory,
-            },
+            params: buildBrowserParams({
+              targetAgentId: agent?.id,
+              workspaceId: workspace?.id,
+              cwd: workspace?.directory,
+            }),
           });
         },
       }),
@@ -85,10 +103,10 @@ export default function contribute(client: PluginClientContext) {
         onSelect({ workspace, openScreen }) {
           openScreen({
             screenId: BROWSER_SCREEN_ID,
-            params: {
-              workspaceId: workspace.id,
-              cwd: workspace.directory,
-            },
+            params: buildBrowserParams({
+              workspaceId: workspace?.id,
+              cwd: workspace?.directory,
+            }),
           });
         },
       }),
@@ -105,12 +123,12 @@ export default function contribute(client: PluginClientContext) {
         onSubmit({ args, agent, workspace, openScreen }) {
           openScreen({
             screenId: BROWSER_SCREEN_ID,
-            params: {
-              targetAgentId: agent.id,
-              workspaceId: workspace.id,
-              cwd: workspace.directory,
-              ...(args ? { query: args } : {}),
-            },
+            params: buildBrowserParams({
+              targetAgentId: agent?.id,
+              workspaceId: workspace?.id,
+              cwd: workspace?.directory,
+              query: args,
+            }),
           });
         },
       }),
