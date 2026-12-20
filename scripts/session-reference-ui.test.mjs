@@ -227,7 +227,7 @@ test('older hosts without 0.18/0.19 composer or screen APIs still register attac
   i18n.dispose();
 });
 
-test('browser screen avoids Yoga column flex:1 collapse in compact mobile mode', async () => {
+test('compact browser groups rows, filters by directory, previews on demand and handles errors', async () => {
   const source = fileURLToPath(new URL('../plugins/session-reference', import.meta.url));
   const require = createRequire(resolve(source, 'package.json'));
   const React = createRequire(import.meta.url)('react');
@@ -271,6 +271,21 @@ test('browser screen avoids Yoga column flex:1 collapse in compact mobile mode',
     useToast: () => ({ show() {}, error() {} }),
   };
 
+  const listCalls = [];
+  const previewCalls = [];
+  const sample = {
+    agentId: 's-1',
+    identifier: '#a1b2c3',
+    title: '移动端布局检查会话',
+    provider: 'codex',
+    model: 'gpt-5.4-codex',
+    workspaceName: 'paseo-plugins',
+    workspaceMatch: 'workspace',
+    cwd: '/repo/paseo-plugins',
+    status: 'idle',
+    archived: false,
+    updatedAt: new Date().toISOString(),
+  };
   const mockClient = {
     defineTranslations: require('@getpaseo/plugin/client').defineTranslations,
     useTranslation: (defs) => ({
@@ -278,23 +293,34 @@ test('browser screen avoids Yoga column flex:1 collapse in compact mobile mode',
       t: (key, vars) => i18n.t(defs, key, vars),
     }),
     useComposers: () => [],
-    useRpc: () => async () => ({
-      items: [
-        {
-          agentId: 's-1',
-          identifier: '#a1b2c3',
-          title: '移动端布局检查会话',
-          provider: 'codex',
-          model: 'gpt-5.4-codex',
-          workspaceName: 'paseo-plugins',
-          cwd: '/repo/paseo-plugins',
-          status: 'idle',
-          archived: false,
-          updatedAt: new Date().toISOString(),
-          lastUserMessageAt: new Date().toISOString(),
-        },
-      ],
-    }),
+    useRpc: (contract) => async (input) => {
+      if (contract.name === 'sessions.preview') {
+        previewCalls.push(input);
+        if (previewCalls.length === 1) return { error: 'history-unavailable' };
+        return {
+          recent: [],
+          initial: { text: '首条消息', type: 'user_message', timestamp: sample.updatedAt },
+        };
+      }
+      assert.equal(contract.name, 'sessions.list');
+      listCalls.push(input);
+      return {
+        items:
+          input.scope === 'workspace'
+            ? []
+            : [
+                sample,
+                {
+                  ...sample,
+                  agentId: 's-2',
+                  title: '先前记录',
+                  workspaceMatch: 'directory',
+                  archived: true,
+                },
+                { ...sample, agentId: 's-3', title: '跨项目记录', workspaceMatch: 'other' },
+              ],
+      };
+    },
   };
 
   const customRequire = (specifier) => {
@@ -364,19 +390,45 @@ test('browser screen avoids Yoga column flex:1 collapse in compact mobile mode',
     const list = renderer.root.findByType('FlatList');
     assert.equal(list.props.keyboardShouldPersistTaps, 'handled');
 
-    const compactCardRows = renderer.root
-      .findAllByType('View')
-      .filter((v) => v.props.style?.flexDirection === 'column' && v.props.style?.padding === 12);
-    assert.equal(compactCardRows.length, 1);
-    for (const child of compactCardRows[0].children) {
-      if (typeof child === 'object' && child?.props?.style) {
-        assert.notEqual(
-          child.props.style.flex,
-          1,
-          'Compact session card column child must not set flex:1 (collapses height in RN Yoga)',
-        );
-      }
-    }
+    const button = (label) =>
+      renderer.root.findAllByType('Pressable').find((n) => n.props.accessibilityLabel === label);
+    const strings = () => renderer.root.findAllByType('Text').map((n) => n.children.join(''));
+    const flush = async () =>
+      act(async () => {
+        await new Promise((r) => setTimeout(r, 15));
+      });
+    const press = async (label) => {
+      await act(async () => {
+        button(label).props.onPress();
+      });
+      await flush();
+    };
+    assert.equal(listCalls[0].scope, 'all');
+    assert.equal(listCalls[0].includeArchived, true);
+    assert.equal(listCalls[0].workspaceId, 'ws-1');
+    assert.deepEqual(
+      renderer.root
+        .findAllByType('Text')
+        .filter((n) => n.props.accessibilityRole === 'header')
+        .map((n) => n.children.join('')),
+      ['当前工作区 · paseo-plugins', '同目录历史 · paseo-plugins', '其他工作区'],
+    );
+    const row = button('预览 移动端布局检查会话');
+    assert.equal(row.props.style({ pressed: false }).flexDirection, 'row');
+    assert.equal(row.findAllByType('Text')[0].props.numberOfLines, 2);
+    assert.equal(previewCalls.length, 0);
+    await press('预览 移动端布局检查会话');
+    assert.deepEqual(previewCalls, [{ agentId: 's-1' }]);
+    assert.ok(strings().includes('暂时无法加载该会话预览'));
+    await press('重试');
+    assert.ok(strings().includes('首条消息'));
+    await press('仅当前目录');
+    assert.equal(listCalls.at(-1).scope, 'workspace');
+    assert.ok(strings().includes('没有找到匹配的会话'));
+    await press('查看全部工作区');
+    assert.ok(!strings().includes('首条消息'));
+    await press('含已归档');
+    assert.equal(listCalls.at(-1).includeArchived, false);
   } finally {
     if (renderer) {
       await act(async () => {
@@ -556,6 +608,269 @@ test('composer combobox handles Hermes without Intl.RelativeTimeFormat, clamps l
       });
     }
     cleanup();
+    i18n.dispose();
+  }
+});
+
+test('toolbar and native picker bind the right pane, refresh drafts, and attach without sending', async () => {
+  const source = fileURLToPath(new URL('../plugins/session-reference', import.meta.url));
+  const require = createRequire(resolve(source, 'package.json'));
+  const React = require('react');
+  const { act, create } = createRequire(import.meta.url)('react-test-renderer');
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const query = require('@tanstack/react-query');
+  const queryClient = new query.QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  });
+  const host = require('@getpaseo/plugin/client/host');
+  const i18n = new host.PluginTranslationRuntime({
+    getLocale: () => 'en',
+    subscribe: () => () => {},
+  });
+  const list = [];
+  const searches = [];
+  const prepared = [];
+  const alerts = [];
+  const sample = {
+    agentId: 'local-1',
+    identifier: '#local1',
+    title: 'A previous conversation',
+    workspaceMatch: 'workspace',
+    workspaceName: 'App',
+    cwd: '/repo/app',
+    provider: 'codex',
+    status: 'idle',
+    archived: false,
+    updatedAt: new Date().toISOString(),
+  };
+  const item = {
+    id: 'local-1:e1:3',
+    identifier: sample.identifier,
+    title: sample.title,
+    text: 'Reference: sample',
+    url: 'paseo://h/h1/agent/local-1',
+    resourceType: 'session-reference',
+    details: {
+      cwd: sample.cwd,
+      timestamp: sample.updatedAt,
+      archived: false,
+      workspaceMatch: 'workspace',
+    },
+  };
+  let focused = 0;
+  const left = {
+    context: 'agent',
+    attachments: [],
+    addAttachment(entry) {
+      this.attachments = [...this.attachments, entry];
+    },
+    removeAttachment(entry) {
+      this.attachments = this.attachments.filter((att) => att.item.id !== entry.itemId);
+    },
+    focus() {
+      focused++;
+    },
+  };
+  const right = { context: 'agent', attachments: [] };
+  let active = left;
+  let project = 'project-a';
+  const platform = { OS: 'ios' };
+  let drafts = ['draft-a'];
+
+  const modules = {
+    '@getpaseo/plugin/client': {
+      defineTranslations: require('@getpaseo/plugin/client').defineTranslations,
+      useTranslation: (defs) => ({ locale: 'en', t: (key, vars) => i18n.t(defs, key, vars) }),
+      useComposer: () => active,
+      useWorkspace: (id, selector) => selector({ directory: '/repo/' + id }),
+      useWorkspaces: () => ['draft-a', 'draft-b', 'active'].map((id) => ({ id, hostId: 'h1' })),
+      useNewWorkspace: () => ({ host: { id: 'h1' }, project: { id: project } }),
+      useProjects: ({ where }) =>
+        ['project-a', 'project-b'].map((id) => ({ id })).filter((ref) => where({ ref })),
+      useProject: (ref, selector) => selector({ rootPath: '/checkout/' + ref.id }),
+      useRpc: (contract) => async (input) => {
+        if (contract.name === 'sessions.list') {
+          list.push(input);
+          return { items: [sample] };
+        }
+        assert.equal(contract.name, 'sessions.prepare');
+        prepared.push(input);
+        if (prepared.length === 1) return { error: 'empty-history', item: null };
+        return { item };
+      },
+    },
+    '@getpaseo/plugin/client/ui': {
+      Action: 'Action',
+      Modal: Object.assign(({ children }) => children, { Content: 'Body' }),
+      Icon: 'Icon',
+      TextInput: 'TextInput',
+      FlatList: ({ data, renderItem }) =>
+        data.map((item, index) =>
+          React.createElement(React.Fragment, { key: item.agentId }, renderItem({ item, index })),
+        ),
+      useToast: () => ({
+        show() {},
+        error(msg) {
+          alerts.push(msg);
+        },
+      }),
+    },
+    'react-native': { Platform: platform, Pressable: 'Pressable', View: 'View', Text: 'Text' },
+  };
+  const code = await compileClient(source);
+  const contribute = new Function(
+    'require',
+    `const module={exports:{}}; ${code}; return module.exports.default;`,
+  )((name) => modules[name] ?? require(name));
+  let Toolbar, Tab, Setup, attachment;
+  const cleanup = contribute({
+    i18n,
+    addAttachmentSource(value) {
+      attachment = value;
+      return () => {};
+    },
+    addComposerItem({ Component }) {
+      Toolbar = Component;
+      return () => {};
+    },
+    addComposerPillItem({ Component }) {
+      Tab = Component;
+      return () => {};
+    },
+    addNewWorkspaceItem({ Component }) {
+      Setup = Component;
+      return () => {};
+    },
+    workspaceLayout(id) {
+      return {
+        get: () => ({
+          focusedTabId: 'top',
+          tabs: [
+            { id: 'top', panelId: drafts.includes(id) ? 'paseo/draft' : 'paseo/agent', params: {} },
+          ],
+        }),
+      };
+    },
+    composers({ agentId, focused }) {
+      return [focused || agentId === 'right' ? right : left];
+    },
+    async rpc(contract, input) {
+      assert.equal(contract.name, 'sessions.search');
+      searches.push(input);
+      return { items: [item] };
+    },
+  });
+  const props = {
+    host: { id: 'h1' },
+    layout: { compact: false, platform: 'web' },
+    theme: { colors: {} },
+  };
+  const ui = () =>
+    React.createElement(
+      query.QueryClientProvider,
+      { client: queryClient },
+      React.createElement(Tab, { ...props, agentId: 'left', workspaceId: 'app' }),
+      React.createElement(Tab, { ...props, agentId: 'right', workspaceId: 'other' }),
+      active.context === 'new-workspace' && React.createElement(Setup),
+      React.createElement(Toolbar, props),
+    );
+  let renderer;
+  const update = async (fn) => {
+    await act(async () => {
+      await fn();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+  };
+  const open = () => update(() => renderer.root.findByType('Action').props.onPress());
+  const press = (label) =>
+    update(() =>
+      renderer.root
+        .findAllByType('Pressable')
+        .find((n) => n.props.accessibilityLabel === label)
+        .props.onPress(),
+    );
+  const originalLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  try {
+    await update(() => {
+      renderer = create(ui());
+    });
+    await open();
+    assert.deepEqual(list[0], {
+      workspaceId: 'app',
+      cwd: '/repo/app',
+      excludeAgentId: 'left',
+      query: '',
+      includeArchived: true,
+      scope: 'all',
+      limit: 40,
+    });
+    assert.equal(prepared.length, 0);
+    const output = await host.searchPluginAttachments(
+      attachment,
+      async (name, input) => {
+        assert.equal(name, 'sessions.picker');
+        return input;
+      },
+      'previous',
+    );
+    assert.deepEqual(searches[0], {
+      query: 'previous',
+      workspaceId: 'other',
+      cwd: '/repo/other',
+      excludeAgentId: 'right',
+    });
+    assert.match(output.items[0].subtitle, /This workspace/);
+    await press('Attach');
+    assert.equal(left.attachments.length, 0);
+    assert.match(alerts[0], /no readable history/);
+    const field = () => renderer.root.findByType('TextInput').props;
+    await update(() =>
+      field().onKeyPress({ nativeEvent: { key: 'ArrowDown' }, preventDefault() {} }),
+    );
+    await update(() => field().onSubmitEditing());
+    await update(() => renderer.update(ui()));
+    assert.equal(left.attachments.length, 1);
+    assert.equal('details' in left.attachments[0].item, false);
+    await press('Remove');
+    await update(() => renderer.update(ui()));
+    assert.equal(left.attachments.length, 0);
+    await press('Attach');
+    await update(() => renderer.update(ui()));
+    await press('Done');
+    assert.equal(focused, 1);
+    assert.equal(renderer.root.findAllByType('Body').length, 0);
+    assert.equal(right.attachments.length, 0);
+
+    platform.OS = 'web';
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: { pathname: '/h/h1/workspace/draft-ws' },
+    });
+    const switchTo = async (context) => {
+      active = { context, attachments: [] };
+      await update(() => renderer.update(ui()));
+      await open();
+      return list.at(-1);
+    };
+    assert.equal((await switchTo('draft')).workspaceId, 'draft-ws');
+    globalThis.location.pathname = '/h/different/workspace/foreign';
+    assert.equal((await switchTo('draft')).workspaceId, undefined);
+    assert.equal((await switchTo('new-workspace')).cwd, '/checkout/project-a');
+    project = 'project-b';
+    assert.equal((await switchTo('new-workspace')).cwd, '/checkout/project-b');
+    platform.OS = 'ios';
+    props.layout.platform = 'ios';
+    assert.equal((await switchTo('draft')).workspaceId, 'draft-a');
+    drafts.push('draft-b');
+    assert.equal((await switchTo('draft')).workspaceId, undefined);
+  } finally {
+    if (originalLocation) Object.defineProperty(globalThis, 'location', originalLocation);
+    else delete globalThis.location;
+    if (renderer) await act(async () => renderer.unmount());
+    cleanup();
+    queryClient.clear();
     i18n.dispose();
   }
 });

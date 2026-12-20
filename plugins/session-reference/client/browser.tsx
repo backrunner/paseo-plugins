@@ -4,30 +4,25 @@ import {
   useTranslation,
   type PluginComposer,
   type PluginScreenProps,
+  type PluginHostProps,
 } from '@getpaseo/plugin/client';
-import {
-  FlatList,
-  Icon,
-  ProviderIcon,
-  ScrollView,
-  TextInput,
-  useToast,
-} from '@getpaseo/plugin/client/ui';
+import { FlatList, Icon, ProviderIcon, TextInput, useToast } from '@getpaseo/plugin/client/ui';
 import { useQuery } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Pressable, Text, View, type FlatList as NativeList } from 'react-native';
 import {
   listSessions,
   prepareSession,
   previewSession,
   type PreviewExcerpt,
   type SessionSummary,
+  type WorkspaceContext,
 } from '../shared/contracts';
-import { SOURCE_ID } from './composer';
 import { messages, useCopy } from './messages';
 import {
   directoryName,
-  extractAttachedAgentId,
+  attachedReferences,
+  SOURCE_ID,
   presentSession,
   timeLabel,
   toAttachmentItem,
@@ -67,49 +62,76 @@ export function SessionReferenceBrowser({
   params,
   navigation,
 }: PluginScreenProps) {
-  const colors = theme.colors;
+  const targetAgentId = paramString(params, 'targetAgentId');
+  const composers = useSafeComposers(
+    targetAgentId ? { agentId: targetAgentId } : { focused: true },
+  );
+  return (
+    <SessionList
+      theme={theme}
+      layout={layout}
+      host={host}
+      navigation={navigation}
+      initialQuery={paramString(params, 'query')}
+      targetComposer={composers[0] ?? null}
+      context={{
+        workspaceId: paramString(params, 'workspaceId'),
+        cwd: paramString(params, 'cwd'),
+        excludeAgentId: targetAgentId,
+      }}
+    />
+  );
+}
+
+interface SessionListProps extends PluginHostProps {
+  navigation?: PluginScreenProps['navigation'];
+  initialQuery?: string;
+  context: WorkspaceContext;
+  targetComposer: PluginComposer | null;
+  close?: () => void;
+}
+
+export function SessionList({
+  theme,
+  layout,
+  host,
+  context,
+  targetComposer,
+  navigation,
+  initialQuery = '',
+  close,
+}: SessionListProps) {
+  const { colors } = theme;
+  const base = theme.fontSize?.base ?? 14;
+  const sm = theme.fontSize?.sm ?? 12;
   const compact = layout.compact;
   const { t, locale } = useTranslation(messages);
   const toast = useSafeToast();
-
-  const targetAgentId = paramString(params, 'targetAgentId');
-  const workspaceId = paramString(params, 'workspaceId');
-  const workspaceCwd = paramString(params, 'cwd');
-  const initialQuery = paramString(params, 'query') ?? '';
+  const { workspaceId, cwd: workspaceCwd, excludeAgentId: targetAgentId } = context;
   const hasWorkspaceScope = Boolean(workspaceId || workspaceCwd);
 
   const [query, setQuery] = useState(initialQuery);
-  const settledQuery = useDebounced(query, 200);
-  const [scope, setScope] = useState<'workspace' | 'all'>(hasWorkspaceScope ? 'workspace' : 'all');
-  const [includeArchived, setIncludeArchived] = useState(false);
+  const settledQuery = useDebounced(query.trim().slice(0, 300));
+  const [scope, setScope] = useState<'workspace' | 'all'>('all');
+  const [includeArchived, setIncludeArchived] = useState(true);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [highlight, setHighlight] = useState(-1);
+  const listRef = useRef<NativeList<SessionSummary>>(null);
 
   useEffect(() => {
     setQuery(initialQuery);
   }, [initialQuery]);
-
   useEffect(() => {
-    setScope(hasWorkspaceScope ? 'workspace' : 'all');
-  }, [hasWorkspaceScope, workspaceId, workspaceCwd]);
+    setExpandedId(null);
+    setHighlight(-1);
+  }, [host.id, settledQuery, workspaceId, workspaceCwd, scope, includeArchived]);
 
-  const targetedComposers = useSafeComposers(
-    targetAgentId ? { agentId: targetAgentId } : { focused: true },
+  const attachedByAgentId = useMemo(
+    () => attachedReferences(targetComposer?.attachments),
+    [targetComposer?.attachments],
   );
-  const targetComposer = targetedComposers[0] ?? null;
-
-  const attachedByAgentId = useMemo(() => {
-    const map = new Map<string, string>();
-    const attachments = Array.isArray(targetComposer?.attachments)
-      ? targetComposer.attachments
-      : [];
-    for (const att of attachments) {
-      if (!att || att.sourceId !== SOURCE_ID || !att.item) continue;
-      const id = extractAttachedAgentId(att.item);
-      if (id) map.set(id, att.item.id);
-    }
-    return map;
-  }, [targetComposer]);
 
   const listRpc = useRpc(listSessions);
   const prepareRpc = useRpc(prepareSession);
@@ -129,7 +151,7 @@ export function SessionReferenceBrowser({
     ],
     queryFn: () =>
       listRpc({
-        query: settledQuery.trim().slice(0, 300),
+        query: settledQuery,
         workspaceId,
         cwd: workspaceCwd,
         scope: effectiveScope,
@@ -182,28 +204,30 @@ export function SessionReferenceBrowser({
   );
 
   const handleReturnToComposer = useCallback(() => {
+    close?.();
     if (!targetComposer || typeof targetComposer.focus !== 'function') return;
     void Promise.resolve(targetComposer.focus()).catch((error: unknown) => {
       toast.error(error instanceof Error ? error.message : t('historyUnavailable'));
     });
-  }, [targetComposer, t, toast]);
+  }, [close, targetComposer, t, toast]);
 
   const items = sessionsQuery.data?.items ?? [];
   const attachedCount = attachedByAgentId.size;
-  const pad = compact ? 12 : 20;
+  const pad = compact ? 12 : 18;
+  const counts = { workspace: 0, directory: 0, other: 0 };
+  for (const item of items) counts[item.workspaceMatch ?? 'other']++;
+  const updating = query.trim().slice(0, 300) !== settledQuery;
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
-      {/* Search and filter header */}
       <View
         style={{
           paddingHorizontal: pad,
-          paddingTop: compact ? 10 : 14,
-          paddingBottom: 10,
-          gap: 10,
+          paddingTop: 12,
+          paddingBottom: 8,
+          gap: 8,
           borderBottomWidth: 1,
           borderBottomColor: colors.border,
-          backgroundColor: colors.surface0,
         }}
       >
         <View
@@ -213,25 +237,63 @@ export function SessionReferenceBrowser({
             gap: 8,
             paddingHorizontal: 12,
             minHeight: compact ? 42 : 38,
-            borderRadius: 8,
+            borderRadius: 9,
             borderWidth: 1,
-            borderColor: colors.border,
+            borderColor: searchFocused ? colors.accent : colors.border,
             backgroundColor: colors.surface1,
           }}
         >
-          <Icon name="Search" size={15} color={colors.foregroundMuted} />
+          <Icon name="Search" size={16} color={colors.foregroundMuted} />
           <TextInput
             value={query}
             onChangeText={setQuery}
-            placeholder={t('searchPlaceholder')}
+            onFocus={() => setSearchFocused(true)}
+            onBlur={() => {
+              setSearchFocused(false);
+              setHighlight(-1);
+            }}
+            onKeyPress={(event) => {
+              const { key } = event.nativeEvent;
+              if (
+                layout.platform !== 'web' ||
+                ('isComposing' in event.nativeEvent && event.nativeEvent.isComposing) ||
+                updating ||
+                !items.length ||
+                (key !== 'ArrowDown' && key !== 'ArrowUp')
+              )
+                return;
+              event.preventDefault();
+              const next =
+                key === 'ArrowDown'
+                  ? Math.min(highlight + 1, items.length - 1)
+                  : Math.max(0, highlight - 1);
+              setHighlight(next);
+              listRef.current?.scrollToIndex({ index: next, viewPosition: 0.5 });
+            }}
+            onSubmitEditing={() => {
+              const selected = items[highlight];
+              if (!selected || updating || pendingId !== null) return;
+              if (targetComposer) void handleToggleAttach(selected);
+              else setExpandedId(selected.agentId);
+            }}
+            blurOnSubmit={layout.platform !== 'web'}
+            submitBehavior={layout.platform === 'web' ? 'submit' : 'blurAndSubmit'}
+            autoFocus={!compact}
+            autoCapitalize="none"
+            autoCorrect={false}
+            maxLength={300}
+            returnKeyType="search"
+            placeholder={compact ? t('search') : t('searchPlaceholder')}
             placeholderTextColor={colors.foregroundMuted}
             accessibilityLabel={t('search')}
             style={{
               flex: 1,
               minWidth: 0,
               color: colors.foreground,
-              fontSize: 14,
-              paddingVertical: compact ? 9 : 8,
+              fontSize: base,
+              paddingVertical: 8,
+              outlineWidth: 0,
+              outlineStyle: 'solid',
             }}
           />
           {query.length > 0 && (
@@ -240,268 +302,267 @@ export function SessionReferenceBrowser({
               accessibilityLabel={t('clearSearch')}
               onPress={() => setQuery('')}
               hitSlop={8}
-              style={{ padding: 2 }}
+              style={{ padding: 3 }}
             >
-              <Icon name="X" size={14} color={colors.foregroundMuted} />
+              <Icon name="X" size={15} color={colors.foregroundMuted} />
             </Pressable>
           )}
         </View>
-
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={{ flexGrow: 0 }}
-          contentContainerStyle={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            columnGap: 16,
+            rowGap: 4,
+          }}
         >
           {hasWorkspaceScope && (
-            <>
-              <FilterChip
-                label={t('scopeWorkspace')}
-                selected={scope === 'workspace'}
-                compact={compact}
-                colors={colors}
-                onPress={() => setScope('workspace')}
-              />
-              <FilterChip
-                label={t('scopeAll')}
-                selected={scope === 'all'}
-                compact={compact}
-                colors={colors}
-                onPress={() => setScope('all')}
-              />
-            </>
+            <Filter
+              label={t('scopeOnly')}
+              checked={scope === 'workspace'}
+              theme={theme}
+              compact={compact}
+              onPress={() => setScope(scope === 'workspace' ? 'all' : 'workspace')}
+            />
           )}
-          <FilterChip
+          <Filter
             label={t('includeArchived')}
-            icon="Archive"
-            selected={includeArchived}
+            checked={includeArchived}
+            theme={theme}
             compact={compact}
-            colors={colors}
-            onPress={() => setIncludeArchived((v) => !v)}
+            onPress={() => setIncludeArchived((value) => !value)}
           />
-        </ScrollView>
-
+        </View>
         {!targetComposer && (
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t('noTargetHint')}</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: sm }}>{t('noTargetHint')}</Text>
         )}
       </View>
 
-      {/* Main list */}
-      {sessionsQuery.isPending ? (
-        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 14 }}>
-            {t('loadingConversations')}
-          </Text>
-        </View>
-      ) : sessionsQuery.isError ? (
+      {sessionsQuery.isPending || sessionsQuery.isError || items.length === 0 ? (
         <View
-          style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24, gap: 12 }}
+          style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 20 }}
         >
-          <Text
-            accessibilityRole="alert"
-            style={{ color: colors.statusDanger, textAlign: 'center' }}
-          >
-            {t('historyUnavailable')}
-          </Text>
-          <SmallButton
-            label={t('retry')}
-            compact={compact}
-            colors={colors}
-            onPress={() => void sessionsQuery.refetch()}
+          <Icon
+            name={sessionsQuery.isError ? 'CircleAlert' : 'MessagesSquare'}
+            size={24}
+            color={colors.foregroundMuted}
           />
-        </View>
-      ) : items.length === 0 ? (
-        <View
-          style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24, gap: 12 }}
-        >
-          <Text style={{ color: colors.foregroundMuted, textAlign: 'center' }}>
-            {t('noConversations')}
+          <Text
+            accessibilityRole={sessionsQuery.isError ? 'alert' : undefined}
+            style={{
+              color: sessionsQuery.isError ? colors.statusDanger : colors.foregroundMuted,
+              textAlign: 'center',
+              fontSize: base,
+            }}
+          >
+            {sessionsQuery.isPending
+              ? t('loadingConversations')
+              : sessionsQuery.isError
+                ? t('historyUnavailable')
+                : t('noConversations')}
           </Text>
-          {hasWorkspaceScope && scope === 'workspace' && (
+          {sessionsQuery.isError ? (
             <SmallButton
-              label={t('showAllWorkspaces')}
+              label={t('retry')}
               compact={compact}
-              colors={colors}
-              onPress={() => setScope('all')}
+              theme={theme}
+              onPress={() => void sessionsQuery.refetch()}
             />
-          )}
+          ) : !sessionsQuery.isPending && (scope === 'workspace' || !includeArchived || query) ? (
+            <SmallButton
+              label={scope === 'workspace' ? t('showAllWorkspaces') : t('resetFilters')}
+              compact={compact}
+              theme={theme}
+              onPress={() => {
+                if (scope === 'workspace') setScope('all');
+                else {
+                  setQuery('');
+                  setIncludeArchived(true);
+                }
+              }}
+            />
+          ) : null}
         </View>
       ) : (
         <FlatList
-          style={{ flex: 1, minHeight: 0 }}
-          contentContainerStyle={{ padding: pad, paddingBottom: compact ? 24 : 20, gap: 10 }}
+          ref={listRef}
+          onScrollToIndexFailed={({ index, averageItemLength }) =>
+            listRef.current?.scrollToOffset({ offset: averageItemLength * index })
+          }
+          style={{ flex: 1, minHeight: 0, opacity: updating ? 0.65 : 1 }}
+          contentContainerStyle={{ paddingHorizontal: pad, paddingBottom: 20 }}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
           data={items}
           keyExtractor={(item) => item.agentId}
-          renderItem={({ item }) => {
+          renderItem={({ item, index }) => {
             const isAttached = attachedByAgentId.has(item.agentId);
             const isExpanded = expandedId === item.agentId;
             const isPending = pendingId === item.agentId;
             const place = item.workspaceName?.trim() || directoryName(item.cwd);
-            const relTime = timeLabel(item.lastUserMessageAt || item.updatedAt, locale);
-
+            const relTime = timeLabel(item.updatedAt || item.lastUserMessageAt || '', locale);
+            const group = item.workspaceMatch ?? 'other';
+            const local = group !== 'other';
+            const heading =
+              group === 'workspace'
+                ? t('scopeWorkspace')
+                : group === 'directory'
+                  ? t('sameDirectory')
+                  : hasWorkspaceScope
+                    ? t('otherWorkspaces')
+                    : t('scopeAll');
+            const startGroup =
+              index === 0 || group !== (items[index - 1]?.workspaceMatch ?? 'other');
+            const title = item.title || t('untitled');
+            const metadata = [
+              !local && place,
+              compact && relTime,
+              !compact && (item.model || item.provider),
+              !compact && item.identifier,
+            ]
+              .filter(Boolean)
+              .join(' · ');
             return (
-              <View
-                style={{
-                  borderRadius: 10,
-                  borderWidth: 1,
-                  borderColor: isAttached ? colors.accent : colors.border,
-                  backgroundColor: colors.surface1,
-                  overflow: 'hidden',
-                }}
-              >
+              <View>
+                {startGroup && (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 7,
+                      paddingTop: index === 0 ? 12 : 18,
+                      paddingBottom: 5,
+                    }}
+                  >
+                    <Icon
+                      name={local ? 'FolderOpen' : 'Folders'}
+                      size={14}
+                      color={colors.foregroundMuted}
+                    />
+                    <Text
+                      accessibilityRole="header"
+                      numberOfLines={1}
+                      style={{
+                        fontSize: sm,
+                        fontWeight: '600',
+                        color: colors.foreground,
+                        flexShrink: 1,
+                      }}
+                    >
+                      {heading}
+                      {local
+                        ? ' · ' +
+                          (group === 'directory' ? directoryName(workspaceCwd || item.cwd) : place)
+                        : ''}
+                    </Text>
+                    <Text style={{ fontSize: sm, color: colors.foregroundMuted }}>
+                      ({counts[group]})
+                    </Text>
+                  </View>
+                )}
                 <View
                   style={{
-                    padding: compact ? 12 : 14,
-                    gap: 10,
-                    flexDirection: compact ? 'column' : 'row',
-                    alignItems: compact ? 'stretch' : 'center',
-                    justifyContent: 'space-between',
+                    borderBottomWidth: 1,
+                    borderBottomColor: colors.border,
+                    backgroundColor:
+                      highlight === index
+                        ? colors.surface2
+                        : isExpanded || isAttached
+                          ? colors.surface1
+                          : colors.surface0,
                   }}
                 >
                   <View
                     style={{
-                      ...(compact ? {} : { flex: 1 }),
-                      minWidth: 0,
                       flexDirection: 'row',
-                      gap: 10,
-                      alignItems: 'flex-start',
-                    }}
-                  >
-                    <View
-                      style={{
-                        width: 28,
-                        height: 28,
-                        borderRadius: 6,
-                        backgroundColor: colors.surface2,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        marginTop: 1,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {hasProviderIcon ? (
-                        <ProviderIcon provider={item.provider} hostId={host.id} size={16} />
-                      ) : (
-                        <Icon name="MessagesSquare" size={15} color={colors.foregroundMuted} />
-                      )}
-                    </View>
-                    <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: compact ? 'flex-start' : 'center',
-                          gap: 6,
-                        }}
-                      >
-                        <Text
-                          numberOfLines={compact ? 2 : 1}
-                          style={{
-                            flex: 1,
-                            minWidth: 0,
-                            color: colors.foreground,
-                            fontSize: 14,
-                            lineHeight: 20,
-                            fontWeight: '600',
-                          }}
-                        >
-                          {item.title || t('untitled')}
-                        </Text>
-                        <Text
-                          style={{
-                            flexShrink: 0,
-                            color: colors.foregroundMuted,
-                            fontSize: 12,
-                            lineHeight: 20,
-                          }}
-                        >
-                          {item.identifier}
-                        </Text>
-                      </View>
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          flexWrap: 'wrap',
-                          alignItems: 'center',
-                          gap: compact ? 6 : 8,
-                        }}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12 }}
-                        >
-                          {place}
-                        </Text>
-                        {item.model && (
-                          <Text
-                            numberOfLines={1}
-                            style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12 }}
-                          >
-                            {item.model}
-                          </Text>
-                        )}
-                        {relTime !== '' && (
-                          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                            {relTime}
-                          </Text>
-                        )}
-                        {item.status === 'running' && (
-                          <Badge
-                            label={t('runningBadge')}
-                            tone={colors.statusWarning}
-                            surface={colors.surface2}
-                          />
-                        )}
-                        {item.archived && (
-                          <Badge
-                            label={t('archivedBadge')}
-                            tone={colors.foregroundMuted}
-                            surface={colors.surface2}
-                          />
-                        )}
-                      </View>
-                    </View>
-                  </View>
-
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      flexWrap: 'wrap',
                       alignItems: 'center',
-                      justifyContent: compact ? 'flex-end' : 'flex-start',
-                      gap: 8,
-                      ...(compact
-                        ? {
-                            borderTopWidth: 1,
-                            borderTopColor: colors.border,
-                            paddingTop: 10,
-                          }
-                        : { flexShrink: 0 }),
+                      gap: compact ? 6 : 12,
+                      paddingRight: 4,
                     }}
                   >
-                    <SmallButton
-                      label={isExpanded ? t('hidePreview') : t('preview')}
-                      icon={isExpanded ? 'ChevronUp' : 'Eye'}
-                      compact={compact}
-                      fill={compact}
-                      colors={colors}
-                      onPress={() =>
-                        setExpandedId((curr) => (curr === item.agentId ? null : item.agentId))
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        (isExpanded ? t('hidePreview') : t('preview')) + ' ' + title
                       }
-                    />
+                      accessibilityState={{ expanded: isExpanded }}
+                      onPress={() => setExpandedId(isExpanded ? null : item.agentId)}
+                      style={(state) => ({
+                        flex: 1,
+                        minWidth: 0,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: compact ? 7 : 10,
+                        paddingVertical: 11,
+                        paddingHorizontal: 3,
+                        backgroundColor:
+                          state.pressed || ('hovered' in state && state.hovered)
+                            ? colors.surface2
+                            : 'transparent',
+                      })}
+                    >
+                      <Icon
+                        name={isExpanded ? 'ChevronDown' : 'ChevronRight'}
+                        size={14}
+                        color={colors.foregroundMuted}
+                      />
+                      {hasProviderIcon ? (
+                        <ProviderIcon provider={item.provider} hostId={host.id} size={17} />
+                      ) : (
+                        <Icon name="MessagesSquare" size={16} color={colors.foregroundMuted} />
+                      )}
+                      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                        <Text
+                          numberOfLines={isExpanded ? undefined : compact ? 2 : 1}
+                          style={{
+                            color: colors.foreground,
+                            fontSize: base,
+                            lineHeight: base + 5,
+                            fontWeight: '500',
+                          }}
+                        >
+                          {title}
+                        </Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          {!!metadata && (
+                            <Text
+                              numberOfLines={1}
+                              style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: sm }}
+                            >
+                              {metadata}
+                            </Text>
+                          )}
+                          {item.status === 'running' && (
+                            <Badge
+                              label={t('runningBadge')}
+                              tone={colors.statusWarning}
+                              theme={theme}
+                            />
+                          )}
+                          {item.archived && (
+                            <Badge
+                              label={t('archivedBadge')}
+                              tone={colors.foregroundMuted}
+                              theme={theme}
+                            />
+                          )}
+                        </View>
+                      </View>
+                      {!compact && !!relTime && (
+                        <Text style={{ color: colors.foregroundMuted, fontSize: sm }}>
+                          {relTime}
+                        </Text>
+                      )}
+                    </Pressable>
                     {targetComposer ? (
                       <SmallButton
-                        label={
-                          isPending ? t('attaching') : isAttached ? t('attached') : t('attach')
-                        }
+                        label={isPending ? t('attaching') : isAttached ? t('remove') : t('attach')}
                         icon={isAttached ? 'Check' : 'Plus'}
-                        primary={!isAttached}
                         selected={isAttached}
-                        disabled={isPending}
+                        disabled={pendingId !== null || updating}
                         compact={compact}
-                        fill={compact}
-                        colors={colors}
+                        theme={theme}
                         onPress={() => void handleToggleAttach(item)}
                       />
                     ) : navigation?.openAgent ? (
@@ -509,8 +570,7 @@ export function SessionReferenceBrowser({
                         label={t('openConversation')}
                         icon="ExternalLink"
                         compact={compact}
-                        fill={compact}
-                        colors={colors}
+                        theme={theme}
                         onPress={() =>
                           navigation.openAgent({
                             agentId: item.agentId,
@@ -520,58 +580,54 @@ export function SessionReferenceBrowser({
                       />
                     ) : null}
                   </View>
+                  {isExpanded && (
+                    <PreviewBox
+                      theme={theme}
+                      isRunning={item.status === 'running'}
+                      loading={previewQuery.isFetching}
+                      error={previewQuery.isError}
+                      data={previewQuery.data}
+                      details={[item.model || item.provider, item.identifier]
+                        .filter(Boolean)
+                        .join(' · ')}
+                      retry={() => void previewQuery.refetch()}
+                      locale={locale}
+                      t={t}
+                    />
+                  )}
                 </View>
-
-                {isExpanded && (
-                  <PreviewBox
-                    colors={colors}
-                    isRunning={item.status === 'running'}
-                    loading={previewQuery.isPending}
-                    error={previewQuery.isError}
-                    data={previewQuery.data}
-                    locale={locale}
-                    t={t}
-                  />
-                )}
               </View>
             );
           }}
         />
       )}
-
-      {/* Bottom return bar when references are attached */}
       {targetComposer && attachedCount > 0 && (
         <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            justifyContent: 'space-between',
             gap: 10,
             paddingHorizontal: pad,
-            paddingVertical: compact ? 12 : 12,
+            paddingVertical: 10,
             borderTopWidth: 1,
             borderTopColor: colors.border,
             backgroundColor: colors.surface1,
           }}
         >
+          <Icon name="Paperclip" size={15} color={colors.foregroundMuted} />
           <Text
             numberOfLines={1}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              color: colors.foreground,
-              fontSize: 13,
-              fontWeight: '500',
-            }}
+            style={{ flex: 1, color: colors.foreground, fontSize: base, fontWeight: '500' }}
           >
             {t('attachedSummary', { count: attachedCount })}
           </Text>
           <SmallButton
-            label={t('returnToChat')}
+            label={close ? t('done') : t('returnToChat')}
             icon="ArrowRight"
             primary
+            disabled={pendingId !== null}
             compact={compact}
-            colors={colors}
+            theme={theme}
             onPress={handleReturnToComposer}
           />
         </View>
@@ -580,49 +636,57 @@ export function SessionReferenceBrowser({
   );
 }
 
-type Colors = PluginScreenProps['theme']['colors'];
+type Theme = PluginHostProps['theme'];
 
-function FilterChip({
+function Filter({
   label,
-  icon,
-  selected,
+  checked,
+  theme,
   compact,
-  colors,
   onPress,
 }: {
   label: string;
-  icon?: string;
-  selected: boolean;
+  checked: boolean;
+  theme: Theme;
   compact: boolean;
-  colors: Colors;
   onPress(): void;
 }) {
+  const { colors } = theme;
   return (
     <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ selected }}
+      accessibilityRole="checkbox"
+      accessibilityLabel={label}
+      accessibilityState={{ checked }}
       onPress={onPress}
+      hitSlop={4}
       style={({ pressed }) => ({
         flexDirection: 'row',
         alignItems: 'center',
         gap: 6,
-        minHeight: compact ? 34 : 28,
-        paddingHorizontal: compact ? 12 : 10,
-        paddingVertical: compact ? 7 : 6,
-        borderRadius: 999,
-        borderWidth: 1,
-        borderColor: selected ? colors.accent : colors.border,
-        backgroundColor: selected ? colors.surface2 : pressed ? colors.surface1 : 'transparent',
+        minHeight: compact ? 36 : 28,
+        opacity: pressed ? 0.7 : 1,
       })}
     >
-      {icon && (
-        <Icon name={icon} size={13} color={selected ? colors.accent : colors.foregroundMuted} />
+      {checked ? (
+        <View
+          style={{
+            width: 15,
+            height: 15,
+            borderRadius: 4,
+            backgroundColor: colors.accent,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="Check" size={13} color={colors.accentForeground} />
+        </View>
+      ) : (
+        <Icon name="Square" size={15} color={colors.foregroundMuted} />
       )}
       <Text
         style={{
-          color: selected ? colors.accent : colors.foreground,
-          fontSize: 12,
-          fontWeight: selected ? '600' : '400',
+          fontSize: theme.fontSize?.sm ?? 12,
+          color: checked ? colors.foreground : colors.foregroundMuted,
         }}
       >
         {label}
@@ -631,17 +695,17 @@ function FilterChip({
   );
 }
 
-function Badge({ label, tone, surface }: { label: string; tone: string; surface: string }) {
+function Badge({ label, tone, theme }: { label: string; tone: string; theme: Theme }) {
   return (
     <View
       style={{
-        paddingHorizontal: 6,
-        paddingVertical: 2,
+        paddingHorizontal: 5,
+        paddingVertical: 1,
         borderRadius: 4,
-        backgroundColor: surface,
+        backgroundColor: theme.colors.surface2,
       }}
     >
-      <Text style={{ color: tone, fontSize: 11, fontWeight: '500' }}>{label}</Text>
+      <Text style={{ color: tone, fontSize: theme.fontSize?.sm ?? 12 }}>{label}</Text>
     </View>
   );
 }
@@ -653,8 +717,7 @@ function SmallButton({
   selected,
   disabled,
   compact = false,
-  fill = false,
-  colors,
+  theme,
   onPress,
 }: {
   label: string;
@@ -663,11 +726,11 @@ function SmallButton({
   selected?: boolean;
   disabled?: boolean;
   compact?: boolean;
-  fill?: boolean;
-  colors: Colors;
+  theme: Theme;
   onPress(): void;
 }) {
-  const fg = primary ? colors.accentForeground : selected ? colors.accent : colors.foreground;
+  const { colors } = theme;
+  const fg = primary ? colors.accentForeground : colors.foreground;
   return (
     <Pressable
       accessibilityRole="button"
@@ -675,28 +738,31 @@ function SmallButton({
       accessibilityState={{ selected, disabled }}
       disabled={disabled}
       onPress={onPress}
-      style={({ pressed }) => ({
+      style={(state) => ({
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'center',
         gap: 6,
         minHeight: compact ? 38 : 30,
-        paddingHorizontal: compact ? 12 : 10,
+        paddingHorizontal: compact ? 9 : 10,
         paddingVertical: compact ? 8 : 7,
         borderRadius: 6,
         borderWidth: primary ? 0 : 1,
         borderColor: selected ? colors.accent : colors.border,
         backgroundColor: primary
           ? colors.accent
-          : selected || pressed
+          : selected || state.pressed || ('hovered' in state && state.hovered)
             ? colors.surface2
             : colors.surface0,
-        opacity: disabled ? 0.55 : pressed ? 0.85 : 1,
-        ...(fill ? { flex: 1, minWidth: 104 } : { flexShrink: 0 }),
+        opacity: disabled ? 0.55 : state.pressed ? 0.85 : 1,
+        flexShrink: 0,
       })}
     >
       {icon && <Icon name={icon} size={13} color={fg} />}
-      <Text numberOfLines={1} style={{ flexShrink: 1, color: fg, fontSize: 12, fontWeight: '600' }}>
+      <Text
+        numberOfLines={1}
+        style={{ flexShrink: 1, color: fg, fontSize: theme.fontSize?.sm ?? 12, fontWeight: '600' }}
+      >
         {label}
       </Text>
     </Pressable>
@@ -724,26 +790,40 @@ function roleLabel(type: string, t: CopyFn): string {
 
 function ExcerptRow({
   excerpt,
-  colors,
+  theme,
   locale,
   t,
 }: {
   excerpt: PreviewExcerpt;
-  colors: Colors;
+  theme: Theme;
   locale: string;
   t: CopyFn;
 }) {
+  const { colors } = theme;
   return (
-    <View style={{ gap: 2 }}>
+    <View style={{ gap: 3 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: '600' }}>
+        <Text
+          style={{
+            color: colors.foregroundMuted,
+            fontSize: theme.fontSize?.sm ?? 12,
+            fontWeight: '600',
+          }}
+        >
           {roleLabel(excerpt.type, t)}
         </Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
           {timeLabel(excerpt.timestamp, locale)}
         </Text>
       </View>
-      <Text numberOfLines={3} style={{ color: colors.foreground, fontSize: 12, lineHeight: 17 }}>
+      <Text
+        numberOfLines={3}
+        style={{
+          color: colors.foreground,
+          fontSize: theme.fontSize?.base ?? 14,
+          lineHeight: (theme.fontSize?.base ?? 14) + 6,
+        }}
+      >
         {excerpt.text}
         {excerpt.truncated ? '…' : ''}
       </Text>
@@ -752,16 +832,20 @@ function ExcerptRow({
 }
 
 function PreviewBox({
-  colors,
+  theme,
   isRunning,
+  details,
+  retry,
   loading,
   error,
   data,
   locale,
   t,
 }: {
-  colors: Colors;
+  theme: Theme;
   isRunning: boolean;
+  details: string;
+  retry(): void;
   loading: boolean;
   error: boolean;
   data:
@@ -775,46 +859,76 @@ function PreviewBox({
   locale: string;
   t: CopyFn;
 }) {
+  const { colors } = theme;
   return (
     <View
       style={{
         borderTopWidth: 1,
         borderTopColor: colors.border,
-        backgroundColor: colors.surface0,
+        backgroundColor: colors.surface1,
         paddingHorizontal: 14,
         paddingVertical: 10,
         gap: 8,
       }}
     >
+      <Text
+        numberOfLines={1}
+        style={{ color: colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}
+      >
+        {details}
+      </Text>
       {isRunning && (
-        <Text style={{ color: colors.statusWarning, fontSize: 12 }}>{t('runningCutoffHint')}</Text>
+        <Text style={{ color: colors.statusWarning, fontSize: theme.fontSize?.sm ?? 12 }}>
+          {t('runningCutoffHint')}
+        </Text>
       )}
       {loading ? (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t('previewLoading')}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+          {t('previewLoading')}
+        </Text>
       ) : error || !data || data.error === 'history-unavailable' ? (
-        <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{t('previewFailed')}</Text>
+        <View style={{ flexDirection: 'row', gap: 10, alignItems: 'center' }}>
+          <Text style={{ flex: 1, color: colors.statusDanger, fontSize: theme.fontSize?.sm ?? 12 }}>
+            {t('previewFailed')}
+          </Text>
+          <SmallButton theme={theme} label={t('retry')} onPress={retry} />
+        </View>
       ) : data.error === 'empty-history' || (!data.initial && data.recent.length === 0) ? (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t('previewEmpty')}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+          {t('previewEmpty')}
+        </Text>
       ) : (
         <>
           {data.initial && (
             <View style={{ gap: 4 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: '600' }}>
+              <Text
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: theme.fontSize?.sm ?? 12,
+                  fontWeight: '600',
+                }}
+              >
                 {t('initialRequestLabel')}
               </Text>
-              <ExcerptRow excerpt={data.initial} colors={colors} locale={locale} t={t} />
+              <ExcerptRow excerpt={data.initial} theme={theme} locale={locale} t={t} />
             </View>
           )}
           {data.recent.length > 0 && (
             <View style={{ gap: 6 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: '600' }}>
+              <Text
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: theme.fontSize?.sm ?? 12,
+                  fontWeight: '600',
+                }}
+              >
                 {t('latestMessagesLabel')}
               </Text>
               {data.recent.map((excerpt) => (
                 <ExcerptRow
                   key={excerpt.seq}
                   excerpt={excerpt}
-                  colors={colors}
+                  theme={theme}
                   locale={locale}
                   t={t}
                 />
@@ -822,7 +936,7 @@ function PreviewBox({
             </View>
           )}
           {data.hasMoreHistory && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
               {t('moreHistoryHint')}
             </Text>
           )}

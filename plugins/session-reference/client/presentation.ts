@@ -1,5 +1,6 @@
+import type { PluginComposer } from '@getpaseo/plugin/client';
 import type { PluginAttachmentItem, RpcOutput } from '@getpaseo/plugin';
-import type { searchSessions, SessionSummary } from '../shared/contracts';
+import type { searchSessions, SessionSummary, WorkspaceMatch } from '../shared/contracts';
 
 type Item = RpcOutput<typeof searchSessions>['items'][number];
 
@@ -178,6 +179,18 @@ export function timeLabel(timestamp: string, language: string, now = Date.now())
   return sameYear ? `${month}/${day}` : `${date.getFullYear()}/${month}/${day}`;
 }
 
+export const SOURCE_ID = 'sessions';
+
+export function attachedReferences(attachments?: PluginComposer['attachments']) {
+  const map = new Map<string, string>();
+  for (const att of attachments ?? []) {
+    if (att?.sourceId !== SOURCE_ID || !att.item) continue;
+    const id = extractAttachedAgentId(att.item);
+    if (id) map.set(id, att.item.id);
+  }
+  return map;
+}
+
 export function extractAttachedAgentId(
   item: Pick<PluginAttachmentItem, 'id' | 'url'> | null | undefined,
 ): string | null {
@@ -211,6 +224,17 @@ export function toAttachmentItem(item: Item): PluginAttachmentItem {
   };
 }
 
+function pickerPlace(
+  match: WorkspaceMatch | undefined,
+  name: string,
+  chinese: boolean,
+  query: string,
+) {
+  if (match === 'workspace') return chinese ? '当前工作区' : 'This workspace';
+  if (match === 'directory') return chinese ? '同目录历史' : 'Same directory';
+  return compactTitle(name, 20, query);
+}
+
 export function presentSession(item: Item, language: string, now = Date.now(), query = ''): Item {
   const locale = resolveLocale(language);
   const chinese = locale.toLowerCase().startsWith('zh');
@@ -219,26 +243,27 @@ export function presentSession(item: Item, language: string, now = Date.now(), q
   if (!item.details) return { ...item, title };
   const cwd = typeof item.details.cwd === 'string' ? item.details.cwd : '';
   const project = item.details.workspaceName?.trim() || directoryName(cwd);
-  const parts: string[] = [compactTitle(project, 20, query)];
+  const parts = [pickerPlace(item.details.workspaceMatch, project, chinese, query)];
 
   // Keep provider / parent-path context visible when the user specifically searched for it,
   // so Paseo's native attachment Combobox never drops a server-matched item during local filtering.
   const safeQuery = typeof query === 'string' ? query : '';
   const qWords = safeQuery.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   if (qWords.length > 0) {
-    const visibleSoFar = `${item.identifier} ${title} ${parts.join(' ')}`.toLocaleLowerCase();
-    const provider = item.details.provider ?? '';
-    if (
-      provider &&
-      qWords.some((w) => !visibleSoFar.includes(w) && provider.toLocaleLowerCase().includes(w))
-    ) {
-      parts.push(provider);
+    const hasMissingMatch = (field: string) => {
+      const visible = `${item.identifier} ${title} ${parts.join(' ')}`.toLocaleLowerCase();
+      const lower = field.toLocaleLowerCase();
+      return qWords.some((word) => !visible.includes(word) && lower.includes(word));
+    };
+    for (const field of [project, item.details.provider, item.details.model]) {
+      if (field && hasMissingMatch(field)) {
+        parts.push(compactTitle(field, 22, query));
+      }
     }
     const normalizedCwd = cwd.replace(/\\/g, '/').replace(/\/+$/, '');
     const cwdParts = normalizedCwd.split('/').filter(Boolean);
-    for (const seg of cwdParts.slice(0, -1).reverse()) {
-      const segLow = seg.toLocaleLowerCase();
-      if (qWords.some((w) => !visibleSoFar.includes(w) && segLow.includes(w))) {
+    for (const seg of cwdParts.reverse()) {
+      if (hasMissingMatch(seg)) {
         parts.unshift(compactTitle(seg, 16, safeQuery));
         break;
       }
@@ -257,17 +282,19 @@ export function presentSummaryDescription(
   summary: SessionSummary,
   language: string,
   now = Date.now(),
+  query = '',
 ): string {
   const locale = resolveLocale(language);
   const chinese = locale.toLowerCase().startsWith('zh');
   const place = summary.workspaceName?.trim() || directoryName(summary.cwd);
-  const timestamp = summary.lastUserMessageAt || summary.updatedAt;
+  const timestamp = summary.updatedAt || summary.lastUserMessageAt || '';
   return [
-    compactTitle(place, 20),
-    summary.provider,
+    pickerPlace(summary.workspaceMatch, place, chinese, query),
     timeLabel(timestamp, locale, now),
     summary.status === 'running' ? (chinese ? '运行中' : 'Running') : '',
     summary.archived ? (chinese ? '已归档' : 'Archived') : '',
+    summary.provider,
+    summary.identifier,
   ]
     .filter(Boolean)
     .join(' · ');

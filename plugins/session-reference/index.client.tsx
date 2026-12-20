@@ -2,10 +2,11 @@ import { defineAttachmentSource } from '@getpaseo/plugin';
 import type { PluginClientContext } from '@getpaseo/plugin/client';
 import { Combobox } from '@getpaseo/plugin/client/ui';
 import { SessionReferenceBrowser } from './client/browser';
-import { SessionReferenceComposerItem, SOURCE_ID } from './client/composer';
+import { SessionReferenceComposerItem, supportsBrowserModal } from './client/composer';
 import { messages } from './client/messages';
-import { presentSession, toAttachmentItem } from './client/presentation';
-import { searchSessions } from './shared/contracts';
+import { SOURCE_ID, presentSession, toAttachmentItem } from './client/presentation';
+import { createWorkspaceLookup } from './client/workspace';
+import { pickerRequest, searchSessions } from './shared/contracts';
 
 const BROWSER_SCREEN_ID = 'browser';
 
@@ -24,7 +25,30 @@ function buildBrowserParams(input: {
 }
 
 export default function contribute(client: PluginClientContext) {
-  const cleanups: (() => void)[] = [];
+  const workspace = createWorkspaceLookup(client);
+  const cleanups: (() => void)[] = [workspace.dispose];
+
+  const formatResults = searchSessions.output.transform(({ items, error, query }) => {
+    if (error === 'history-unavailable') {
+      throw new Error(client.i18n.t(messages, 'historyUnavailable'));
+    }
+    const locale = client.i18n?.locale ?? 'en';
+    const now = Date.now();
+    return {
+      items: items.map((item) => toAttachmentItem(presentSession(item, locale, now, query))),
+    };
+  });
+  const search =
+    typeof client.rpc === 'function' && typeof client.composers === 'function'
+      ? {
+          ...pickerRequest,
+          output: pickerRequest.output
+            .transform(async ({ query }) =>
+              client.rpc(searchSessions, { query, ...workspace.lookup() }),
+            )
+            .pipe(formatResults),
+        }
+      : { ...searchSessions, output: formatResults };
 
   cleanups.push(
     client.addAttachmentSource(
@@ -34,31 +58,18 @@ export default function contribute(client: PluginClientContext) {
         pickerTitle: messages.message('picker'),
         searchPlaceholder: messages.message('search'),
         icon: 'MessagesSquare',
-        search: {
-          ...searchSessions,
-          output: searchSessions.output.transform(({ items, error, query }) => {
-            if (error === 'history-unavailable') {
-              throw new Error(client.i18n.t(messages, 'historyUnavailable'));
-            }
-            const locale = client.i18n?.locale ?? 'en';
-            return {
-              items: items.map((item) =>
-                toAttachmentItem(presentSession(item, locale, Date.now(), query ?? '')),
-              ),
-            };
-          }),
-        },
+        search,
       }),
     ),
   );
 
   const hasCombobox =
     typeof Combobox === 'function' || (typeof Combobox === 'object' && Combobox !== null);
-  if (typeof client.addComposerItem === 'function' && hasCombobox) {
+  if (typeof client.addComposerItem === 'function' && (hasCombobox || supportsBrowserModal)) {
     cleanups.push(
       client.addComposerItem({
         id: 'session-reference',
-        Component: SessionReferenceComposerItem,
+        Component: (props) => <SessionReferenceComposerItem {...props} workspace={workspace} />,
       }),
     );
   }

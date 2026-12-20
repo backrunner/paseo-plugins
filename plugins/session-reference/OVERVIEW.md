@@ -2,7 +2,9 @@
 
 Attach a previous conversation to a new prompt and let the agent retrieve the parts it needs to continue. Choose a conversation from the composer toolbar picker, from the native attachment menu, or through the full browser via Command Center or `/ref`, then write what you want the agent to do and send normally.
 
-The composer control searches conversation metadata remotely without reading every candidate's history, and prepares a fresh reference cutoff at the moment you select an item. Selecting an already-attached conversation removes it. The browser screen adds workspace scoping, an archived filter, provider icons, inline read-only excerpts of the initial request and latest messages, and a return action that focuses the target composer.
+On supported clients, the toolbar and `/ref` share a list. Conversations in the current workspace come first, followed by earlier work in the same directory, then other workspaces. Each group lists unarchived conversations first, with the most recently updated first in each section. Use **This directory only** to narrow the list or turn off **Include archived**. In New workspace, the selected project's directory takes priority. When the workspace is unknown, the list searches the whole host.
+
+Search reads metadata. Select a title to preview the initial request and latest excerpts. **Attach** captures the history cutoff at that moment. Add more references, use **Remove** to undo a selection, or choose **Done** to return to the composer. Older clients retain the simpler picker or the native attachment menu.
 
 The attachment contains a short reference instead of the full transcript. The agent can read an overview, page through older messages, search for text, and read long entries in chunks. The overview contains verbatim excerpts, including Paseo 0.19 provider-switch markers and attached-image notes; it is not an AI-generated handoff summary. This plugin does not call a model to generate summaries.
 

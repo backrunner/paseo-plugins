@@ -327,14 +327,14 @@ importers:
   plugins/session-reference:
     devDependencies:
       '@getpaseo/client':
-        specifier: 0.19.3
-        version: 0.19.3
+        specifier: 0.21.1
+        version: 0.21.1
       '@getpaseo/plugin':
-        specifier: 0.19.3
-        version: 0.19.3(@getpaseo/client@0.19.3)(@getpaseo/protocol@0.19.3)(react-native@0.81.5(@babel/core@7.29.13(supports-color@8.1.1))(@types/react@19.2.18)(react@19.1.0)(supports-color@8.1.1))(react@19.1.0)(typescript@5.9.3)(zod@4.6.7)
+        specifier: 0.21.1
+        version: 0.21.1(@getpaseo/client@0.21.1)(@getpaseo/protocol@0.21.1)(react-native@0.81.5(@babel/core@7.29.13(supports-color@8.1.1))(@types/react@19.2.18)(react@19.1.0)(supports-color@8.1.1))(react@19.1.0)(typescript@5.9.3)(zod@4.6.7)
       '@getpaseo/protocol':
-        specifier: 0.19.3
-        version: 0.19.3
+        specifier: 0.21.1
+        version: 0.21.1
       '@tanstack/react-query':
         specifier: ^5.90.11
         version: 5.107.1(@types/react@19.2.18)(react@19.1.0)

@@ -108,7 +108,7 @@ test('extractAttachedAgentId and presentSummaryDescription work across URL and c
     'zh-CN',
     now,
   );
-  assert.match(desc, /Paseo Plugins · claude · 12分钟前 · 运行中/);
+  assert.match(desc, /Paseo Plugins · 12分钟前 · 运行中 · claude · #a1/);
 });
 
 test('works cleanly on runtimes without Intl.RelativeTimeFormat or Intl.DateTimeFormat (Hermes)', () => {
@@ -170,4 +170,15 @@ test('handles missing/undefined locale, nullish inputs, and strips internal deta
     'title',
     'url',
   ]);
+});
+
+test('native picker distinguishes directory history and keeps model and folder matches visible', () => {
+  const directory = {
+    ...item,
+    details: { ...item.details, workspaceMatch: 'directory' as const, model: 'opus' },
+  };
+  const result = presentSession(directory, 'zh-CN', now, 'paseo-plugins opus');
+  assert.equal(result.subtitle, '同目录历史 · paseo-plugins · opus · 12分钟前');
+  assert.equal(presentSession(directory, 'en', now).subtitle, 'Same directory · 12 min. ago');
+  assert.equal(result.text, item.text);
 });

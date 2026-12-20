@@ -5,6 +5,7 @@ import {
 } from '@getpaseo/plugin/server';
 import {
   listSessions,
+  pickerRequest,
   prepareSession,
   previewSession,
   readInput,
@@ -65,8 +66,9 @@ export default function contribute(server: PluginServerContext) {
     execute: (input, { paseo, signal }) => result(() => new History(paseo, signal).search(input)),
   });
 
-  server.handle(searchSessions, ({ query }, { paseo }) =>
-    withTimeout(lifetime.signal, 20000, (signal) => searchCatalog(paseo, query, signal)),
+  server.handle(pickerRequest, ({ query }) => ({ query }));
+  server.handle(searchSessions, ({ query, ...context }, { paseo }) =>
+    withTimeout(lifetime.signal, 20000, (signal) => searchCatalog(paseo, query, signal, context)),
   );
   server.handle(listSessions, (input, { paseo }) =>
     withTimeout(lifetime.signal, 15000, (signal) => listCatalog(paseo, input, signal)),

@@ -1,11 +1,22 @@
 import { defineRpc, PluginAttachmentItemSchema } from '@getpaseo/plugin';
 import { z } from 'zod';
 
+const workspaceContext = z.object({
+  workspaceId: z.string().max(200).optional(),
+  cwd: z.string().max(1000).optional(),
+  excludeAgentId: z.string().max(200).optional(),
+});
+export type WorkspaceContext = z.infer<typeof workspaceContext>;
+
+const workspaceMatch = z.enum(['workspace', 'directory', 'other']);
+export type WorkspaceMatch = z.infer<typeof workspaceMatch>;
+
 export const attachmentDetailsSchema = z.object({
   cwd: z.string(),
   timestamp: z.string(),
   archived: z.boolean(),
   workspaceName: z.string().nullable().optional(),
+  workspaceMatch: workspaceMatch.optional(),
   provider: z.string().optional(),
   model: z.string().nullable().optional(),
   status: z.string().optional(),
@@ -24,6 +35,7 @@ export const sessionSummarySchema = z.object({
   cwd: z.string(),
   workspaceId: z.string().nullable(),
   workspaceName: z.string().nullable(),
+  workspaceMatch: workspaceMatch.optional(),
   provider: z.string(),
   model: z.string().nullable(),
   status: z.string(),
@@ -44,9 +56,18 @@ export const previewExcerptSchema = z.object({
 
 export type PreviewExcerpt = z.infer<typeof previewExcerptSchema>;
 
+// The native picker sends only {query}. Hand the validated query back to the
+// client to bind its live workspace before any history is fetched.
+const pickerQuery = z.object({ query: z.string().max(300) });
+export const pickerRequest = defineRpc({
+  name: 'sessions.picker',
+  input: pickerQuery,
+  output: pickerQuery,
+});
+
 export const searchSessions = defineRpc({
   name: 'sessions.search',
-  input: z.object({ query: z.string().max(300) }),
+  input: workspaceContext.extend(pickerQuery.shape),
   output: z.object({
     query: z.string().optional(),
     error: z.literal('history-unavailable').optional(),
@@ -56,13 +77,10 @@ export const searchSessions = defineRpc({
 
 export const listSessions = defineRpc({
   name: 'sessions.list',
-  input: z.object({
+  input: workspaceContext.extend({
     query: z.string().max(300).default(''),
-    workspaceId: z.string().max(200).optional(),
-    cwd: z.string().max(1000).optional(),
     scope: z.enum(['all', 'workspace']).default('all'),
     includeArchived: z.boolean().default(true),
-    excludeAgentId: z.string().max(200).optional(),
     limit: z.number().int().min(1).max(60).default(30),
   }),
   output: z.object({

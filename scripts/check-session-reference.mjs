@@ -86,6 +86,41 @@ try {
     }
   }
   assert.ok(selected, 'Use a query matching an idle source for repeatable checks');
+  const sourceSummary = listed.items.find((item) => item.agentId === selected.ref.agent);
+  assert.ok(sourceSummary);
+  const workspaceContext = {
+    workspaceId: sourceSummary.workspaceId ?? undefined,
+    cwd: sourceSummary.cwd,
+  };
+  const picker = await client.invokePluginRpc('session-reference', 'sessions.picker', {
+    query: '',
+  });
+  assert.equal(picker.query, '');
+  const ranked = await client.invokePluginRpc('session-reference', 'sessions.list', {
+    ...workspaceContext,
+    query: picker.query,
+    scope: 'all',
+    includeArchived: true,
+    limit: 40,
+  });
+  const ranks = { workspace: 0, directory: 2, other: 4 };
+  assert.ok(ranks[ranked.items[0]?.workspaceMatch] < 4, 'Expected the source workspace first');
+  const tiers = ranked.items.map((item) => ranks[item.workspaceMatch] + Number(item.archived));
+  assert.deepEqual(
+    tiers,
+    [...tiers].sort((a, b) => a - b),
+  );
+  const contextual = await client.invokePluginRpc('session-reference', 'sessions.search', {
+    ...workspaceContext,
+    query: args[3],
+    excludeAgentId: selected.ref.agent,
+  });
+  assert.ok(contextual.items.every((item) => !item.id.startsWith(selected.ref.agent + ':')));
+  const attachmentRanks = contextual.items.map((item) => ranks[item.details.workspaceMatch]);
+  assert.deepEqual(
+    attachmentRanks,
+    [...attachmentRanks].sort((a, b) => a - b),
+  );
   const prepared = await client.invokePluginRpc('session-reference', 'sessions.prepare', {
     agentId: selected.ref.agent,
   });
@@ -173,6 +208,14 @@ try {
         serverId: info.serverId,
         daemonVersion: info.version,
         candidates: catalog.items.length,
+        currentWorkspaceResults: ranked.items.filter((item) => item.workspaceMatch === 'workspace')
+          .length,
+        directoryResults: ranked.items.filter((item) => item.workspaceMatch === 'directory').length,
+        otherWorkspaceResults: ranked.items.filter((item) => item.workspaceMatch === 'other')
+          .length,
+        localAttachmentResults: contextual.items.filter(
+          (item) => item.details?.workspaceMatch !== 'other',
+        ).length,
         sourceAgentId: selected.ref.agent,
         attachmentChars: selected.item.text.length,
         overviewEntries: overview.entries.length,

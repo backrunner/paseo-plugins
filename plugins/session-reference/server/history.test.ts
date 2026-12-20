@@ -507,7 +507,7 @@ test('listCatalog excludes background helpers, ranks workspace & active first, a
   );
   assert.deepEqual(
     ranked.items.map((i) => i.agentId),
-    ['active-here', 'active-other', 'archived-here'],
+    ['active-here', 'archived-here', 'active-other'],
   );
   assert.equal(ranked.items[0]!.workspaceName, 'Paseo Plugins');
 

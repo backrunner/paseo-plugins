@@ -1,18 +1,25 @@
 import type { PaseoApi, PaseoAgent } from '@getpaseo/client';
-import type { SessionAttachmentItem, SessionSummary } from '../shared/contracts';
+import type {
+  SessionAttachmentItem,
+  SessionSummary,
+  WorkspaceContext,
+  WorkspaceMatch,
+} from '../shared/contracts';
 import { checkAborted, checkPage, digest, encodeReference } from './history';
 
 interface WorkspaceIndex {
-  byId: Map<string, string>;
+  byId: Map<string, { label: string; directory: string }>;
   byCwd: Map<string, string>;
 }
 
 function normalizePath(value: string | null | undefined): string {
-  return typeof value === 'string' ? value.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+  if (!value) return '';
+  const path = value.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  return /^[a-z]:/i.test(path) || path.startsWith('//') ? path.toLowerCase() : path;
 }
 
 async function loadWorkspaceIndex(paseo: PaseoApi, signal: AbortSignal): Promise<WorkspaceIndex> {
-  const byId = new Map<string, string>();
+  const byId: WorkspaceIndex['byId'] = new Map();
   const byCwd = new Map<string, string>();
   if (typeof paseo.workspaces?.list !== 'function') return { byId, byCwd };
   try {
@@ -20,10 +27,9 @@ async function loadWorkspaceIndex(paseo: PaseoApi, signal: AbortSignal): Promise
     const response = await paseo.workspaces.list({ page: { limit: 200 } });
     for (const ws of response.entries ?? []) {
       const label = (ws.title || ws.name || ws.projectDisplayName || '').trim();
-      if (!label) continue;
-      byId.set(ws.id, label);
-      const dir = ws.workspaceDirectory || ws.projectRootPath;
-      if (dir) byCwd.set(normalizePath(dir), label);
+      const directory = normalizePath(ws.workspaceDirectory || ws.projectRootPath);
+      byId.set(ws.id, { label, directory });
+      if (directory && label) byCwd.set(directory, label);
     }
   } catch (error) {
     if (signal.aborted) throw error;
@@ -32,30 +38,32 @@ async function loadWorkspaceIndex(paseo: PaseoApi, signal: AbortSignal): Promise
 }
 
 function resolveWorkspaceName(agent: PaseoAgent, index: WorkspaceIndex): string | null {
-  const wsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
-  if (wsId && index.byId.has(wsId)) return index.byId.get(wsId)!;
+  const label = agent.workspaceId && index.byId.get(agent.workspaceId)?.label;
+  if (label) return label;
   const normCwd = normalizePath(agent.cwd);
   if (index.byCwd.has(normCwd)) return index.byCwd.get(normCwd)!;
   return null;
 }
 
 function isHiddenHelper(agent: PaseoAgent): boolean {
-  return Boolean(agent.internal || (agent as { background?: boolean }).background);
+  return Boolean(agent.internal || agent.background);
 }
 
-function matchesWorkspacePreference(
+function matchWorkspace(
   agent: PaseoAgent,
-  workspaceId?: string,
-  cwd?: string,
-): boolean {
-  const agentWsId = (agent as { workspaceId?: string | null }).workspaceId ?? null;
-  if (workspaceId && agentWsId && agentWsId === workspaceId) return true;
-  if (cwd) {
-    const target = normalizePath(cwd);
-    const candidate = normalizePath(agent.cwd);
-    if (target && (candidate === target || candidate.startsWith(`${target}/`))) return true;
+  workspaceId: string | undefined,
+  directory: string,
+): WorkspaceMatch {
+  if (workspaceId && agent.workspaceId === workspaceId) return 'workspace';
+  if (!directory || !agent.cwd) return 'other';
+  const candidate = normalizePath(agent.cwd);
+  // Reopening a directory can create a new workspace ID. Preserve the older
+  // history without treating a nested checkout with its own ID as this one.
+  if (candidate === directory) return 'directory';
+  if (!agent.workspaceId && candidate.startsWith(directory === '/' ? '/' : directory + '/')) {
+    return 'directory';
   }
-  return false;
+  return 'other';
 }
 
 function toSummary(agent: PaseoAgent, workspaceName: string | null): SessionSummary {
@@ -65,7 +73,7 @@ function toSummary(agent: PaseoAgent, workspaceName: string | null): SessionSumm
     identifier: `#${agent.id.slice(0, 6)}`,
     title,
     cwd: agent.cwd ?? '',
-    workspaceId: (agent as { workspaceId?: string | null }).workspaceId ?? null,
+    workspaceId: agent.workspaceId ?? null,
     workspaceName,
     provider: agent.provider ?? '',
     model: agent.model ?? null,
@@ -76,21 +84,24 @@ function toSummary(agent: PaseoAgent, workspaceName: string | null): SessionSumm
   };
 }
 
-export interface ListCatalogOptions {
+export interface ListCatalogOptions extends WorkspaceContext {
   query?: string;
-  workspaceId?: string;
-  cwd?: string;
   scope?: 'all' | 'workspace';
   includeArchived?: boolean;
-  excludeAgentId?: string;
   limit?: number;
+}
+
+interface Candidate {
+  agent: PaseoAgent;
+  workspaceName: string | null;
+  workspaceMatch: WorkspaceMatch;
 }
 
 async function scanMatchingAgents(
   paseo: PaseoApi,
   options: ListCatalogOptions,
   signal: AbortSignal,
-): Promise<{ agents: PaseoAgent[]; workspaces: WorkspaceIndex }> {
+): Promise<Candidate[]> {
   const query = typeof options.query === 'string' ? options.query.slice(0, 300) : '';
   const words = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const limit = options.limit ?? 30;
@@ -99,16 +110,21 @@ async function scanMatchingAgents(
   const hasWorkspacePref = Boolean(options.workspaceId || options.cwd);
   const workspaces = await loadWorkspaceIndex(paseo, signal);
 
-  const matched: { agent: PaseoAgent; tier: number; order: number }[] = [];
+  const directory =
+    normalizePath(options.cwd) ||
+    (options.workspaceId && workspaces.byId.get(options.workspaceId)?.directory) ||
+    '';
+  const groups: Record<WorkspaceMatch, [Candidate[], Candidate[]]> = {
+    workspace: [[], []],
+    directory: [[], []],
+    other: [[], []],
+  };
+  const first = groups[options.workspaceId ? 'workspace' : directory ? 'directory' : 'other'][0];
   const visited = new Set<string>();
   let cursor: string | undefined;
-  let order = 0;
-
-  // Scan up to 2,000 recent agents. When ranking preferences or active-first ordering apply,
-  // gather enough candidates so preferred or active entries are not crowded out by older ones.
-  const collectTarget = Math.min(200, Math.max(limit * 3, 40));
-
-  for (let page = 0; page < 10 && matched.length < collectTarget; page++) {
+  // Pages arrive newest first. Only a full highest-priority group makes
+  // subsequent pages irrelevant. Bound both the scan and the retained candidates.
+  for (let page = 0; page < 10; page++) {
     checkAborted(signal);
     const result = await paseo.agents.list({
       filter: { includeArchived },
@@ -121,15 +137,16 @@ async function scanMatchingAgents(
       if (options.excludeAgentId && agent.id === options.excludeAgentId) continue;
       visited.add(agent.id);
 
-      const inWorkspace = hasWorkspacePref
-        ? matchesWorkspacePreference(agent, options.workspaceId, options.cwd)
-        : false;
-      if (scope === 'workspace' && hasWorkspacePref && !inWorkspace) continue;
+      if (agent.archivedAt && !includeArchived) continue;
+      const workspaceMatch = matchWorkspace(agent, options.workspaceId, directory);
+      if (scope === 'workspace' && hasWorkspacePref && workspaceMatch === 'other') continue;
 
+      const bucket = groups[workspaceMatch][agent.archivedAt ? 1 : 0];
+      if (bucket.length >= limit) continue;
       const wsName = resolveWorkspaceName(agent, workspaces);
       if (words.length > 0) {
         const haystack = [
-          agent.id,
+          '#' + agent.id,
           agent.title ?? '',
           agent.cwd,
           wsName ?? '',
@@ -141,10 +158,8 @@ async function scanMatchingAgents(
         if (!words.every((word) => haystack.includes(word))) continue;
       }
 
-      const archived = Boolean(agent.archivedAt);
-      const tier = (archived ? 2 : 0) + (hasWorkspacePref ? (inWorkspace ? 0 : 1) : 0);
-      matched.push({ agent, tier, order: order++ });
-      if (matched.length >= collectTarget) break;
+      bucket.push({ agent, workspaceName: wsName, workspaceMatch });
+      if (first.length >= limit) return first;
     }
     const next = result.pageInfo.nextCursor;
     if (!result.pageInfo.hasMore) break;
@@ -152,11 +167,7 @@ async function scanMatchingAgents(
     cursor = next;
   }
 
-  matched.sort((a, b) => a.tier - b.tier || a.order - b.order);
-  return {
-    agents: matched.slice(0, limit).map((entry) => entry.agent),
-    workspaces,
-  };
+  return [...groups.workspace, ...groups.directory, ...groups.other].flat().slice(0, limit);
 }
 
 export async function listCatalog(
@@ -164,16 +175,18 @@ export async function listCatalog(
   options: ListCatalogOptions,
   signal: AbortSignal,
 ): Promise<{ items: SessionSummary[] }> {
-  const { agents, workspaces } = await scanMatchingAgents(paseo, options, signal);
+  const candidates = await scanMatchingAgents(paseo, options, signal);
   return {
-    items: agents.map((agent) => toSummary(agent, resolveWorkspaceName(agent, workspaces))),
+    items: candidates.map(({ agent, workspaceName, workspaceMatch }) => ({
+      ...toSummary(agent, workspaceName),
+      workspaceMatch,
+    })),
   };
 }
 
 async function buildAttachmentForAgent(
   paseo: PaseoApi,
-  agent: PaseoAgent,
-  workspaceName: string | null,
+  { agent, workspaceName, workspaceMatch }: Candidate,
   signal: AbortSignal,
 ): Promise<SessionAttachmentItem | null> {
   const handle = paseo.agents.ref(agent.id);
@@ -209,6 +222,7 @@ async function buildAttachmentForAgent(
       timestamp,
       archived: Boolean(resolvedAgent.archivedAt),
       workspaceName,
+      workspaceMatch,
       provider: resolvedAgent.provider,
       model: resolvedAgent.model ?? null,
       status: resolvedAgent.status,
@@ -295,10 +309,15 @@ export async function prepareCatalogItem(
   }
 }
 
-export async function searchCatalog(paseo: PaseoApi, query: string, signal: AbortSignal) {
-  const { agents: candidates, workspaces } = await scanMatchingAgents(
+export async function searchCatalog(
+  paseo: PaseoApi,
+  query: string,
+  signal: AbortSignal,
+  context: WorkspaceContext = {},
+) {
+  const candidates = await scanMatchingAgents(
     paseo,
-    { query, includeArchived: true, limit: 12 },
+    { ...context, query, includeArchived: true, limit: 12 },
     signal,
   );
   const items: SessionAttachmentItem[] = [];
@@ -309,9 +328,7 @@ export async function searchCatalog(paseo: PaseoApi, query: string, signal: Abor
     const results = await Promise.allSettled(
       candidates
         .slice(index, index + 3)
-        .map((agent) =>
-          buildAttachmentForAgent(paseo, agent, resolveWorkspaceName(agent, workspaces), signal),
-        ),
+        .map((candidate) => buildAttachmentForAgent(paseo, candidate, signal)),
     );
     checkAborted(signal);
     for (const result of results) {
