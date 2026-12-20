@@ -599,12 +599,12 @@ test('secure-write compiled server + client end-to-end bypass flow writes secret
       );
       assert.ok(submitBtn, 'Submit button should be rendered');
 
-      await act(async () => {
+      // Keep the action inside act until the write settles and React flushes the RPC response.
+      const toolResult = await act(async () => {
         submitBtn.props.onPress();
-        await new Promise((r) => setTimeout(r, 40));
+        return toolCallPromise;
       });
 
-      const toolResult = await toolCallPromise;
       assert.equal(toolResult.isError, undefined);
       assert.equal(JSON.stringify(toolResult).includes(secretVal), false);
       assert.equal(JSON.stringify(timelineItems).includes(secretVal), false);
