@@ -32,8 +32,21 @@ function clientFactory() {
     closes = 0;
   const clients: { endpoint: unknown; options: Parameters<typeof createHostClient>[1] }[] = [];
   const sent: unknown[][] = [];
-  const features = { agentRequestReceipts: true, creationLifecycle: true };
+  const features = {
+    agentRequestReceipts: true,
+    creationLifecycle: true,
+    entityMetadata: true,
+  };
   const created: Parameters<DaemonClient['createAgent']>[0][] = [];
+  const createdWorkspaces: Parameters<DaemonClient['createWorkspace']>[0][] = [];
+  const projects = [
+    {
+      projectId: 'proj-1',
+      projectDisplayName: 'Paseo Plugins',
+      projectRootPath: '/repo/paseo-plugins',
+      projectKind: 'git' as const,
+    },
+  ];
   const usageRequests: { agentId: string; forceRefresh: boolean }[] = [];
   let sendReceipt: { deliveryStatus?: 'queued' } | undefined;
   const usageReports = new Map<string, UsageReportEntry[]>([
@@ -84,6 +97,17 @@ function clientFactory() {
       }),
       fetchAgent: async () => ({ agent: structuredClone(agent) }),
       findWorkspace: async (id: string) => ({ id, name: 'Workspace', workspaceDirectory: '/qa' }),
+      listProjects: async () => ({ requestId: 'p', projects }),
+      createWorkspace: async (options: Parameters<DaemonClient['createWorkspace']>[0]) => {
+        createdWorkspaces.push(options);
+        return {
+          requestId: 'wc',
+          error: null,
+          setupTerminalId: null,
+          workspace: { id: options.workspaceId ?? 'wks_0123456789abcdef' },
+          agent: { id: options.agent?.agentId ?? 'agent-1' },
+        };
+      },
       createAgent: async (options: Parameters<DaemonClient['createAgent']>[0]) => {
         created.push(options);
         return { id: options.agentId };
@@ -112,6 +136,8 @@ function clientFactory() {
     features,
     sent,
     created,
+    createdWorkspaces,
+    projects,
     usageRequests,
     usageReports,
     setSendReceipt: (value: { deliveryStatus?: 'queued' } | undefined) => {
@@ -344,6 +370,134 @@ test('scheduled creation preserves default and explicit models, workspace and st
     /connection/,
   );
   assert.equal(mock.created.length, 2, 'Do not fall back to an unkeyed creation');
+});
+
+test('scheduled new-workspace creation supports local, worktree branch-off, and change-request checkout with idempotent IDs', async (t) => {
+  const home = await temporaryHome(t);
+  const mock = clientFactory();
+  const bridge = new LocalBridge(home, 'simulation', mock.factory);
+  t.after(() => bridge.close());
+
+  assert.deepEqual(await bridge.launchProject('proj-1'), {
+    name: 'Paseo Plugins',
+    rootPath: '/repo/paseo-plugins',
+    kind: 'git',
+  });
+  assert.equal(await bridge.launchProject('missing'), null);
+
+  const baseLaunch = {
+    id: '62de1179-bdde-486f-b05b-919578ce58a5',
+    agentId: '240bd302-dc49-4475-869c-13380fa75790',
+    requestId: 'nw-create-test',
+    serverId: 'simulation',
+    workspaceId: 'wks_0123456789abcdef',
+    workspaceName: 'Paseo Plugins',
+    directory: '/repo/paseo-plugins',
+    text: 'Run overnight audit',
+    at: 0,
+    config: {
+      provider: 'codex',
+      model: 'gpt-5.4',
+      mode: 'full-access',
+      thinking: 'high',
+      options: { fast_mode: true },
+      metadata: { 'agent.tag': 'nightly' },
+    },
+    status: 'starting' as const,
+    revision: 0,
+    problem: null,
+    receipt: '',
+  };
+
+  await bridge.createScheduledAgent(
+    LaunchSchema.parse({
+      ...baseLaunch,
+      newWorkspace: {
+        projectId: 'proj-1',
+        projectName: 'Paseo Plugins',
+        rootPath: '/repo/paseo-plugins',
+        isolation: 'worktree',
+        baseRef: { type: 'branch', name: 'refs/remotes/origin/main' },
+        branch: 'feat/overnight',
+        metadata: { 'issues.id': 'ENG-9' },
+      },
+    }),
+    () => true,
+  );
+  assert.deepEqual(mock.createdWorkspaces.at(-1), {
+    workspaceId: 'wks_0123456789abcdef',
+    idempotencyKey: baseLaunch.id,
+    metadata: { 'issues.id': 'ENG-9' },
+    source: {
+      kind: 'worktree',
+      cwd: '/repo/paseo-plugins',
+      projectId: 'proj-1',
+      action: 'branch-off',
+      refName: 'refs/remotes/origin/main',
+      branchName: 'feat/overnight',
+    },
+    agent: {
+      agentId: baseLaunch.agentId,
+      clientMessageId: baseLaunch.id,
+      initialPrompt: baseLaunch.text,
+      metadata: { 'agent.tag': 'nightly' },
+      config: {
+        cwd: '/repo/paseo-plugins',
+        provider: 'codex',
+        model: 'gpt-5.4',
+        modeId: 'full-access',
+        thinkingOptionId: 'high',
+        providerOptions: { fast_mode: true },
+      },
+    },
+  });
+
+  await bridge.createScheduledAgent(
+    LaunchSchema.parse({
+      ...baseLaunch,
+      newWorkspace: {
+        projectId: 'proj-1',
+        projectName: 'Paseo Plugins',
+        rootPath: '/repo/paseo-plugins',
+        isolation: 'worktree',
+        baseRef: { type: 'change-request', number: 42 },
+        branch: null,
+        metadata: {},
+      },
+    }),
+    () => true,
+  );
+  assert.deepEqual(mock.createdWorkspaces.at(-1)?.source, {
+    kind: 'worktree',
+    cwd: '/repo/paseo-plugins',
+    projectId: 'proj-1',
+    action: 'checkout',
+    checkoutSource: { kind: 'change_request', number: 42 },
+  });
+
+  mock.features.entityMetadata = false;
+  await bridge.createScheduledAgent(
+    LaunchSchema.parse({
+      ...baseLaunch,
+      newWorkspace: {
+        projectId: 'proj-1',
+        projectName: 'Paseo Plugins',
+        rootPath: '/repo/paseo-plugins',
+        isolation: 'local',
+        baseRef: null,
+        branch: null,
+        metadata: { 'issues.id': 'ignored-on-legacy' },
+      },
+    }),
+    () => true,
+  );
+  assert.deepEqual(mock.createdWorkspaces.at(-1)?.source, {
+    kind: 'directory',
+    path: '/repo/paseo-plugins',
+    projectId: 'proj-1',
+  });
+  assert.equal('metadata' in (mock.createdWorkspaces.at(-1) ?? {}), false);
+  assert.equal('metadata' in (mock.createdWorkspaces.at(-1)?.agent ?? {}), false);
 });
 
 test('adapter normalizes quota, verifies history and uses an isolated writer with a stable message ID', async (t) => {

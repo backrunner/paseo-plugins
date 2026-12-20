@@ -272,15 +272,106 @@ export class LocalBridge implements Bridge, LaunchBridge {
       return { name: workspace.name, directory };
     });
   }
+  async launchProject(id: string) {
+    return this.withReader(async (client) => {
+      if (client.getLastServerInfoMessage()?.features?.creationLifecycle !== true)
+        throw new SubmissionRejected('This host does not support scheduled conversation starts.');
+      const { projects } = await client.listProjects();
+      const project = projects.find((entry) => entry.projectId === id);
+      if (!project || !project.projectRootPath) return null;
+      return {
+        name: project.projectDisplayName,
+        rootPath: project.projectRootPath,
+        kind: project.projectKind,
+      };
+    });
+  }
   async createScheduledAgent(launch: Launch, allowed: () => boolean) {
     if (launch.serverId !== this.serverId) throw new LaunchNotStarted('workspace');
     const client = await this.openWriter().catch(() => {
       throw new LaunchNotStarted('connection');
     });
     try {
+      const features = client.getLastServerInfoMessage()?.features;
       // The SDK's legacy creation path can drop the idempotency key for an initial prompt.
-      if (client.getLastServerInfoMessage()?.features?.creationLifecycle !== true)
-        throw new LaunchNotStarted('connection');
+      if (features?.creationLifecycle !== true) throw new LaunchNotStarted('connection');
+      const supportsMetadata = features?.entityMetadata === true;
+      const { provider, model, mode, thinking, options, metadata: agentMetadata } = launch.config;
+      const hasAgentMetadata =
+        supportsMetadata && agentMetadata && Object.keys(agentMetadata).length > 0;
+
+      if (launch.newWorkspace) {
+        const target = launch.newWorkspace;
+        let projects;
+        try {
+          projects = (await client.listProjects()).projects;
+        } catch {
+          throw new LaunchNotStarted('connection');
+        }
+        const project = projects.find((entry) => entry.projectId === target.projectId);
+        if (
+          !project ||
+          project.projectRootPath !== target.rootPath ||
+          (target.isolation === 'worktree' && project.projectKind !== 'git')
+        )
+          throw new LaunchNotStarted('workspace');
+        if (this.stopped || !allowed()) throw new LaunchNotStarted('connection');
+        const hasWorkspaceMetadata = supportsMetadata && Object.keys(target.metadata).length > 0;
+        const source =
+          target.isolation === 'worktree'
+            ? target.baseRef?.type === 'change-request'
+              ? {
+                  kind: 'worktree' as const,
+                  cwd: target.rootPath,
+                  projectId: target.projectId,
+                  action: 'checkout' as const,
+                  checkoutSource: {
+                    kind: 'change_request' as const,
+                    number: target.baseRef.number,
+                  },
+                }
+              : {
+                  kind: 'worktree' as const,
+                  cwd: target.rootPath,
+                  projectId: target.projectId,
+                  action: 'branch-off' as const,
+                  ...(target.baseRef?.type === 'branch' ? { refName: target.baseRef.name } : {}),
+                  ...(target.branch ? { branchName: target.branch } : {}),
+                }
+            : {
+                kind: 'directory' as const,
+                path: target.rootPath,
+                projectId: target.projectId,
+              };
+        const created = await client.createWorkspace({
+          workspaceId: launch.workspaceId,
+          idempotencyKey: launch.id,
+          ...(hasWorkspaceMetadata ? { metadata: target.metadata } : {}),
+          source,
+          agent: {
+            agentId: launch.agentId,
+            clientMessageId: launch.id,
+            initialPrompt: launch.text,
+            ...(hasAgentMetadata ? { metadata: agentMetadata } : {}),
+            config: {
+              cwd: target.rootPath,
+              provider,
+              model: model ?? undefined,
+              modeId: mode ?? undefined,
+              thinkingOptionId: thinking ?? undefined,
+              providerOptions: options,
+            },
+          },
+        });
+        if (created.error || !created.workspace || !created.agent) {
+          throw new Error(created.error ?? 'Scheduled workspace creation failed');
+        }
+        if (created.workspace.id !== launch.workspaceId || created.agent.id !== launch.agentId) {
+          throw new Error('Unexpected scheduled workspace or agent identity');
+        }
+        return;
+      }
+
       let workspace;
       try {
         workspace = await client.findWorkspace(launch.workspaceId);
@@ -296,7 +387,6 @@ export class LocalBridge implements Bridge, LaunchBridge {
       )
         throw new LaunchNotStarted('workspace');
       if (this.stopped || !allowed()) throw new LaunchNotStarted('connection');
-      const { provider, model, mode, thinking, options } = launch.config;
       // The SDK's provider/model shorthand requires an explicit model. The daemon
       // accepts an omitted model and resolves the provider's default at launch.
       const agent = await client.createAgent({
@@ -305,6 +395,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
         agentId: launch.agentId,
         clientMessageId: launch.id,
         initialPrompt: launch.text,
+        ...(hasAgentMetadata ? { metadata: agentMetadata } : {}),
         config: {
           cwd: launch.directory,
           provider,

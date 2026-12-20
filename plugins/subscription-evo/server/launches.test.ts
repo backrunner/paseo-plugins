@@ -16,10 +16,20 @@ async function fixture(t: TestContext) {
   const starts: Launch[] = [];
   const notifications: Parameters<Notifier['notify']>[0][] = [];
   const workspace = { name: 'Development', directory: '/workspace' };
+  let projects: Record<
+    string,
+    { name: string; rootPath: string; kind: 'git' | 'non_git' | 'directory' }
+  > = {
+    'proj-git': { name: 'Paseo Plugins', rootPath: '/repo/paseo-plugins', kind: 'git' },
+    'proj-dir': { name: 'Notes', rootPath: '/tmp/notes', kind: 'directory' },
+  };
   const bridge: LaunchBridge = {
     serverId: 'test-host',
     async launchWorkspace(id) {
       return id === 'target' ? workspace : null;
+    },
+    async launchProject(id) {
+      return projects[id] ?? null;
     },
     async createScheduledAgent(launch, allowed) {
       assert.ok(allowed());
@@ -287,4 +297,73 @@ test('a launch with a lost receipt allows stopping retries but never changes the
   f.advance(f.input.at + 70_000);
   await f.queue.tick();
   assert.equal(f.starts.length, 1);
+});
+
+test('schedules a new workspace launch with deterministic workspaceId, validates git worktrees, and runs once across reload', async (t) => {
+  const f = await fixture(t);
+  assert.deepEqual(
+    await f.queue.submit({
+      requestId: 'nw-bad-project',
+      text: 'Start in missing project',
+      at: 10_000,
+      config: f.input.config,
+      newWorkspace: {
+        projectId: 'missing',
+        projectName: 'Missing',
+        rootPath: '/missing',
+        isolation: 'local',
+        baseRef: null,
+        branch: null,
+        metadata: {},
+      },
+    }),
+    { rejected: 'The selected project changed or is unavailable' },
+  );
+  assert.deepEqual(
+    await f.queue.submit({
+      requestId: 'nw-non-git-worktree',
+      text: 'Worktree on non-git',
+      at: 10_000,
+      config: f.input.config,
+      newWorkspace: {
+        projectId: 'proj-dir',
+        projectName: 'Notes',
+        rootPath: '/tmp/notes',
+        isolation: 'worktree',
+        baseRef: null,
+        branch: 'feat/test',
+        metadata: {},
+      },
+    }),
+    { rejected: 'Worktree isolation requires a Git project' },
+  );
+  const newWsInput = {
+    requestId: 'nw-ok',
+    text: 'Build scheduled feature',
+    at: 15_000,
+    config: f.input.config,
+    newWorkspace: {
+      projectId: 'proj-git',
+      projectName: 'Paseo Plugins',
+      rootPath: '/repo/paseo-plugins',
+      isolation: 'worktree' as const,
+      baseRef: { type: 'branch' as const, name: 'refs/remotes/origin/main' },
+      branch: 'feat/scheduled',
+      metadata: { 'issues.id': 'ENG-42' },
+    },
+  };
+  const [first, dup] = await Promise.all([f.queue.submit(newWsInput), f.queue.submit(newWsInput)]);
+  assert.deepEqual(dup, first);
+  const saved = f.store.state.launches[0]!;
+  assert.match(saved.workspaceId, /^wks_[a-f0-9]{16}$/);
+  assert.equal(saved.workspaceName, 'Paseo Plugins');
+  assert.equal(saved.directory, '/repo/paseo-plugins');
+  assert.equal(saved.newWorkspace?.branch, 'feat/scheduled');
+  await f.restart();
+  f.advance(15_000);
+  await f.queue.tick();
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.starts[0]!.workspaceId, saved.workspaceId);
+  assert.equal(f.starts[0]!.newWorkspace?.isolation, 'worktree');
+  assert.equal(f.store.state.launches[0]!.status, 'started');
 });

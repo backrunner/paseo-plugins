@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import type { launchEdit } from '../shared/contracts';
 import { MAX_RECOVERY_ATTEMPTS, type Launch, type LaunchInput } from '../shared/model';
@@ -9,7 +9,12 @@ import type { Notifier } from './usage';
 type Create = z.output<typeof LaunchInput>;
 type Edit = z.output<typeof launchEdit.input>;
 type Workspace = { name: string; directory: string };
+type Project = { name: string; rootPath: string; kind: 'git' | 'non_git' | 'directory' };
 type Problem = Exclude<Launch['problem'], null>;
+
+function newWorkspaceId() {
+  return `wks_${randomBytes(8).toString('hex')}`;
+}
 
 export class LaunchNotStarted extends Error {
   constructor(readonly problem: Extract<Problem, 'workspace' | 'connection'>) {
@@ -20,6 +25,7 @@ export class LaunchNotStarted extends Error {
 export interface LaunchBridge {
   readonly serverId: string;
   launchWorkspace(id: string): Promise<Workspace | null>;
+  launchProject?(id: string): Promise<Project | null>;
   createScheduledAgent(launch: Launch, allowed: () => boolean): Promise<void>;
   confirmScheduledAgent(launch: Launch): Promise<boolean>;
 }
@@ -78,6 +84,51 @@ export class LaunchQueue {
       const existing = prior(this.store.state.launches);
       if (existing) return existing;
       this.validateTime(input.at);
+      if ('newWorkspace' in input) {
+        if (typeof this.bridge.launchProject !== 'function') {
+          throw new SubmissionRejected('This host does not support scheduled new workspaces.');
+        }
+        const project = await this.bridge
+          .launchProject(input.newWorkspace.projectId)
+          .catch((error) => {
+            if (error instanceof SubmissionRejected) throw error;
+            throw new SubmissionRejected('Could not verify the target project. Try again shortly.');
+          });
+        if (!project || project.rootPath !== input.newWorkspace.rootPath)
+          throw new SubmissionRejected('The selected project changed or is unavailable');
+        if (input.newWorkspace.isolation === 'worktree' && project.kind !== 'git')
+          throw new SubmissionRejected('Worktree isolation requires a Git project');
+        return await this.store.change(({ launches }) => {
+          this.requireOpen();
+          const saved = prior(launches);
+          if (saved) return saved;
+          this.validateTime(input.at);
+          if (launches.length >= 500)
+            throw new SubmissionRejected('Scheduled conversation history is full');
+          const launch: Launch = {
+            requestId: input.requestId,
+            text: input.text,
+            at: input.at,
+            config: input.config,
+            workspaceId: newWorkspaceId(),
+            directory: project.rootPath,
+            newWorkspace: {
+              ...input.newWorkspace,
+              projectName: project.name,
+            },
+            id: randomUUID(),
+            agentId: randomUUID(),
+            serverId: this.bridge.serverId,
+            workspaceName: project.name,
+            revision: 0,
+            status: 'scheduled',
+            problem: null,
+            receipt,
+          };
+          launches.push(launch);
+          return { id: launch.id };
+        });
+      }
       const workspace = await this.bridge.launchWorkspace(input.workspaceId).catch((error) => {
         if (error instanceof SubmissionRejected) throw error;
         throw new SubmissionRejected('Could not verify the target workspace. Try again shortly.');

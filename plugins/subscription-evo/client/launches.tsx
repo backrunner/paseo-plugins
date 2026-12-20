@@ -3,12 +3,14 @@ import { Text, View } from 'react-native';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   useComposer,
+  useNewWorkspace,
   usePaseo,
   useRpc,
   useSettings,
   useTranslation,
   type PluginClientContext,
   type PluginComposerItemProps,
+  type PluginNewWorkspaceItemProps,
   type PluginScreenProps,
   type PluginSidebarItemProps,
 } from '@getpaseo/plugin/client';
@@ -25,7 +27,14 @@ import {
 } from '@getpaseo/plugin/client/ui';
 import type { z } from 'zod';
 import * as rpc from '../shared/contracts';
-import { LaunchConfig, LaunchInput, type Launch, type LaunchSummary } from '../shared/model';
+import {
+  LaunchConfig,
+  LaunchInput,
+  LaunchNewWorkspace,
+  type Launch,
+  type LaunchBaseRef,
+  type LaunchSummary,
+} from '../shared/model';
 import { localTime, parseLocalTime } from '../shared/time';
 import { requestId } from './drafts';
 import { useHostStatus, useOnHostOnline } from './connection';
@@ -35,8 +44,27 @@ import { QueueAction } from './queue';
 
 const screenId = 'launches';
 type Input = z.output<typeof LaunchInput>;
-type Draft = Pick<Input, 'requestId' | 'config' | 'text'> & {
+type TargetMode = 'existing-workspace' | 'new-workspace';
+type WorkspaceMetadata = z.output<typeof LaunchNewWorkspace>['metadata'];
+type NewWorkspaceSnapshot = {
+  project: { id: string; name: string } | null;
+  isolation: 'local' | 'worktree';
+  baseRef: LaunchBaseRef | null;
+  branch: string | null;
+  metadata: WorkspaceMetadata;
+};
+type Draft = {
+  requestId: string;
+  text: string;
+  config: z.output<typeof LaunchConfig>;
+  targetMode: TargetMode;
   workspaceId?: string;
+  projectId?: string;
+  projectName?: string;
+  isolation: 'local' | 'worktree';
+  baseRef: LaunchBaseRef | null;
+  branch: string;
+  workspaceMetadata: WorkspaceMetadata;
   time?: string;
   pending?: Input;
 };
@@ -56,31 +84,78 @@ export function useLaunchCounts(hostId: string) {
   });
 }
 
+function formatBaseRefLabel(baseRef: LaunchBaseRef, zh: boolean): string {
+  if (baseRef.type === 'change-request') {
+    return zh ? `PR #${baseRef.number}` : `PR #${baseRef.number}`;
+  }
+  const short = baseRef.name.replace(/^refs\/remotes\//, '').replace(/^refs\/heads\//, '');
+  return zh ? `基于 ${short}` : `From ${short}`;
+}
+
+function describeNewWorkspace(
+  target: NonNullable<LaunchSummary['newWorkspace']>,
+  zh: boolean,
+): string {
+  const parts: string[] = [zh ? '新建工作区' : 'New workspace'];
+  parts.push(target.isolation === 'worktree' ? 'Worktree' : zh ? '本地目录' : 'Local');
+  if (target.isolation === 'worktree') {
+    if (target.baseRef?.type === 'change-request') {
+      parts.push(`PR #${target.baseRef.number}`);
+    } else {
+      if (target.branch) parts.push(target.branch);
+      else if (target.baseRef?.type === 'branch') {
+        parts.push(formatBaseRefLabel(target.baseRef, zh));
+      }
+    }
+  }
+  return parts.join(' · ');
+}
+
 export function registerLaunches(client: PluginClientContext) {
   // Only the opaque review ID goes into the route. Keep prompts and settings in this installation.
   let draft: Draft | undefined;
+  const newWorkspaceContexts = new Map<string, { token: symbol; value: NewWorkspaceSnapshot }>();
+
   const remove = [
     client.addComposerItem({
       id: 'schedule-launch',
       Component: function ScheduleLaunch({ host }: PluginComposerItemProps) {
         const composer = useComposer();
         const { t } = useTranslation(messages);
-        if (composer.context !== 'draft') return null;
-        const text = composer.prompt.trim();
+        if (composer.context !== 'draft' && composer.context !== 'new-workspace') return null;
         return (
           <Action
             icon="Clock"
             title={t('launch')}
-            disabled={!text || !composer.agent.provider}
+            disabled={!composer.agent.provider}
             onPress={() => {
+              const rawMeta = composer.agent.metadata;
+              const hasMeta = Boolean(rawMeta && Object.keys(rawMeta).length > 0);
               const config = LaunchConfig.parse({
                 provider: composer.agent.provider,
                 model: composer.agent.model || null,
                 mode: composer.agent.mode || null,
                 thinking: composer.agent.thinking || null,
                 options: composer.agent.options ?? {},
+                ...(hasMeta ? { metadata: { ...rawMeta } } : {}),
               });
-              draft = { requestId: requestId(), text, config };
+              const nw =
+                composer.context === 'new-workspace'
+                  ? newWorkspaceContexts.get(host.id)?.value
+                  : undefined;
+              draft = {
+                requestId: requestId(),
+                text: composer.prompt.trim(),
+                config,
+                targetMode:
+                  composer.context === 'new-workspace' ? 'new-workspace' : 'existing-workspace',
+                projectId: nw?.project?.id ?? '',
+                projectName: nw?.project?.name ?? '',
+                isolation: nw?.isolation ?? 'local',
+                baseRef: nw?.baseRef ?? null,
+                branch: nw?.branch ?? '',
+                workspaceMetadata: nw?.metadata ? { ...nw.metadata } : {},
+              };
               client.openScreen({ screenId, params: { draft: draft.requestId, hostId: host.id } });
             }}
           />
@@ -112,6 +187,50 @@ export function registerLaunches(client: PluginClientContext) {
       onSelect: ({ openScreen }) => openScreen({ screenId }),
     }),
   ];
+
+  if (typeof client.addNewWorkspaceItem === 'function' && typeof useNewWorkspace === 'function') {
+    remove.push(
+      client.addNewWorkspaceItem({
+        id: 'schedule-launch-context',
+        Component: function ScheduleLaunchNewWorkspaceContext({
+          host,
+        }: PluginNewWorkspaceItemProps) {
+          const setup = useNewWorkspace();
+          const tokenRef = useRef<symbol | null>(null);
+          if (!tokenRef.current) tokenRef.current = Symbol('new-workspace');
+          const token = tokenRef.current;
+          useEffect(() => {
+            newWorkspaceContexts.set(host.id, {
+              token,
+              value: {
+                project: setup.project ? { id: setup.project.id, name: setup.project.name } : null,
+                isolation: setup.isolation,
+                baseRef: setup.baseRef ? { ...setup.baseRef } : null,
+                branch: setup.branch,
+                metadata: { ...setup.metadata },
+              },
+            });
+          }, [
+            host.id,
+            setup.baseRef,
+            setup.branch,
+            setup.isolation,
+            setup.metadata,
+            setup.project,
+            token,
+          ]);
+          useEffect(() => {
+            return () => {
+              if (newWorkspaceContexts.get(host.id)?.token === token) {
+                newWorkspaceContexts.delete(host.id);
+              }
+            };
+          }, [host.id, token]);
+          return null;
+        },
+      }),
+    );
+  }
 
   if (typeof client.addSidebarFooterItem === 'function' && typeof SidebarRow === 'function') {
     remove.push(
@@ -145,6 +264,7 @@ export function registerLaunches(client: PluginClientContext) {
 
   return () => {
     draft = undefined;
+    newWorkspaceContexts.clear();
     remove.forEach((off) => off());
   };
 }
@@ -327,20 +447,49 @@ function LaunchForm({
   onSaved(): void;
 }) {
   const c = useCopy();
+  const { locale } = useTranslation(messages);
+  const zh = locale.startsWith('zh');
   const toast = useSafeToast();
   const styles = useLaunchStyles(appearance);
   const paseo = usePaseo();
   const submit = useRpc(rpc.launchSubmit);
-  const [workspaceId, setWorkspaceId] = useState(
-    draft.pending?.workspaceId ?? draft.workspaceId ?? '',
+  const supportsProjects = typeof paseo.projects?.list === 'function';
+  const pendingExisting =
+    draft.pending && 'workspaceId' in draft.pending ? draft.pending : undefined;
+  const pendingNewWorkspace =
+    draft.pending && 'newWorkspace' in draft.pending ? draft.pending.newWorkspace : undefined;
+
+  const [targetMode, setTargetMode] = useState<TargetMode>(() =>
+    pendingNewWorkspace
+      ? 'new-workspace'
+      : pendingExisting
+        ? 'existing-workspace'
+        : supportsProjects
+          ? draft.targetMode
+          : 'existing-workspace',
   );
+  const [workspaceId, setWorkspaceId] = useState(
+    pendingExisting?.workspaceId ?? draft.workspaceId ?? '',
+  );
+  const [projectId, setProjectId] = useState(
+    pendingNewWorkspace?.projectId ?? draft.projectId ?? '',
+  );
+  const [isolation, setIsolation] = useState<'local' | 'worktree'>(
+    pendingNewWorkspace?.isolation ?? draft.isolation ?? 'local',
+  );
+  const [baseRef, setBaseRef] = useState<LaunchBaseRef | null>(
+    pendingNewWorkspace?.baseRef ?? draft.baseRef ?? null,
+  );
+  const [branch, setBranch] = useState(pendingNewWorkspace?.branch ?? draft.branch ?? '');
+  const [text, setText] = useState(() => draft.pending?.text ?? draft.text);
   const [time, setTime] = useState(
     () => draft.time ?? localTime(draft.pending?.at ?? Date.now() + 30 * 60_000),
   );
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
-  const query = useQuery({
+
+  const workspacesQuery = useQuery({
     queryKey: ['evo-launch-workspaces', draft.requestId],
     queryFn: async () => {
       const workspaces = [];
@@ -366,20 +515,74 @@ function LaunchForm({
       } while (cursor);
       return workspaces;
     },
+    enabled: targetMode === 'existing-workspace',
     retry: false,
     refetchInterval: (q) => (q.state.status === 'error' ? 3000 : false),
   });
-  useOnHostOnline(appearance.host.id, () => {
-    void query.refetch();
+
+  const projectsQuery = useQuery({
+    queryKey: ['evo-launch-projects', draft.requestId],
+    queryFn: async () => {
+      const { projects } = await paseo.projects.list();
+      return projects
+        .filter((item) => Boolean(item.projectId && item.projectRootPath))
+        .map((item) => ({
+          value: item.projectId,
+          label: item.projectDisplayName || item.projectRootPath,
+          rootPath: item.projectRootPath,
+          kind: item.projectKind,
+        }));
+    },
+    enabled: supportsProjects && targetMode === 'new-workspace',
+    retry: false,
+    refetchInterval: (q) => (q.state.status === 'error' ? 3000 : false),
   });
-  const workspace = query.data?.find(({ value }) => value === workspaceId);
+
+  useOnHostOnline(appearance.host.id, () => {
+    if (targetMode === 'existing-workspace') void workspacesQuery.refetch();
+    else if (supportsProjects) void projectsQuery.refetch();
+  });
+
+  const workspace = workspacesQuery.data?.find(({ value }) => value === workspaceId);
+  const project = projectsQuery.data?.find(({ value }) => value === projectId);
+  const canUseWorktree = !project || project.kind === 'git';
+  const effectiveIsolation: 'local' | 'worktree' = canUseWorktree ? isolation : 'local';
   const locked = busy || Boolean(draft.pending);
   const { provider, model, mode: agentMode, thinking, options } = draft.config;
   const chips = [provider, model, agentMode, thinking].filter((x): x is string => Boolean(x));
+
+  function chooseTargetMode(next: TargetMode) {
+    draft.targetMode = next;
+    setTargetMode(next);
+    setError('');
+  }
   function chooseWorkspace(id: string) {
     draft.workspaceId = id;
     setWorkspaceId(id);
   }
+  function chooseProject(id: string) {
+    if (id !== draft.projectId) {
+      draft.baseRef = null;
+      setBaseRef(null);
+    }
+    draft.projectId = id;
+    const found = projectsQuery.data?.find((item) => item.value === id);
+    draft.projectName = found?.label ?? '';
+    setProjectId(id);
+    if (found && found.kind !== 'git' && isolation === 'worktree') {
+      draft.isolation = 'local';
+      setIsolation('local');
+    }
+  }
+  function chooseIsolation(next: 'local' | 'worktree') {
+    draft.isolation = next;
+    setIsolation(next);
+  }
+
+  const targetReady =
+    Boolean(draft.pending) ||
+    (targetMode === 'new-workspace' ? Boolean(project) : Boolean(workspace));
+  const canSubmit = Boolean(draft.pending) || (targetReady && text.trim().length > 0);
 
   async function save() {
     if (submitting.current) return;
@@ -388,16 +591,43 @@ function LaunchForm({
     setError('');
     try {
       if (!draft.pending) {
-        if (!workspace) throw new Error(c('请选择目标工作区', 'Select a target workspace'));
+        const trimmedText = text.trim();
+        if (!trimmedText) throw new Error(c('请输入首条消息', 'Enter the first message'));
         const at = parseLocalTime(time);
-        draft.pending = LaunchInput.parse({
-          requestId: draft.requestId,
-          text: draft.text,
-          config: draft.config,
-          workspaceId: workspace.value,
-          directory: workspace.directory,
-          at,
-        });
+        if (targetMode === 'new-workspace') {
+          if (!project) throw new Error(c('请选择目标项目', 'Select a target project'));
+          const trimmedBranch = branch.trim();
+          draft.pending = LaunchInput.parse({
+            requestId: draft.requestId,
+            text: trimmedText,
+            config: draft.config,
+            newWorkspace: {
+              projectId: project.value,
+              projectName: project.label,
+              rootPath: project.rootPath,
+              isolation: effectiveIsolation,
+              baseRef: effectiveIsolation === 'worktree' ? baseRef : null,
+              branch:
+                effectiveIsolation === 'worktree' &&
+                baseRef?.type !== 'change-request' &&
+                trimmedBranch
+                  ? trimmedBranch
+                  : null,
+              metadata: draft.workspaceMetadata,
+            },
+            at,
+          });
+        } else {
+          if (!workspace) throw new Error(c('请选择目标工作区', 'Select a target workspace'));
+          draft.pending = LaunchInput.parse({
+            requestId: draft.requestId,
+            text: trimmedText,
+            config: draft.config,
+            workspaceId: workspace.value,
+            directory: workspace.directory,
+            at,
+          });
+        }
       }
       const result = await submit(draft.pending);
       if ('rejected' in result) {
@@ -423,6 +653,120 @@ function LaunchForm({
     }
   }
 
+  const activeQuery = targetMode === 'new-workspace' ? projectsQuery : workspacesQuery;
+  const targetCardContent =
+    targetMode === 'new-workspace' ? (
+      <View style={{ gap: 10 }}>
+        <SettingsSelect
+          label={c('目标项目', 'Target project')}
+          hint={pendingNewWorkspace?.rootPath ?? project?.rootPath ?? undefined}
+          options={[
+            { value: '', label: c('选择项目', 'Choose a project') },
+            ...(projectsQuery.data ?? []),
+          ]}
+          value={projectId}
+          onValueChange={chooseProject}
+          disabled={locked || !projectsQuery.data?.length}
+        />
+        <View style={{ gap: 6, paddingHorizontal: typeof SettingsCard === 'function' ? 12 : 0 }}>
+          <Text style={styles.hint}>{c('工作区隔离方式', 'Workspace isolation')}</Text>
+          <View style={styles.row}>
+            <Button
+              theme={appearance.theme}
+              compact={appearance.layout.compact}
+              busy={false}
+              dense
+              selected={effectiveIsolation === 'local'}
+              disabled={locked}
+              title={c('本地目录', 'Local')}
+              action={() => chooseIsolation('local')}
+            />
+            <Button
+              theme={appearance.theme}
+              compact={appearance.layout.compact}
+              busy={false}
+              dense
+              selected={effectiveIsolation === 'worktree'}
+              disabled={locked || !canUseWorktree}
+              title="Worktree"
+              action={() => chooseIsolation('worktree')}
+            />
+          </View>
+          {effectiveIsolation === 'worktree' ? (
+            <View style={{ gap: 8, paddingTop: 2 }}>
+              {baseRef ? (
+                <View style={styles.row}>
+                  <View
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: 6,
+                      backgroundColor: appearance.theme.colors.surface2,
+                    }}
+                  >
+                    <Text style={styles.hint}>{formatBaseRefLabel(baseRef, zh)}</Text>
+                  </View>
+                  {!locked ? (
+                    <Button
+                      theme={appearance.theme}
+                      compact={appearance.layout.compact}
+                      busy={false}
+                      dense
+                      title={c('使用默认基准', 'Use default base')}
+                      action={() => {
+                        draft.baseRef = null;
+                        setBaseRef(null);
+                      }}
+                    />
+                  ) : null}
+                </View>
+              ) : null}
+              {baseRef?.type !== 'change-request' ? (
+                <View style={{ gap: 4, paddingBottom: typeof SettingsCard === 'function' ? 8 : 0 }}>
+                  <Text style={styles.hint}>
+                    {c('新分支名称（可选）', 'Branch name (optional)')}
+                  </Text>
+                  <TextInput
+                    accessibilityLabel={c('新分支名称', 'Branch name')}
+                    value={branch}
+                    onChangeText={(next) => {
+                      draft.branch = next;
+                      setBranch(next);
+                    }}
+                    editable={!locked}
+                    autoCorrect={false}
+                    autoCapitalize="none"
+                    placeholder={c('留空由 Paseo 自动命名', 'Leave blank to let Paseo name it')}
+                    placeholderTextColor={appearance.theme.colors.foregroundMuted}
+                    style={styles.field}
+                  />
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      </View>
+    ) : (
+      <>
+        <SettingsSelect
+          label={c('目标工作区', 'Target workspace')}
+          hint={pendingExisting?.directory ?? workspace?.directory ?? undefined}
+          options={[
+            { value: '', label: c('选择工作区', 'Choose a workspace') },
+            ...(workspacesQuery.data ?? []),
+          ]}
+          value={workspaceId}
+          onValueChange={chooseWorkspace}
+          disabled={locked || !workspacesQuery.data?.length}
+        />
+        {typeof SettingsCard !== 'function' && (workspace || pendingExisting) ? (
+          <Text selectable style={styles.hint}>
+            {pendingExisting?.directory ?? workspace?.directory}
+          </Text>
+        ) : null}
+      </>
+    );
+
   return (
     <View style={{ gap: 12 }}>
       <View style={styles.row}>
@@ -432,49 +776,50 @@ function LaunchForm({
         </Text>
       </View>
 
-      {typeof SettingsCard === 'function' ? (
-        <SettingsCard>
-          <SettingsSelect
-            label={c('目标工作区', 'Target workspace')}
-            hint={draft.pending?.directory ?? workspace?.directory ?? undefined}
-            options={[
-              { value: '', label: c('选择工作区', 'Choose a workspace') },
-              ...(query.data ?? []),
-            ]}
-            value={workspaceId}
-            onValueChange={chooseWorkspace}
-            disabled={locked || !query.data?.length}
+      {supportsProjects ? (
+        <View style={styles.row}>
+          <Button
+            theme={appearance.theme}
+            compact={appearance.layout.compact}
+            busy={false}
+            dense
+            selected={targetMode === 'new-workspace'}
+            disabled={locked}
+            title={c('新建工作区', 'New workspace')}
+            action={() => chooseTargetMode('new-workspace')}
           />
-        </SettingsCard>
-      ) : (
-        <View style={styles.card}>
-          <SettingsSelect
-            label={c('目标工作区', 'Target workspace')}
-            options={[
-              { value: '', label: c('选择工作区', 'Choose a workspace') },
-              ...(query.data ?? []),
-            ]}
-            value={workspaceId}
-            onValueChange={chooseWorkspace}
-            disabled={locked || !query.data?.length}
+          <Button
+            theme={appearance.theme}
+            compact={appearance.layout.compact}
+            busy={false}
+            dense
+            selected={targetMode === 'existing-workspace'}
+            disabled={locked}
+            title={c('已有工作区', 'Existing workspace')}
+            action={() => chooseTargetMode('existing-workspace')}
           />
-          {workspace || draft.pending ? (
-            <Text selectable style={styles.hint}>
-              {draft.pending?.directory ?? workspace?.directory}
-            </Text>
-          ) : null}
         </View>
+      ) : null}
+
+      {typeof SettingsCard === 'function' ? (
+        <SettingsCard>{targetCardContent}</SettingsCard>
+      ) : (
+        <View style={styles.card}>{targetCardContent}</View>
       )}
 
-      {query.isError ? (
+      {activeQuery.isError ? (
         <Text style={styles.hint}>
           {c('主机连接已断开，正在重连…', 'Host disconnected, reconnecting…')}
         </Text>
-      ) : query.isPending || !query.data?.length ? (
+      ) : activeQuery.isPending || !activeQuery.data?.length ? (
         <Text style={styles.hint}>
-          {query.isPending
-            ? c('正在加载工作区…', 'Loading workspaces…')
-            : c('此主机没有可用的工作区', 'No workspaces are available on this host')}
+          {activeQuery.isPending
+            ? targetMode === 'new-workspace'
+              ? c('正在加载项目…', 'Loading projects…')
+              : c('正在加载工作区…', 'Loading workspaces…')
+            : targetMode === 'new-workspace'
+              ? c('此主机没有可用的项目', 'No projects are available on this host')
+              : c('此主机没有可用的工作区', 'No workspaces are available on this host')}
         </Text>
       ) : null}
 
@@ -512,20 +857,22 @@ function LaunchForm({
           </Text>
         ) : null}
 
-        <View
-          style={{
-            padding: 10,
-            borderRadius: 8,
-            backgroundColor: appearance.theme.colors.surface0,
-            borderWidth: 1,
-            borderColor: appearance.theme.colors.border,
-            gap: 4,
-          }}
-        >
+        <View style={{ gap: 4 }}>
           <Text style={styles.hint}>{c('首条消息', 'First message')}</Text>
-          <Text selectable style={styles.body}>
-            {draft.text}
-          </Text>
+          <TextInput
+            accessibilityLabel={c('首条消息', 'First message')}
+            value={text}
+            onChangeText={(next) => {
+              draft.text = next;
+              setText(next);
+            }}
+            editable={!locked}
+            multiline
+            maxLength={16000}
+            placeholder={c('输入定时发送的首条消息…', 'Enter the first message to send…')}
+            placeholderTextColor={appearance.theme.colors.foregroundMuted}
+            style={{ ...styles.field, minHeight: 84, textAlignVertical: 'top' }}
+          />
         </View>
 
         {error ? (
@@ -539,7 +886,7 @@ function LaunchForm({
           fullWidth={appearance.layout.compact}
           busy={busy}
           primary
-          disabled={!workspace && !draft.pending}
+          disabled={!canSubmit}
           title={
             draft.pending ? c('重试保存', 'Retry save') : c('确认定时开始', 'Confirm schedule')
           }
@@ -660,7 +1007,7 @@ function LaunchCard({
 
   const problem = launch.problem
     ? {
-        workspace: c('目标工作区不可用', 'Target workspace unavailable'),
+        workspace: c('目标工作区或项目不可用', 'Target workspace or project unavailable'),
         connection: c('等待主机重连', 'Waiting to reconnect'),
         unconfirmed: c('等待确认启动结果', 'Confirming start'),
       }[launch.problem]
@@ -717,6 +1064,20 @@ function LaunchCard({
         <Text style={styles.hint}>
           {new Date(launch.at).toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' })}
         </Text>
+        {launch.newWorkspace ? (
+          <View
+            style={{
+              paddingHorizontal: 6,
+              paddingVertical: 1,
+              borderRadius: 4,
+              backgroundColor: appearance.theme.colors.surface2,
+            }}
+          >
+            <Text style={styles.hint}>
+              {describeNewWorkspace(launch.newWorkspace, locale.startsWith('zh'))}
+            </Text>
+          </View>
+        ) : null}
       </View>
 
       <Text selectable numberOfLines={3} style={styles.body}>
@@ -1064,6 +1425,12 @@ function LaunchScreen({ draft, ...props }: PluginScreenProps & { draft?: Draft }
                   <Icon name="CalendarClock" size={20} color={props.theme.colors.foregroundMuted} />
                   <Text style={styles.hint}>
                     {c('没有定时新对话', 'No conversations scheduled')}
+                  </Text>
+                  <Text style={{ ...styles.hint, textAlign: 'center' }}>
+                    {c(
+                      '在新建工作区或新会话输入框中点击「定时开始」即可安排',
+                      'Use "Schedule start" in the New workspace or draft composer to schedule one',
+                    )}
                   </Text>
                 </View>
               ) : null

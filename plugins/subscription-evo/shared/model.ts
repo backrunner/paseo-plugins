@@ -54,23 +54,47 @@ export const Job = z.object({
   quotaHold: z.boolean().default(false),
   quotaObservedAt: z.number().nullable().default(null),
 });
+export const LaunchBaseRef = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('branch'), name: z.string().trim().min(1).max(500) }),
+  z.object({ type: z.literal('change-request'), number: z.number().int().positive() }),
+]);
+export type LaunchBaseRef = z.infer<typeof LaunchBaseRef>;
+
+export const LaunchNewWorkspace = z.object({
+  projectId: z.string().min(1).max(500),
+  projectName: z.string().min(1).max(500),
+  rootPath: z.string().min(1).max(4096),
+  isolation: z.enum(['local', 'worktree']),
+  baseRef: LaunchBaseRef.nullable().default(null),
+  branch: z.string().trim().min(1).max(500).nullable().default(null),
+  metadata: z.record(z.string(), z.json()).default({}),
+});
+export type LaunchNewWorkspace = z.infer<typeof LaunchNewWorkspace>;
+
 export const LaunchConfig = z.object({
   provider: z.string().min(1).max(200),
   model: z.string().min(1).max(500).nullable(),
   mode: z.string().min(1).max(200).nullable(),
   thinking: z.string().min(1).max(200).nullable(),
   options: z.record(z.string(), z.json()),
+  metadata: z.record(z.string(), z.json()).optional(),
 });
 export const LaunchDetails = z.object({
   text: z.string().trim().min(1).max(16000),
   at: z.number().int().nonnegative().max(8_640_000_000_000_000),
 });
-export const LaunchInput = LaunchDetails.extend({
+const LaunchInputExisting = LaunchDetails.extend({
   requestId: z.string().min(1).max(200),
   workspaceId: z.string().min(1).max(500),
   directory: z.string().min(1).max(4096),
   config: LaunchConfig,
-});
+}).strict();
+const LaunchInputNewWorkspace = LaunchDetails.extend({
+  requestId: z.string().min(1).max(200),
+  newWorkspace: LaunchNewWorkspace,
+  config: LaunchConfig,
+}).strict();
+export const LaunchInput = z.union([LaunchInputExisting, LaunchInputNewWorkspace]);
 export const LaunchStatus = z.enum([
   'scheduled',
   'paused',
@@ -79,7 +103,12 @@ export const LaunchStatus = z.enum([
   'unknown',
   'canceled',
 ]);
-export const Launch = LaunchInput.extend({
+export const Launch = LaunchDetails.extend({
+  requestId: z.string().min(1).max(200),
+  workspaceId: z.string().min(1).max(500),
+  directory: z.string().min(1).max(4096),
+  config: LaunchConfig,
+  newWorkspace: LaunchNewWorkspace.optional(),
   id: z.uuid(),
   agentId: z.uuid(),
   serverId: z.string(),
@@ -97,6 +126,7 @@ export const LaunchSummary = Launch.pick({
   agentId: true,
   workspaceId: true,
   workspaceName: true,
+  newWorkspace: true,
   at: true,
   revision: true,
   status: true,

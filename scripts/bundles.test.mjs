@@ -100,6 +100,8 @@ async function clientFixture({
   provider = 'codex',
   conversations = [{ id: 'a', workspaceId: 'w', provider }],
   composer,
+  newWorkspace,
+  projects: initialProjects,
   launches: initialLaunches,
   agents: initialAgents,
   usageResponse,
@@ -130,6 +132,7 @@ async function clientFixture({
   const panels = new Map(),
     screens = new Map(),
     composerItems = new Map(),
+    newWorkspaceItems = new Map(),
     settingsScreens = new Map(),
     sidebarFooterItems = new Map(),
     workspaceRowBadges = new Map(),
@@ -428,6 +431,16 @@ async function clientFixture({
         pageInfo: { nextCursor: null },
       }),
     },
+    ...(initialProjects
+      ? {
+          projects: {
+            list: async () => ({
+              requestId: 'projects',
+              projects: initialProjects,
+            }),
+          },
+        }
+      : {}),
     agents: {
       ref: () => ({ address: { serverId: 'simulation' } }),
       list: async () => ({
@@ -448,6 +461,7 @@ async function clientFixture({
     useAgents: ({ where } = {}) => agents.filter((a) => !where || where(a)),
     useHosts: () => [{ serverId: 'h', label: 'Host', status: currentHostStatus }],
     useComposer: () => composer,
+    useNewWorkspace: () => newWorkspace,
     useComposers: () => (composer ? [composer] : []),
     usePaseo: () => paseo,
     useRpc: (contract) => React.useCallback((input) => rpc(contract, input), [contract]),
@@ -550,6 +564,10 @@ async function clientFixture({
       composerItems.set(value.id, value.Component);
       return () => composerItems.delete(value.id);
     },
+    addNewWorkspaceItem: (value) => {
+      newWorkspaceItems.set(value.id, value.Component);
+      return () => newWorkspaceItems.delete(value.id);
+    },
     addSidebarFooterItem: (value) => {
       sidebarFooterItems.set(value.id, value.Component);
       return () => sidebarFooterItems.delete(value.id);
@@ -590,6 +608,29 @@ async function clientFixture({
   let renderer;
   let mountedTarget = surface;
   const tree = (target, agentId) => {
+    if (target === 'new-workspace-composer') {
+      const ComposerComponent = composerItems.get('schedule-launch');
+      const ContextComponent = newWorkspaceItems.get('schedule-launch-context');
+      const commonProps = {
+        theme,
+        layout: { compact, platform: 'web' },
+        host: { id: 'h' },
+      };
+      return React.createElement(
+        query.QueryClientProvider,
+        { client: queryClient },
+        React.createElement(
+          PluginTranslationProvider,
+          { runtime: translations },
+          React.createElement(
+            React.Fragment,
+            null,
+            ContextComponent ? React.createElement(ContextComponent, commonProps) : null,
+            React.createElement(ComposerComponent, commonProps),
+          ),
+        ),
+      );
+    }
     const Component =
       target === 'launch-composer'
         ? composerItems.get('schedule-launch')
@@ -2292,6 +2333,133 @@ test('an earlier slash reply cannot erase the retry ID of a newer unconfirmed re
     await invoke('idle -- second', async () => ({ id: 'second' }));
     assert.notEqual(ids[0], ids[1]);
     assert.equal(ids[1], ids[2]);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('new-workspace composer exposes Schedule start even before typing and carries project/worktree setup to LaunchForm', async () => {
+  const composer = {
+    context: 'new-workspace',
+    prompt: '',
+    agent: {
+      provider: 'codex',
+      model: 'gpt-5.4',
+      mode: 'full-access',
+      thinking: 'high',
+      options: { fast_mode: true },
+      metadata: { 'source.tag': 'nw' },
+    },
+  };
+  const newWorkspace = {
+    host: { id: 'h', label: 'Host' },
+    project: { id: 'proj-1', name: 'Paseo Plugins' },
+    isolation: 'worktree',
+    baseRef: { type: 'branch', name: 'refs/remotes/origin/main' },
+    branch: 'feat/scheduled-session',
+    metadata: { 'issues.id': 'ENG-77' },
+  };
+  const projects = [
+    {
+      projectId: 'proj-1',
+      projectDisplayName: 'Paseo Plugins',
+      projectRootPath: '/repo/paseo-plugins',
+      projectKind: 'git',
+    },
+    {
+      projectId: 'proj-2',
+      projectDisplayName: 'Scratch',
+      projectRootPath: '/tmp/scratch',
+      projectKind: 'directory',
+    },
+  ];
+  const f = await clientFixture({
+    surface: 'new-workspace-composer',
+    composer,
+    newWorkspace,
+    projects,
+    locale: 'zh-CN',
+  });
+  try {
+    const action = f.renderer.root.findByType('Action');
+    assert.equal(action.props.disabled, false);
+    assert.equal(action.props.title, '定时开始');
+    await act(async () => action.props.onPress());
+    await f.reopen('launch-screen', 'h');
+    const select = f.renderer.root.findByType('SettingsSelect');
+    assert.equal(select.props.value, 'proj-1');
+    const messageInput = f.renderer.root
+      .findAllByType('TextInput')
+      .find((n) => n.props.accessibilityLabel === '首条消息');
+    assert.ok(messageInput);
+    assert.equal(messageInput.props.value, '');
+    await act(async () => messageInput.props.onChangeText('明早帮我跑完回归并总结'));
+    const branchInput = f.renderer.root
+      .findAllByType('TextInput')
+      .find((n) => n.props.accessibilityLabel === '新分支名称');
+    assert.equal(branchInput.props.value, 'feat/scheduled-session');
+    await f.press('确认定时开始');
+    assert.equal(f.launchRequests.length, 1);
+    const submitted = f.launchRequests[0];
+    assert.equal(submitted.text, '明早帮我跑完回归并总结');
+    assert.deepEqual(submitted.newWorkspace, {
+      projectId: 'proj-1',
+      projectName: 'Paseo Plugins',
+      rootPath: '/repo/paseo-plugins',
+      isolation: 'worktree',
+      baseRef: { type: 'branch', name: 'refs/remotes/origin/main' },
+      branch: 'feat/scheduled-session',
+      metadata: { 'issues.id': 'ENG-77' },
+    });
+    assert.deepEqual(submitted.config, composer.agent);
+    assert.ok(submitted.at > Date.now());
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('ScheduleLaunch stays hidden on running agent composers and LaunchCard shows new-workspace details', async () => {
+  const f = await clientFixture({
+    surface: 'launch-composer',
+    composer: {
+      context: 'agent',
+      prompt: 'hi',
+      agent: { provider: 'codex', model: null, mode: null, thinking: null, options: {} },
+    },
+    launches: [
+      {
+        id: '62de1179-bdde-486f-b05b-919578ce58a5',
+        requestId: 'req-nw',
+        serverId: 'h',
+        agentId: '240bd302-dc49-4475-869c-13380fa75790',
+        workspaceId: 'wks_0123456789abcdef',
+        workspaceName: 'Paseo Plugins',
+        newWorkspace: {
+          projectId: 'proj-1',
+          projectName: 'Paseo Plugins',
+          rootPath: '/repo/paseo-plugins',
+          isolation: 'worktree',
+          baseRef: { type: 'branch', name: 'refs/remotes/origin/main' },
+          branch: 'feat/auto',
+          metadata: {},
+        },
+        at: Date.now() + 3_600_000,
+        revision: 0,
+        status: 'scheduled',
+        problem: null,
+        preview: 'Start overnight task',
+      },
+    ],
+    locale: 'zh-CN',
+  });
+  try {
+    assert.equal(f.renderer.root.findAllByType('Action').length, 0);
+    await f.reopen('launch-screen', 'h');
+    const texts = f.renderer.root
+      .findAllByType('Text')
+      .map((node) => node.props.children)
+      .filter((v) => typeof v === 'string');
+    assert.ok(texts.some((t) => t.includes('新建工作区 · Worktree · feat/auto')));
   } finally {
     await f.dispose();
   }
