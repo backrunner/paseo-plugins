@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { PaseoApi } from '@getpaseo/client';
-import { listCatalog } from './catalog';
+import { listCatalog, messageCandidates } from './catalog';
 
 const makeAgent = (id: string, workspaceId?: string, cwd = '/repo', archived = false) => ({
   id,
@@ -142,4 +142,32 @@ test('load more crosses group boundaries without losing archived entries or the 
     ['second', 'away'],
   );
   assert.equal(last.nextOffset, undefined);
+});
+
+test('message search applies scope, visibility, self and archive filters before reading history', async () => {
+  const { paseo } = catalog([
+    [
+      makeAgent('self', 'here'),
+      { ...makeAgent('internal', 'here'), ...{ internal: true } },
+      { ...makeAgent('helper', 'here'), ...{ background: true } },
+      makeAgent('archived', 'here', '/repo', true),
+      makeAgent('other', 'away', '/away'),
+      makeAgent('same', 'reopened', '/repo'),
+      makeAgent('current', 'here'),
+    ],
+  ]);
+  const scoped = await messageCandidates(
+    paseo,
+    {
+      workspaceId: 'here',
+      excludeAgentId: 'self',
+      includeArchived: false,
+      scope: 'workspace',
+    },
+    signal,
+  );
+  assert.deepEqual(
+    scoped.map((item) => item.agentId),
+    ['current', 'same'],
+  );
 });

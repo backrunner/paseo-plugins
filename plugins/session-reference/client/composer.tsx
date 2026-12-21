@@ -130,6 +130,7 @@ function QuickPicker({ layout, workspace, composer }: PickerProps) {
       const normalizedQuery = typeof query === 'string' ? query.trim().slice(0, 300) : '';
       const response = await list({
         query: normalizedQuery,
+        recentMessages: true,
         ...workspace.lookup(composer),
         includeArchived: true,
         scope: 'all',

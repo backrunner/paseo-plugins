@@ -15,8 +15,9 @@ import {
   decodeReference,
   previewAgentHistory,
 } from './history';
-import { listCatalog, prepareCatalogItem, searchCatalog } from './catalog';
-import { readInput, searchInput } from '../shared/contracts';
+import { listCatalog, prepareCatalogItem, searchCatalog, messageCandidates } from './catalog';
+import { scanMessages } from './messages';
+import { messageSearch, readInput, searchInput } from '../shared/contracts';
 
 function entry(
   seq: number,
@@ -563,4 +564,108 @@ test('prepareCatalogItem and previewAgentHistory capture fresh cutoffs and bound
     emptyFix.controller.signal,
   );
   assert.equal(emptyPreview.error, 'empty-history');
+});
+
+test('recent prompts cross long turns, ignore blank prompts, and keep the newest three in order', async () => {
+  const f = fixture(332);
+  f.entries[4] = entry(5, 'earlier', 'user_message');
+  f.entries[95] = entry(96, 'first of three', 'user_message');
+  f.entries[121] = entry(122, 'second', 'user_message');
+  f.entries[170] = entry(171, 'x'.repeat(599) + '😀end', 'user_message');
+  f.entries[317] = entry(318, '   ', 'user_message');
+  f.entries[329] = entry(330, 'private', 'reasoning');
+  const preview = await previewAgentHistory(f.paseo, 'source', f.controller.signal);
+  assert.deepEqual(
+    preview.prompts.map((p) => p.seq),
+    [171, 122, 96],
+  );
+  assert.equal(preview.prompts[0]?.text.length, 599);
+  assert.ok(preview.prompts[0]?.truncated);
+  assert.equal(preview.initial?.seq, 1);
+  assert.deepEqual(
+    preview.recent.map((e) => e.seq),
+    [331, 332],
+  );
+  assert.deepEqual(
+    f.calls.map((c) => c?.direction),
+    ['tail', 'before', 'before', 'after'],
+  );
+  assert.ok(!JSON.stringify(preview).includes('private'));
+});
+
+test('preview bounds reads even when a turn has hundreds of non-message events', async () => {
+  const f = fixture(1000);
+  const preview = await previewAgentHistory(f.paseo, 'source', f.controller.signal);
+  assert.deepEqual(preview.prompts, []);
+  assert.equal(preview.initial?.seq, 1);
+  assert.equal(f.calls.length, 6);
+});
+
+test('message hits are case-insensitive, literal, bounded and kept out of attachments', async () => {
+  const f = fixture(17);
+  f.entries[4] = entry(
+    5,
+    'X'.repeat(800) + 'Search.* 中文 secret ' + 'z'.repeat(500),
+    'user_message',
+  );
+  f.entries[15] = entry(16, 'search.* 中文 private reasoning', 'reasoning');
+  f.entries[16]!.item = { type: 'error', message: 'search.* 中文 private error' };
+  const input = { query: '中文 SEARCH.*', recentMessages: true };
+  const listed = await listCatalog(f.paseo, input, f.controller.signal);
+  const match = listed.items[0]?.match;
+  assert.equal(match?.seq, 5);
+  assert.equal(match.type, 'user_message');
+  assert.match(match.text, /Search\.\* 中文 secret/);
+  assert.ok(match.text.length < 150 && match.truncated);
+  const native = await searchCatalog(f.paseo, input.query, f.controller.signal);
+  assert.ok(native.items[0]?.details?.messageMatch);
+  assert.doesNotMatch(JSON.stringify(native), /secret|private/);
+  const hidden = await listCatalog(f.paseo, { ...input, query: 'private' }, f.controller.signal);
+  assert.deepEqual(hidden.items, []);
+});
+
+test('deep search finds an old assistant message and the fast scan accurately signals partial coverage', async () => {
+  const f = fixture(272);
+  f.entries[40] = entry(41, 'a distant assistant answer');
+  const sessions = await messageCandidates(f.paseo, {}, f.controller.signal);
+  for (const deep of [false, true]) {
+    let completed = false;
+    await scanMessages(f.paseo, sessions, 'distant', deep, f.controller.signal, async (event) => {
+      const { done, more, items, scanned, failed } = messageSearch!.event.parse(event);
+      assert.equal(more, !deep);
+      assert.equal(scanned, 1);
+      assert.equal(failed, 0);
+      assert.equal(items[0]?.match?.seq, deep ? 41 : undefined);
+      completed = done;
+    });
+    assert.ok(completed);
+  }
+  assert.deepEqual(
+    f.calls.map((c) => c?.cursor?.seq),
+    [undefined, undefined, 173, 73],
+  );
+});
+
+test('message scans stop on cancellation, count bad pages and never loop on a stuck cursor', async () => {
+  const f = fixture(12);
+  const [summary] = await messageCandidates(f.paseo, {}, f.controller.signal);
+  const list = Array.from({ length: 20 }, () => summary!);
+  f.state.noProgress = true;
+  await scanMessages(f.paseo, list, 'missing', false, f.controller.signal, async (event) => {
+    if (event.done) {
+      assert.equal(event.scanned, 12);
+      assert.equal(event.failed, 12);
+      assert.equal(event.more, true);
+    }
+  });
+  assert.equal(f.calls.length, 12);
+  f.calls.length = 0;
+  f.state.noProgress = false;
+  await assert.rejects(
+    scanMessages(f.paseo, list, 'message', true, f.controller.signal, async () => {
+      f.controller.abort();
+    }),
+    /abort/i,
+  );
+  assert.equal(f.calls.length, 3);
 });

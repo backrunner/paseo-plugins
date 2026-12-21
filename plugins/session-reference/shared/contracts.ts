@@ -1,4 +1,4 @@
-import { defineRpc, PluginAttachmentItemSchema } from '@getpaseo/plugin';
+import { defineRpc, defineSubscription, PluginAttachmentItemSchema } from '@getpaseo/plugin';
 import { z } from 'zod';
 
 const workspaceContext = z.object({
@@ -20,6 +20,7 @@ export const attachmentDetailsSchema = z.object({
   provider: z.string().optional(),
   model: z.string().nullable().optional(),
   status: z.string().optional(),
+  messageMatch: z.boolean().optional(),
 });
 
 export const sessionAttachmentItemSchema = PluginAttachmentItemSchema.extend({
@@ -27,6 +28,16 @@ export const sessionAttachmentItemSchema = PluginAttachmentItemSchema.extend({
 });
 
 export type SessionAttachmentItem = z.infer<typeof sessionAttachmentItemSchema>;
+
+export const previewExcerptSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  type: z.string(),
+  timestamp: z.string(),
+  text: z.string(),
+  truncated: z.boolean(),
+});
+
+export type PreviewExcerpt = z.infer<typeof previewExcerptSchema>;
 
 export const sessionSummarySchema = z.object({
   agentId: z.string(),
@@ -42,19 +53,10 @@ export const sessionSummarySchema = z.object({
   archived: z.boolean(),
   updatedAt: z.string(),
   lastUserMessageAt: z.string().nullable(),
+  match: previewExcerptSchema.optional(),
 });
 
 export type SessionSummary = z.infer<typeof sessionSummarySchema>;
-
-export const previewExcerptSchema = z.object({
-  seq: z.number().int().nonnegative(),
-  type: z.string(),
-  timestamp: z.string(),
-  text: z.string(),
-  truncated: z.boolean(),
-});
-
-export type PreviewExcerpt = z.infer<typeof previewExcerptSchema>;
 
 // The native picker sends only {query}. Hand the validated query back to the
 // client to bind its live workspace before any history is fetched.
@@ -83,12 +85,35 @@ export const listSessions = defineRpc({
     includeArchived: z.boolean().default(true),
     limit: z.number().int().min(1).max(60).default(30),
     offset: z.number().int().min(0).max(1999).optional(),
+    recentMessages: z.boolean().optional(),
   }),
   output: z.object({
     items: z.array(sessionSummarySchema),
     nextOffset: z.number().int().positive().max(1999).optional(),
   }),
 });
+
+// Older hosts can still use the bounded picker RPC without subscriptions.
+export const messageSearch =
+  typeof defineSubscription === 'function'
+    ? defineSubscription({
+        name: 'sessions.messages',
+        input: workspaceContext.extend({
+          query: z.string().trim().min(1).max(300),
+          scope: z.enum(['all', 'workspace']),
+          includeArchived: z.boolean(),
+          deep: z.boolean(),
+        }),
+        event: z.object({
+          items: z.array(sessionSummarySchema),
+          scanned: z.number().int().nonnegative(),
+          total: z.number().int().nonnegative(),
+          failed: z.number().int().nonnegative(),
+          more: z.boolean(),
+          done: z.boolean(),
+        }),
+      })
+    : null;
 
 export const prepareSession = defineRpc({
   name: 'sessions.prepare',
@@ -111,6 +136,7 @@ export const previewSession = defineRpc({
     cutoffTime: z.string().nullable(),
     initial: previewExcerptSchema.nullable(),
     recent: z.array(previewExcerptSchema),
+    prompts: z.array(previewExcerptSchema).max(3),
     hasMoreHistory: z.boolean(),
     error: z.enum(['empty-history', 'history-unavailable']).optional(),
   }),

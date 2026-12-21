@@ -5,6 +5,7 @@ import {
 } from '@getpaseo/plugin/server';
 import {
   listSessions,
+  messageSearch,
   pickerRequest,
   prepareSession,
   previewSession,
@@ -12,7 +13,13 @@ import {
   searchInput,
   searchSessions,
 } from './shared/contracts';
-import { listCatalog, prepareCatalogItem, searchCatalog } from './server/catalog';
+import { RECENT_SESSIONS, scanMessages } from './server/messages';
+import {
+  listCatalog,
+  messageCandidates,
+  prepareCatalogItem,
+  searchCatalog,
+} from './server/catalog';
 import { History, previewAgentHistory } from './server/history';
 
 async function result(operation: () => Promise<unknown>): Promise<AgentToolResult> {
@@ -73,6 +80,17 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listSessions, (input, { paseo }) =>
     withTimeout(lifetime.signal, 15000, (signal) => listCatalog(paseo, input, signal)),
   );
+  if (messageSearch) {
+    server.handle(messageSearch, async ({ query, deep, ...scope }, { paseo, signal, push }) => {
+      // One extra candidate tells the browser when to offer a full search.
+      const sessions = await messageCandidates(
+        paseo,
+        deep ? scope : { ...scope, limit: RECENT_SESSIONS + 1 },
+        signal,
+      );
+      await scanMessages(paseo, sessions, query, deep, signal, push);
+    });
+  }
   server.handle(prepareSession, ({ agentId }, { paseo }) =>
     withTimeout(lifetime.signal, 15000, (signal) => prepareCatalogItem(paseo, agentId, signal)),
   );

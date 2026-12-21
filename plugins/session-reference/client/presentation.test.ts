@@ -182,3 +182,17 @@ test('native picker distinguishes directory history and keeps model and folder m
   assert.equal(presentSession(directory, 'en', now).subtitle, 'Same directory · 12 min. ago');
   assert.equal(result.text, item.text);
 });
+
+test('native content results retain the filter text without changing the agent attachment', () => {
+  const result = toAttachmentItem(
+    presentSession(
+      { ...item, details: { ...item.details, messageMatch: true } },
+      'zh-CN',
+      now,
+      '接口超时',
+    ),
+  );
+  assert.match(result.subtitle!, /消息 · 接口超时/);
+  assert.equal(result.text, item.text);
+  assert.equal('details' in result, false);
+});

@@ -5,7 +5,7 @@ Paseo 社区插件 monorepo，与 Paseo 官方项目无隶属关系。已有插�
 | 插件 | 版本 | 用途 | 说明 |
 | --- | --- | --- | --- |
 | SubscriptionEvo | 0.2.0 | 定时消息与新对话、额度恢复与临时错误续跑 | [使用与验证](docs/subscription-evo-implementation.md) |
-| Session Reference | 0.2.0 | 优先引用当前工作区和同目录历史，支持预览、多选与按需读取 | [使用与安装](docs/session-reference.md) |
+| Session Reference | 0.2.0 | 按标题或消息内容查找会话，预览最近提问，多选引用并按需读取 | [使用与安装](docs/session-reference.md) |
 | Session Git | 0.1.0 | 输入框上方显示分支名，点击查看工作树或在空闲时切换本地分支（Paseo 0.21.1+） | [插件说明](plugins/session-git/OVERVIEW.zh-CN.md) |
 | Media Preview | 0.2.0 | 在工作区文件标签页预览音频、视频与 3D 模型（支持播放与视角键盘快捷键） | [使用与安装](plugins/media-preview/README.md) |
 | Secure Write | 0.1.0 | 弹窗安全输入密钥并直接写文件，完全绕过 Agent 上下文 | [插件说明](plugins/secure-write/OVERVIEW.zh-CN.md) |
@@ -22,7 +22,7 @@ SubscriptionEvo 0.1.9 已在 Paseo 0.16.2、0.17.4、0.18.0、0.18.1 和 0.18.2 
 
 ## 本地开发
 
-**Session Reference（会话引用）**：在输入框工具栏选择“引用会话”，点击标题预览，点击“引用”添加，选择“完成”后再输入接续要求。也可使用原生附件菜单或 `/ref`。附件只携带来源和截止位置，agent 通过插件工具按需读取概览、搜索和分页历史。操作方式和验证边界见 [会话引用说明](docs/session-reference.md)。
+**Session Reference（会话引用）**：在输入框工具栏选择“引用会话”，可按消息内容搜索，点击标题预览最近 3 条提问，点击“引用”或“＋”添加，选择“完成”后再输入接续要求。也可使用原生附件菜单或 `/ref`。附件只携带来源和截止位置，agent 通过插件工具按需读取概览、搜索和分页历史。操作方式和验证边界见 [会话引用说明](docs/session-reference.md)。
 
 当前开发检查使用 Node 26.12.1 和仓库指定的 pnpm 12.3.4：
 

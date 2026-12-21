@@ -244,6 +244,10 @@ export function presentSession(item: Item, language: string, now = Date.now(), q
   const cwd = typeof item.details.cwd === 'string' ? item.details.cwd : '';
   const project = item.details.workspaceName?.trim() || directoryName(cwd);
   const parts = [pickerPlace(item.details.workspaceMatch, project, chinese, query)];
+  // Native menus may persist the subtitle with the attachment. Echo just the
+  // search terms for their local filter, never a verbatim history excerpt.
+  if (item.details.messageMatch && query)
+    parts.unshift((chinese ? '消息 · ' : 'Message · ') + query);
 
   // Keep provider / parent-path context visible when the user specifically searched for it,
   // so Paseo's native attachment Combobox never drops a server-matched item during local filtering.
@@ -289,6 +293,7 @@ export function presentSummaryDescription(
   const place = summary.workspaceName?.trim() || directoryName(summary.cwd);
   const timestamp = summary.updatedAt || summary.lastUserMessageAt || '';
   return [
+    summary.match ? compactTitle(summary.match.text, 48, query) : '',
     pickerPlace(summary.workspaceMatch, place, chinese, query),
     timeLabel(timestamp, locale, now),
     summary.status === 'running' ? (chinese ? '运行中' : 'Running') : '',

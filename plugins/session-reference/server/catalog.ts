@@ -5,6 +5,7 @@ import type {
   WorkspaceContext,
   WorkspaceMatch,
 } from '../shared/contracts';
+import { scanMessages, RECENT_SESSIONS } from './messages';
 import { checkAborted, checkPage, digest, encodeReference } from './history';
 
 interface WorkspaceIndex {
@@ -90,12 +91,32 @@ export interface ListCatalogOptions extends WorkspaceContext {
   includeArchived?: boolean;
   limit?: number;
   offset?: number;
+  recentMessages?: boolean;
 }
 
 interface Candidate {
   agent: PaseoAgent;
   workspaceName: string | null;
   workspaceMatch: WorkspaceMatch;
+  match?: SessionSummary['match'];
+}
+
+function summary({ agent, workspaceName, workspaceMatch, match }: Candidate): SessionSummary {
+  return { ...toSummary(agent, workspaceName), workspaceMatch, ...(match ? { match } : {}) };
+}
+
+function matchesMetadata({ agent, workspaceName }: Candidate, words: string[]) {
+  const haystack = [
+    '#' + agent.id,
+    agent.title,
+    agent.cwd,
+    workspaceName,
+    agent.provider,
+    agent.model,
+  ]
+    .join(' ')
+    .toLowerCase();
+  return words.every((word) => haystack.includes(word));
 }
 
 async function scanMatchingAgents(
@@ -103,9 +124,33 @@ async function scanMatchingAgents(
   options: ListCatalogOptions,
   signal: AbortSignal,
 ): Promise<Candidate[]> {
-  const query = typeof options.query === 'string' ? options.query.slice(0, 300) : '';
-  const words = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const query = options.query?.trim().slice(0, 300) ?? '';
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const limit = options.limit ?? 30;
+  if (!options.recentMessages || !words.length) {
+    return rankedAgents(paseo, options, signal, limit, words);
+  }
+
+  // Native menus have a single response and no progress UI. Merge the first
+  // batch of message hits in place so they retain the same workspace rank.
+  const candidates = await rankedAgents(paseo, options, signal, 2000);
+  const recent = candidates.slice(0, RECENT_SESSIONS).filter((c) => !matchesMetadata(c, words));
+  const byId = new Map(recent.map((c) => [c.agent.id, c]));
+  if (recent.length) {
+    await scanMessages(paseo, recent.map(summary), query, false, signal, async ({ items }) => {
+      for (const item of items) byId.get(item.agentId)!.match = item.match;
+    });
+  }
+  return candidates.filter((c) => c.match || matchesMetadata(c, words)).slice(0, limit);
+}
+
+async function rankedAgents(
+  paseo: PaseoApi,
+  options: ListCatalogOptions,
+  signal: AbortSignal,
+  limit: number,
+  words: string[] = [],
+): Promise<Candidate[]> {
   const includeArchived = options.includeArchived ?? true;
   const scope = options.scope ?? 'all';
   const hasWorkspacePref = Boolean(options.workspaceId || options.cwd);
@@ -145,21 +190,8 @@ async function scanMatchingAgents(
       const bucket = groups[workspaceMatch][agent.archivedAt ? 1 : 0];
       if (bucket.length >= limit) continue;
       const wsName = resolveWorkspaceName(agent, workspaces);
-      if (words.length > 0) {
-        const haystack = [
-          '#' + agent.id,
-          agent.title ?? '',
-          agent.cwd,
-          wsName ?? '',
-          agent.provider,
-          agent.model ?? '',
-        ]
-          .join(' ')
-          .toLocaleLowerCase();
-        if (!words.every((word) => haystack.includes(word))) continue;
-      }
-
-      bucket.push({ agent, workspaceName: wsName, workspaceMatch });
+      const candidate = { agent, workspaceName: wsName, workspaceMatch };
+      if (!words.length || matchesMetadata(candidate, words)) bucket.push(candidate);
       if (first.length >= limit) return first;
     }
     const next = result.pageInfo.nextCursor;
@@ -169,6 +201,15 @@ async function scanMatchingAgents(
   }
 
   return [...groups.workspace, ...groups.directory, ...groups.other].flat().slice(0, limit);
+}
+
+export async function messageCandidates(
+  paseo: PaseoApi,
+  options: ListCatalogOptions,
+  signal: AbortSignal,
+) {
+  const candidates = await rankedAgents(paseo, options, signal, options.limit ?? 2000);
+  return candidates.map(summary);
 }
 
 export async function listCatalog(
@@ -181,16 +222,13 @@ export async function listCatalog(
   const candidates = await scanMatchingAgents(paseo, { ...options, limit: end + 1 }, signal);
   return {
     ...(candidates.length > end ? { nextOffset: end } : {}),
-    items: candidates.slice(offset, end).map(({ agent, workspaceName, workspaceMatch }) => ({
-      ...toSummary(agent, workspaceName),
-      workspaceMatch,
-    })),
+    items: candidates.slice(offset, end).map(summary),
   };
 }
 
 async function buildAttachmentForAgent(
   paseo: PaseoApi,
-  { agent, workspaceName, workspaceMatch }: Candidate,
+  { agent, workspaceName, workspaceMatch, match }: Candidate,
   signal: AbortSignal,
 ): Promise<SessionAttachmentItem | null> {
   const handle = paseo.agents.ref(agent.id);
@@ -227,6 +265,7 @@ async function buildAttachmentForAgent(
       archived: Boolean(resolvedAgent.archivedAt),
       workspaceName,
       workspaceMatch,
+      ...(match ? { messageMatch: true } : {}),
       provider: resolvedAgent.provider,
       model: resolvedAgent.model ?? null,
       status: resolvedAgent.status,
@@ -321,7 +360,7 @@ export async function searchCatalog(
 ) {
   const candidates = await scanMatchingAgents(
     paseo,
-    { ...context, query, includeArchived: true, limit: 12 },
+    { ...context, query, includeArchived: true, limit: 12, recentMessages: true },
     signal,
   );
   const items: SessionAttachmentItem[] = [];

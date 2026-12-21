@@ -1,6 +1,13 @@
+import type { RpcOutput } from '@getpaseo/plugin';
 import type { PaseoApi, PaseoAgentHandle } from '@getpaseo/client';
 import { createHash } from 'node:crypto';
-import type { PreviewExcerpt, ReadInput, SearchInput, Reference } from '../shared/contracts';
+import type {
+  previewSession,
+  PreviewExcerpt,
+  ReadInput,
+  SearchInput,
+  Reference,
+} from '../shared/contracts';
 import { referenceSchema } from '../shared/contracts';
 
 export type Page = Awaited<ReturnType<PaseoAgentHandle['timeline']['refetch']>>;
@@ -141,94 +148,115 @@ function previewSlice(entry: Entry, text: string, maxChars = 320): PreviewExcerp
   };
 }
 
+// Pages use the projected entry start as an exclusive cursor. A long assistant
+// turn can occupy several pages before we see the user's most recent request.
+export async function messagePage(
+  handle: PaseoAgentHandle,
+  agentId: string,
+  signal: AbortSignal,
+  cursor?: { epoch: string; seq: number },
+) {
+  checkAborted(signal);
+  const page = await handle.timeline.refetch({
+    ...(cursor ? { direction: 'before', cursor } : { direction: 'tail' }),
+    limit: 100,
+    projection: 'projected',
+  });
+  checkAborted(signal);
+  checkPage(page, agentId, cursor?.epoch);
+  if (
+    (page.hasOlder && !page.entries.length) ||
+    (cursor && page.entries.some((e) => e.seqStart >= cursor.seq))
+  )
+    throw new Error(RESELECT);
+  const entries = [...page.entries].sort((a, b) => b.seqStart - a.seqStart);
+  return {
+    entries,
+    epoch: page.epoch,
+    cutoff: page.window.maxSeq,
+    next: page.hasOlder ? { epoch: page.epoch, seq: entries.at(-1)!.seqStart } : undefined,
+  };
+}
+
 export async function previewAgentHistory(
   paseo: PaseoApi,
   agentId: string,
   signal: AbortSignal,
-): Promise<{
-  agentId: string;
-  cutoffTime: string | null;
-  initial: PreviewExcerpt | null;
-  recent: PreviewExcerpt[];
-  hasMoreHistory: boolean;
-  error?: 'empty-history' | 'history-unavailable';
-}> {
+): Promise<RpcOutput<typeof previewSession>> {
   checkAborted(signal);
   const handle = paseo.agents.ref(agentId);
-  let tail: Page;
+  const empty = {
+    agentId,
+    cutoffTime: null,
+    initial: null,
+    prompts: [],
+    recent: [],
+    hasMoreHistory: false,
+  };
+  let tail;
   try {
-    tail = await handle.timeline.refetch({
-      direction: 'tail',
-      limit: 20,
-      projection: 'projected',
-    });
-    checkAborted(signal);
-    checkPage(tail, agentId);
+    tail = await messagePage(handle, agentId, signal);
   } catch (error) {
     if (signal.aborted) throw error;
-    return {
-      agentId,
-      cutoffTime: null,
-      initial: null,
-      recent: [],
-      hasMoreHistory: false,
-      error: 'history-unavailable',
-    };
+    return { ...empty, error: 'history-unavailable' as const };
   }
+  const anchor = tail.entries[0];
+  if (!anchor) return { ...empty, error: 'empty-history' as const };
 
-  const orderedDesc = [...tail.entries].sort((a, b) => b.seqEnd - a.seqEnd);
-  const anchor = orderedDesc[0];
-  if (!anchor) {
-    return {
-      agentId,
-      cutoffTime: null,
-      initial: null,
-      recent: [],
-      hasMoreHistory: false,
-      error: 'empty-history',
-    };
-  }
-
-  const recentDesc: PreviewExcerpt[] = [];
-  for (const entry of orderedDesc) {
-    const text = content(entry, false);
-    if (text && text.trim().length > 0) {
-      recentDesc.push(previewSlice(entry, text, 320));
-      if (recentDesc.length >= 2) break;
+  const prompts: PreviewExcerpt[] = [];
+  const recent: PreviewExcerpt[] = [];
+  let page = tail;
+  for (let i = 0; i < 5; i++) {
+    for (const entry of page.entries) {
+      if (entry.seqEnd > tail.cutoff) continue;
+      const isPrompt = entry.item.type === 'user_message';
+      if (!isPrompt && recent.length >= 2) continue;
+      const text = content(entry, false);
+      if (!text?.trim()) continue;
+      if (isPrompt && prompts.length < 3) prompts.push(previewSlice(entry, text, 600));
+      else if (!isPrompt && recent.length < 2) recent.push(previewSlice(entry, text));
+    }
+    if (prompts.length === 3 || !page.next || i === 4) break;
+    try {
+      page = await messagePage(handle, agentId, signal, page.next);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      break;
     }
   }
-  const recent = recentDesc.reverse();
 
   let initial: PreviewExcerpt | null = null;
   try {
+    const head = page.next
+      ? await handle.timeline.refetch({
+          direction: 'after',
+          cursor: { epoch: tail.epoch, seq: 0 },
+          limit: 30,
+          projection: 'projected',
+        })
+      : null;
     checkAborted(signal);
-    const head = await handle.timeline.refetch({
-      direction: 'after',
-      cursor: { epoch: tail.epoch, seq: 0 },
-      limit: 30,
-      projection: 'projected',
-    });
-    checkAborted(signal);
-    checkPage(head, agentId, tail.epoch);
-    const first = head.entries.find(
-      (e) => e.seqEnd <= tail.window.maxSeq && e.item.type === 'user_message',
+    if (head) checkPage(head, agentId, tail.epoch);
+    const first = (head?.entries ?? [...page.entries].reverse()).find(
+      (e) => e.seqEnd <= tail.cutoff && e.item.type === 'user_message',
     );
     if (first) {
       const text = content(first, false);
-      if (text && text.trim().length > 0 && !recent.some((item) => item.seq === first.seqStart)) {
-        initial = previewSlice(first, text, 280);
-      }
+      if (text?.trim()) initial = previewSlice(first, text, 280);
     }
   } catch (error) {
     if (signal.aborted) throw error;
   }
 
+  const shown = new Set([...prompts, ...recent].map((item) => item.seq));
+  if (initial) shown.add(initial.seq);
   return {
     agentId,
     cutoffTime: anchor.timestamp,
     initial,
-    recent,
-    hasMoreHistory: tail.hasOlder || tail.entries.length > recent.length + (initial ? 1 : 0),
+    prompts,
+    recent: recent.reverse(),
+    hasMoreHistory: !!tail.next || tail.entries.length > shown.size,
   };
 }
 

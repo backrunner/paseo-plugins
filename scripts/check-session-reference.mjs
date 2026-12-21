@@ -1,4 +1,4 @@
-// Opt-in local integration check. Invokes only the installed search RPC and read
+// Opt-in local integration check. Invokes only installed search, preview and read
 // operations. No agent is created, prompted, stopped, reloaded or archived.
 import { build } from 'esbuild';
 import { createRequire } from 'node:module';
@@ -130,7 +130,58 @@ try {
     agentId: selected.ref.agent,
   });
   assert.equal(preview.error, undefined);
-  assert.ok(preview.recent.length > 0 || preview.initial !== null);
+  assert.ok(preview.prompts.length <= 3);
+  assert.ok(
+    preview.prompts.every(
+      (p, i) => p.type === 'user_message' && (!i || p.seq < preview.prompts[i - 1].seq),
+    ),
+  );
+  const sample =
+    preview.prompts[0] ??
+    preview.recent.find((item) => item.type === 'assistant_message') ??
+    preview.initial;
+  assert.ok(sample, 'Expected an excerpt to search');
+  const needle = Array.from(sample.text.trim().replace(/\s+/g, ' ')).slice(0, 24).join('');
+  const timeout = AbortSignal.timeout(20000);
+  const messages = client.observePluginRpc(
+    'session-reference',
+    'sessions.messages',
+    {
+      ...workspaceContext,
+      query: needle,
+      scope: 'workspace',
+      includeArchived: true,
+      deep: true,
+    },
+    { signal: timeout },
+  );
+  let searched = 0;
+  try {
+    const hit = new Promise((resolve, reject) => {
+      timeout.addEventListener('abort', () => reject(new Error('Message search timed out')), {
+        once: true,
+      });
+      messages.subscribe({
+        snapshot() {},
+        update(message) {
+          if (message.type === 'plugin.rpc.closed')
+            return reject(new Error('Search closed before a matching message arrived'));
+          if (message.type !== 'plugin.rpc.event') return;
+          const { items, scanned, done } = message.payload.event;
+          searched = scanned;
+          const source = items.find((item) => item.agentId === selected.ref.agent);
+          if (source) resolve(source);
+          else if (done) reject(new Error('Expected source conversation in content search'));
+        },
+        error: reject,
+      });
+    });
+    const [, matched] = await Promise.all([messages.ready, hit]);
+    assert.ok(['user_message', 'assistant_message'].includes(matched.match.type));
+    assert.ok(matched.match.text.toLowerCase().includes(needle.split(' ')[0].toLowerCase()));
+  } finally {
+    await messages.release();
+  }
   const compiled = await build({
     entryPoints: [resolve(source, 'index.server.ts')],
     bundle: true,
@@ -218,6 +269,8 @@ try {
         ).length,
         sourceAgentId: selected.ref.agent,
         attachmentChars: selected.item.text.length,
+        previewPrompts: preview.prompts.length,
+        conversationsScanned: searched,
         overviewEntries: overview.entries.length,
         overviewChars: overview.entries.reduce((n, e) => n + e.text.length, 0),
         olderEntries: olderCount,

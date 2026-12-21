@@ -273,6 +273,7 @@ test('compact browser groups rows, filters by directory, previews on demand and 
 
   const listCalls = [];
   const previewCalls = [];
+  const streams = [];
   const sample = {
     agentId: 's-1',
     identifier: '#a1b2c3',
@@ -293,17 +294,35 @@ test('compact browser groups rows, filters by directory, previews on demand and 
       t: (key, vars) => i18n.t(defs, key, vars),
     }),
     useComposers: () => [],
+    useSubscription: (contract, input, onEvent) => {
+      assert.equal(contract.name, 'sessions.messages');
+      React.useEffect(() => {
+        const stream = { input, onEvent, released: false };
+        streams.push(stream);
+        return () => {
+          stream.released = true;
+        };
+      }, []);
+      return { status: 'live' };
+    },
     useRpc: (contract) => async (input) => {
       if (contract.name === 'sessions.preview') {
         previewCalls.push(input);
         if (previewCalls.length === 1) return { error: 'history-unavailable' };
         return {
           recent: [],
-          initial: { text: '首条消息', type: 'user_message', timestamp: sample.updatedAt },
+          prompts: ['第三条消息', '第二条消息', '首条消息'].map((text, index) => ({
+            seq: 3 - index,
+            text,
+            type: 'user_message',
+            timestamp: sample.updatedAt,
+          })),
+          initial: { seq: 1, text: '首条消息', type: 'user_message', timestamp: sample.updatedAt },
         };
       }
       assert.equal(contract.name, 'sessions.list');
       listCalls.push(input);
+      if (input.query) return { items: [] };
       return {
         items:
           input.scope === 'workspace'
@@ -421,7 +440,14 @@ test('compact browser groups rows, filters by directory, previews on demand and 
     assert.deepEqual(previewCalls, [{ agentId: 's-1' }]);
     assert.ok(strings().includes('暂时无法加载该会话预览'));
     await press('重试');
-    assert.ok(strings().includes('首条消息'));
+    assert.equal(strings().filter((s) => s === '首条消息').length, 1);
+    assert.deepEqual(
+      strings().filter((s) => s.endsWith('条消息')),
+      ['第三条消息', '第二条消息', '首条消息'],
+    );
+    assert.ok(strings().includes('最近提问'));
+    await press('返回会话列表');
+    assert.equal(streams.length, 0);
     await press('仅当前目录');
     assert.equal(listCalls.at(-1).scope, 'workspace');
     assert.ok(strings().includes('没有找到匹配的会话'));
@@ -429,6 +455,56 @@ test('compact browser groups rows, filters by directory, previews on demand and 
     assert.ok(!strings().includes('首条消息'));
     await press('含已归档');
     assert.equal(listCalls.at(-1).includeArchived, false);
+
+    const field = () => renderer.root.findByType('TextInput').props;
+    await act(async () => field().onChangeText('关键词'));
+    await act(async () => new Promise((r) => setTimeout(r, 240)));
+    await flush();
+    assert.equal(streams.length, 1);
+    const search = streams[0];
+    assert.equal(search.input.deep, false);
+    assert.equal(search.input.query, '关键词');
+    assert.equal(search.input.includeArchived, false);
+    assert.equal(search.input.workspaceId, 'ws-1');
+    const hit = {
+      ...sample,
+      match: {
+        seq: 7,
+        type: 'assistant_message',
+        text: '远处的关键词',
+        timestamp: sample.updatedAt,
+      },
+    };
+    await act(async () =>
+      search.onEvent({ items: [hit], scanned: 12, total: 24, failed: 0, more: true, done: true }),
+    );
+    assert.ok(search.released);
+    assert.ok(button('预览 移动端布局检查会话'));
+    assert.ok(strings().includes('关键词'));
+    await press('搜索全部消息');
+    const deep = streams.at(-1);
+    assert.equal(deep.input.deep, true);
+    await act(async () =>
+      deep.onEvent({ items: [hit], scanned: 3, total: 24, failed: 0, more: false, done: false }),
+    );
+    assert.ok(strings().includes('已搜索 3 / 24 个会话'));
+    assert.equal(
+      renderer.root
+        .findAllByType('Pressable')
+        .filter((n) => n.props.accessibilityLabel.startsWith('预览 ')).length,
+      1,
+    );
+    await press('停止');
+    assert.ok(deep.released);
+    await press('预览 移动端布局检查会话');
+    assert.ok(strings().includes('匹配的消息'));
+    await press('返回会话列表');
+    assert.equal(field().value, '关键词');
+    await press('搜索全部消息');
+    const resumed = streams.at(-1);
+    await press('清空搜索');
+    assert.ok(resumed.released);
+    assert.ok(!strings().includes('关键词'));
   } finally {
     if (renderer) {
       await act(async () => {
