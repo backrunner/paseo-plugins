@@ -11,7 +11,7 @@ import type { Notifier } from './usage';
 async function fixture(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'evo-launch-'));
   let now = 1000;
-  let outcome: 'normal' | 'lost' | 'workspace' = 'normal';
+  let outcome: 'normal' | 'lost' | 'workspace' | 'permission' = 'normal';
   let visible = true;
   const starts: Launch[] = [];
   const notifications: Parameters<Notifier['notify']>[0][] = [];
@@ -34,6 +34,7 @@ async function fixture(t: TestContext) {
     async createScheduledAgent(launch, allowed) {
       assert.ok(allowed());
       if (outcome === 'workspace') throw new LaunchNotStarted('workspace');
+      if (outcome === 'permission') throw new LaunchNotStarted('permission');
       starts.push(launch);
       if (outcome === 'lost') throw new Error('Reply lost after creation');
     },
@@ -88,6 +89,9 @@ async function fixture(t: TestContext) {
     },
     loseReply: () => {
       outcome = 'lost';
+    },
+    denyCreation: () => {
+      outcome = 'permission';
     },
     removeWorkspace: () => {
       outcome = 'workspace';
@@ -272,6 +276,66 @@ test('unconfirmed starts retain the recovery limit across reloads and still reco
   f.setVisible(true);
   await f.queue.tick();
   assert.equal(f.store.state.launches[0].status, 'started');
+});
+
+test('a denied creation is actionable and does not consume connection retries', async (t) => {
+  const f = await fixture(t);
+  await f.queue.submit(f.input);
+  f.denyCreation();
+  f.advance(f.input.at);
+  await f.queue.tick();
+  await f.restart();
+  f.advance(f.input.at + 120_000);
+  await f.queue.tick();
+  const launch = f.store.state.launches[0];
+  assert.equal(launch.problem, 'permission');
+  assert.equal(launch.status, 'paused');
+  assert.equal(launch.recoveryAttempts, undefined);
+  assert.equal(f.notifications.length, 1);
+  assert.equal(f.starts.length, 0);
+  await f.queue.edit({ id: launch.id, revision: launch.revision, action: 'cancel' });
+  assert.equal(f.store.state.launches[0].status, 'canceled');
+});
+
+test('a manual retry reconciles first, preserves the original request and grants one attempt', async (t) => {
+  const f = await fixture(t);
+  await f.queue.submit(f.input);
+  const original = f.store.state.launches[0];
+  await f.store.change(({ launches }) => {
+    Object.assign(launches[0], {
+      status: 'unknown',
+      problem: 'unconfirmed',
+      recoveryAttempts: 3,
+      revision: 11,
+    });
+  });
+  f.advance(f.input.at + 60_000);
+  await f.restart();
+  await f.queue.tick();
+  assert.equal(f.starts.length, 0);
+  const retry = { id: original.id, revision: 11, action: 'retry' as const };
+  const results = await Promise.allSettled([f.queue.edit(retry), f.queue.edit(retry)]);
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+  f.loseReply();
+  f.setVisible(false);
+  await f.queue.tick();
+  await f.restart();
+  await f.queue.tick();
+  f.advance(f.input.at + 180_000);
+  await f.queue.tick();
+  assert.equal(f.starts.length, 1);
+  assert.deepEqual(f.starts[0], {
+    ...original,
+    status: 'starting',
+    revision: 13,
+    recoveryAttempts: 3,
+  });
+  assert.equal(f.store.state.launches[0].status, 'unknown');
+  f.setVisible(true);
+  const result = await f.queue.edit({ ...retry, revision: f.store.state.launches[0].revision });
+  assert.equal(result.launch.status, 'started');
+  await f.queue.tick();
+  assert.equal(f.starts.length, 1);
 });
 
 test('a launch with a lost receipt allows stopping retries but never changes the original prompt', async (t) => {

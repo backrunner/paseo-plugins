@@ -26,6 +26,7 @@ function classifyBindingError(cause: unknown): StartupFailure {
   }
   if (
     message === 'Only the selected local daemon is supported' ||
+    message === 'Unsafe local owner endpoint' ||
     message === 'Unsafe local credential file'
   ) {
     return { fatal: true, code: 'unsafe-home', message };

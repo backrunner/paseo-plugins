@@ -115,7 +115,7 @@ export const Launch = LaunchDetails.extend({
   workspaceName: z.string(),
   revision: z.number().int().nonnegative(),
   status: LaunchStatus,
-  problem: z.enum(['workspace', 'connection', 'unconfirmed']).nullable(),
+  problem: z.enum(['workspace', 'connection', 'unconfirmed', 'permission']).nullable(),
   receipt: z.string(),
   recoveryAttempts,
 });
@@ -145,6 +145,11 @@ export type State = z.infer<typeof State>;
 export type Job = z.infer<typeof Job>;
 export type Launch = z.infer<typeof Launch>;
 export type LaunchSummary = z.infer<typeof LaunchSummary>;
+export const launchRetriesStopped = (
+  launch: Pick<Launch, 'status' | 'problem' | 'recoveryAttempts'>,
+) =>
+  launch.status === 'unknown' &&
+  (launch.problem === 'permission' || (launch.recoveryAttempts ?? 0) >= MAX_RECOVERY_ATTEMPTS);
 export type Policy = z.infer<typeof Policy>;
 export type Trigger = z.infer<typeof Trigger>;
 export const freshState = (): State => ({

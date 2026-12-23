@@ -31,6 +31,7 @@ import {
   LaunchConfig,
   LaunchInput,
   LaunchNewWorkspace,
+  launchRetriesStopped,
   type Launch,
   type LaunchBaseRef,
   type LaunchSummary,
@@ -963,6 +964,10 @@ function LaunchCard({
         const result = await onChange(action);
         if (action === 'check' && result.status === 'unknown')
           setError(c('仍无法确认首条消息已发送', 'The first message could not be confirmed'));
+        else if (action === 'retry' && result.status === 'scheduled')
+          toast.show(c('已安排用原消息重试一次', 'Scheduled one retry with the original message'), {
+            variant: 'info',
+          });
         else if (action === 'cancel')
           toast.show(
             launch.recoveryAttempts
@@ -973,7 +978,7 @@ function LaunchCard({
               : c('已撤回定时新对话', 'Schedule withdrawn'),
             { variant: 'info' },
           );
-        else if (action === 'check' && result.status === 'started')
+        else if ((action === 'check' || action === 'retry') && result.status === 'started')
           toast.show(c('已确认会话已启动', 'Conversation confirmed started'), {
             variant: 'success',
           });
@@ -986,12 +991,13 @@ function LaunchCard({
     }
   }
 
+  const stopped = launchRetriesStopped(launch);
   const labels = {
     scheduled: c('已安排', 'Scheduled'),
     paused: c('待重新安排', 'Awaiting rescheduling'),
     starting: c('正在启动', 'Starting'),
     started: c('已启动', 'Started'),
-    unknown: c('确认中', 'Confirming'),
+    unknown: stopped ? c('待处理', 'Needs attention') : c('确认中', 'Confirming'),
     canceled: launch.recoveryAttempts
       ? c('已停止重试', 'Retries stopped')
       : c('已撤回', 'Withdrawn'),
@@ -1009,7 +1015,16 @@ function LaunchCard({
     ? {
         workspace: c('目标工作区或项目不可用', 'Target workspace or project unavailable'),
         connection: c('等待主机重连', 'Waiting to reconnect'),
-        unconfirmed: c('等待确认启动结果', 'Confirming start'),
+        permission: c(
+          '主机拒绝了创建请求，请检查工作区权限',
+          'Creation denied. Check workspace permissions.',
+        ),
+        unconfirmed: stopped
+          ? c(
+              '自动重试已停止，仍在核对首条消息。',
+              'Automatic retries stopped. Still checking for the first message.',
+            )
+          : c('等待确认启动结果', 'Confirming start'),
       }[launch.problem]
     : null;
   const problemColor =
@@ -1118,6 +1133,24 @@ function LaunchCard({
             label={c('核对结果', 'Check result')}
             onPress={() => void change('check')}
           />
+        ) : null}
+        {stopped && launch.serverId === appearance.host.id ? (
+          <>
+            <QueueAction
+              {...actionProps}
+              icon="RotateCw"
+              title={c('核对并重试一次', 'Check and retry once')}
+              label={c('核对并重试一次', 'Check and retry once')}
+              onPress={() => void change('retry')}
+            />
+            <QueueAction
+              {...actionProps}
+              icon="X"
+              title={c('停止核对', 'Stop checking')}
+              label={c('停止核对', 'Stop checking')}
+              onPress={() => void change('cancel')}
+            />
+          </>
         ) : null}
         {launch.status === 'started' && onOpen ? (
           <QueueAction

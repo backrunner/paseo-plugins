@@ -1,7 +1,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import type { launchEdit } from '../shared/contracts';
-import { MAX_RECOVERY_ATTEMPTS, type Launch, type LaunchInput } from '../shared/model';
+import {
+  launchRetriesStopped,
+  MAX_RECOVERY_ATTEMPTS,
+  type Launch,
+  type LaunchInput,
+} from '../shared/model';
 import type { Store } from './store';
 import { SubmissionRejected } from './rejection';
 import type { Notifier } from './usage';
@@ -17,7 +22,7 @@ function newWorkspaceId() {
 }
 
 export class LaunchNotStarted extends Error {
-  constructor(readonly problem: Extract<Problem, 'workspace' | 'connection'>) {
+  constructor(readonly problem: Exclude<Problem, 'unconfirmed'>) {
     super(problem);
   }
 }
@@ -166,7 +171,7 @@ export class LaunchQueue {
     this.requireOpen();
     const current = this.store.state.launches.find((launch) => launch.id === input.id);
     const confirmed =
-      input.action === 'check' &&
+      (input.action === 'check' || input.action === 'retry') &&
       current?.status === 'unknown' &&
       current.revision === input.revision &&
       (await this.bridge.confirmScheduledAgent(current));
@@ -175,15 +180,30 @@ export class LaunchQueue {
       const launch = launches.find((candidate) => candidate.id === input.id);
       if (!launch || launch.revision !== input.revision)
         throw new Error('The scheduled conversation changed. Refresh and try again.');
-      if (input.action === 'check' && launch.status === 'unknown') {
+      if ((input.action === 'check' || input.action === 'retry') && launch.status === 'unknown') {
         if (confirmed) {
           launch.status = 'started';
           launch.problem = null;
           launch.revision++;
+        } else if (input.action === 'retry') {
+          if (!launchRetriesStopped(launch) || launch.serverId !== this.bridge.serverId)
+            throw new Error('This scheduled conversation cannot be retried');
+          // Preserve every creation ID and the original prompt. A manual retry grants
+          // one submission, never a new automatic retry budget.
+          launch.status = 'scheduled';
+          launch.problem = null;
+          launch.recoveryAttempts = MAX_RECOVERY_ATTEMPTS;
+          launch.revision++;
+          this.nextCheckAt.delete(launch.id);
+          this.notifiedUnknown.delete(launch.id);
         }
         return { launch };
       }
-      if (launch.status !== 'scheduled' && launch.status !== 'paused')
+      if (
+        launch.status !== 'scheduled' &&
+        launch.status !== 'paused' &&
+        !(input.action === 'cancel' && launchRetriesStopped(launch))
+      )
         throw new Error('This scheduled conversation can no longer be changed');
       switch (input.action) {
         case 'cancel':
@@ -238,6 +258,13 @@ export class LaunchQueue {
       return;
     }
     if (this.stopped || this.store.fault) return;
+    // A manual check, retry, or dismissal can finish while the reader is in flight.
+    if (
+      !this.store.state.launches.some(
+        (job) => job.id === unknown.id && job.revision === unknown.revision,
+      )
+    )
+      return;
     if (confirmed) {
       let markedStarted = false;
       await this.store.change(({ launches }) => {
@@ -262,7 +289,7 @@ export class LaunchQueue {
       return;
     }
     const attempts = (unknown.recoveryAttempts ?? 0) + 1;
-    if (attempts <= MAX_RECOVERY_ATTEMPTS) {
+    if (!launchRetriesStopped(unknown)) {
       await this.store.change(({ launches }) => {
         const saved = launches.find((job) => job.id === unknown.id);
         if (!saved || saved.status !== 'unknown' || saved.revision !== unknown.revision) return;
@@ -328,7 +355,12 @@ export class LaunchQueue {
       this.nextCheckAt.delete(launch.id);
       this.notifiedUnknown.delete(launch.id);
     } catch (error) {
-      if (error instanceof LaunchNotStarted) {
+      if (error instanceof LaunchNotStarted && error.problem === 'permission') {
+        // An earlier attempt may still have succeeded. Keep checking its receipt.
+        status = launch.recoveryAttempts ? 'unknown' : 'paused';
+        problem = 'permission';
+        this.nextCheckAt.set(launch.id, this.now() + 60_000);
+      } else if (error instanceof LaunchNotStarted) {
         status = 'scheduled';
         problem = error.problem;
         this.nextCheckAt.set(
@@ -357,6 +389,15 @@ export class LaunchQueue {
         key: `evo-launch-started:${launch.id}`,
         open: { type: 'agent', agentId: launch.agentId },
         data: { launchId: launch.id, agentId: launch.agentId },
+      });
+    } else if (problem === 'permission') {
+      this.notifiedUnknown.add(launch.id);
+      this.notifier?.notify({
+        title: `Scheduled start needs attention · ${launch.workspaceName}`,
+        body: 'The host denied permission to create the scheduled conversation.',
+        key: `evo-launch-problem:${launch.id}`,
+        open: { type: 'screen', screenId: 'launches' },
+        data: { launchId: launch.id, problem },
       });
     } else if (problem === 'workspace' && prevProblem !== problem) {
       this.notifier?.notify({

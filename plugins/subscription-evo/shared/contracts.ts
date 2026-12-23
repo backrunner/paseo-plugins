@@ -97,7 +97,7 @@ export const launchEdit = defineRpc({
   input: z.object({
     id,
     revision: z.number().int().nonnegative(),
-    action: z.enum(['cancel', 'update', 'check']),
+    action: z.enum(['cancel', 'update', 'check', 'retry']),
     details: LaunchDetails.optional(),
   }),
   output: z.object({ launch: Launch }),

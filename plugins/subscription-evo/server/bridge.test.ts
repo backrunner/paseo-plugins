@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm, chmod, symlink, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import type { createHostClient } from '@getpaseo/client/node';
-import type { DaemonClient } from '@getpaseo/client/internal/daemon-client';
+import { DaemonRpcError, type DaemonClient } from '@getpaseo/client/internal/daemon-client';
 import type { UsageReportEntry } from '@getpaseo/protocol/messages';
 import { assertPluginCompatibility } from '@getpaseo/protocol/plugin-requirements';
 import { Launch as LaunchSchema, type Launch } from '../shared/model';
+import { LaunchNotStarted } from './launches';
 import {
   idle,
   inspectBinding,
@@ -19,7 +21,7 @@ import {
 } from './bridge';
 
 async function temporaryHome(t: { after(fn: () => Promise<void>): void }) {
-  const home = await mkdtemp(join(tmpdir(), 'evo-adapter-simulation-'));
+  const home = await mkdtemp(join(tmpdir(), 'evo-'));
   await writeFile(join(home, 'paseo.pid'), JSON.stringify({ pid: 123, listen: '127.0.0.1:42424' }));
   await writeFile(join(home, 'local-credential'), 'a'.repeat(43), { mode: 0o600 });
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -81,7 +83,9 @@ function clientFactory() {
     clients.push({ endpoint, options });
     return {
       connect: async () => {
-        assert.equal(options.localCredential?.(), 'a'.repeat(43));
+        if (String(endpoint).startsWith('unix://'))
+          assert.equal(options.localCredential, undefined);
+        else assert.equal(options.localCredential?.(), 'a'.repeat(43));
       },
       close: async () => {
         closes++;
@@ -180,6 +184,42 @@ test('startup waits for the supervisor and reuses one verified read-only connect
   await bridge.close();
   assert.equal(mock.closes(), 1);
 });
+
+test(
+  'a private owner socket works without the legacy credential and refuses unsafe endpoints',
+  {
+    skip: process.platform === 'win32',
+  },
+  async (t) => {
+    const home = await temporaryHome(t);
+    const socket = join(home, 'owner-0123456789abcdef.sock');
+    const server = createServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socket, resolve);
+    });
+    t.after(() => server.close());
+    await chmod(socket, 0o600);
+    const publish = (ownerEndpoint: string) =>
+      writeFile(
+        join(home, 'paseo.pid'),
+        JSON.stringify({ listen: '127.0.0.1:42424', serverId: 'simulation', ownerEndpoint }),
+      );
+    const mock = clientFactory();
+    await publish(socket);
+    await rm(join(home, 'local-credential'));
+    const bridge = await LocalBridge.open(home, 'simulation', mock.factory);
+    await bridge.close();
+    assert.equal(mock.clients[0].endpoint, 'unix://' + socket);
+    await chmod(socket, 0o666);
+    await assert.rejects(inspectLocal(home), /Unsafe local owner/);
+    await chmod(socket, 0o600);
+    await chmod(home, 0o755);
+    await assert.rejects(inspectLocal(home), /Unsafe local owner/);
+    await publish('ws://example.com');
+    await assert.rejects(inspectLocal(home), /Unsafe local owner/);
+  },
+);
 
 test('startup rejects a mismatched saved binding or handshake before accessing the queue', async (t) => {
   const home = await temporaryHome(t);
@@ -346,6 +386,11 @@ test('scheduled creation preserves default and explicit models, workspace and st
       { ...launch, config: { ...launch.config, model } },
       () => true,
     );
+    assert.deepEqual(mock.clients.at(-1)?.options.sessionPermissions, [
+      'daemon.read',
+      'workspace.read',
+      'workspace.write',
+    ]);
     assert.deepEqual(mock.created.at(-1), {
       workspaceId: launch.workspaceId,
       agentId: launch.agentId,
@@ -498,6 +543,43 @@ test('scheduled new-workspace creation supports local, worktree branch-off, and 
   });
   assert.equal('metadata' in (mock.createdWorkspaces.at(-1) ?? {}), false);
   assert.equal('metadata' in (mock.createdWorkspaces.at(-1)?.agent ?? {}), false);
+  assert.equal(mock.clients.length, 4);
+  for (const client of mock.clients.slice(1)) {
+    assert.deepEqual(client.options.sessionPermissions, [
+      'daemon.read',
+      'workspace.read',
+      'workspace.write',
+      'workspace.manage',
+    ]);
+  }
+  const denied = new LocalBridge(home, 'simulation', (endpoint, options) => {
+    const client = mock.factory(endpoint, options);
+    client.createWorkspace = async () => {
+      throw new DaemonRpcError({
+        requestId: 'wc',
+        requestType: 'workspace.create.request',
+        error: 'Session is not authorized for workspace.create.request',
+        code: 'access_denied',
+      });
+    };
+    return client;
+  });
+  t.after(() => denied.close());
+  await assert.rejects(
+    denied.createScheduledAgent(
+      LaunchSchema.parse({
+        ...baseLaunch,
+        newWorkspace: {
+          projectId: 'proj-1',
+          projectName: 'Paseo Plugins',
+          rootPath: baseLaunch.directory,
+          isolation: 'local',
+        },
+      }),
+      () => true,
+    ),
+    (error) => error instanceof LaunchNotStarted && error.problem === 'permission',
+  );
 });
 
 test('adapter normalizes quota, verifies history and uses an isolated writer with a stable message ID', async (t) => {

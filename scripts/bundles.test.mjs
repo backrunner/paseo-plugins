@@ -203,10 +203,17 @@ async function clientFixture({
     if (contract.name === 'launch.edit') {
       mutations.push(input);
       const item = launches.find((l) => l.id === input.id);
-      if (!item || item.revision !== input.revision || item.status !== 'scheduled')
+      if (
+        !item ||
+        item.revision !== input.revision ||
+        !['scheduled', 'unknown'].includes(item.status)
+      )
         throw new Error('The scheduled conversation changed');
       if (input.action === 'cancel') {
         item.status = 'canceled';
+      } else if (input.action === 'retry' && item.status === 'unknown') {
+        item.status = 'scheduled';
+        item.problem = null;
       } else if (input.action === 'update') {
         item.text = input.details.text;
         item.preview = input.details.text;
@@ -2297,6 +2304,47 @@ test('a launch awaiting receipt recovery offers stopping retries and keeps the s
     assert.equal(f.launches[0].status, 'canceled');
   } finally {
     await f.dispose();
+  }
+});
+
+test('exhausted launch cards expose a single retry without changing the prompt or IDs', async () => {
+  const launch = {
+    id: 'stuck',
+    requestId: 'req',
+    serverId: 'h',
+    agentId: 'a',
+    workspaceId: 'w',
+    workspaceName: 'Test',
+    text: 'submitted',
+    preview: 'submitted',
+    at: Date.now() - 60000,
+    revision: 11,
+    status: 'unknown',
+    problem: 'unconfirmed',
+    recoveryAttempts: 3,
+  };
+  for (const compact of [false, true]) {
+    const f = await clientFixture({
+      surface: 'launch-screen',
+      compact,
+      dark: compact,
+      launches: [launch],
+    });
+    try {
+      assert.ok(buttons(f).includes('Check result'));
+      assert.ok(!buttons(f).includes('Check and retry once'), 'no retry on a different host');
+      await f.reopen('launch-screen', 'h');
+      assert.ok(buttons(f).includes('Stop checking'));
+      assert.ok(!buttons(f).includes('Edit'));
+      await f.press('Check and retry once');
+      assert.deepEqual(JSON.parse(JSON.stringify(f.mutations)), [
+        { id: 'stuck', revision: 11, action: 'retry' },
+      ]);
+      assert.ok(!buttons(f).includes('Check and retry once'));
+      assert.ok(!buttons(f).includes('Edit'));
+    } finally {
+      await f.dispose();
+    }
   }
 });
 

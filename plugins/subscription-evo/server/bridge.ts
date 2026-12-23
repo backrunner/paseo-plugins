@@ -1,9 +1,9 @@
 import { createHostClient } from '@getpaseo/client/node';
-import type { DaemonClient } from '@getpaseo/client/internal/daemon-client';
+import { DaemonRpcError, type DaemonClient } from '@getpaseo/client/internal/daemon-client';
 import { readFileSync } from 'node:fs';
 import { lstat, realpath, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { resolve, join } from 'node:path';
+import { basename, dirname, isAbsolute, resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AgentSnapshotPayload, UsageReportEntry } from '@getpaseo/protocol/messages';
 import {
@@ -76,17 +76,44 @@ export class SendRejected extends Error {}
 export const connectionRetryDelay = (attempt: number) =>
   Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4));
 
+// Paseo 0.22 publishes a private owner socket instead of a loopback credential.
+// Never forward a leftover credential from an earlier daemon to this endpoint.
+async function ownerAddress(path: string) {
+  const unsafe = new Error('Unsafe local owner endpoint');
+  if (typeof path !== 'string') throw unsafe;
+  if (process.platform === 'win32') {
+    if (!/^\\\\\.\\pipe\\paseo-owner-[0-9a-f]{32}$/.test(path)) throw unsafe;
+    return 'pipe://' + path;
+  }
+  if (!isAbsolute(path) || !/^owner-[0-9a-f]{16}\.sock$/.test(basename(path))) throw unsafe;
+  const [parent, socket] = await Promise.all([lstat(dirname(path)), lstat(path)]);
+  const uid = process.getuid?.();
+  if (
+    !parent.isDirectory() ||
+    parent.uid !== uid ||
+    (parent.mode & 0o077) !== 0 ||
+    !socket.isSocket() ||
+    socket.uid !== uid ||
+    (socket.mode & 0o077) !== 0
+  )
+    throw unsafe;
+  return 'unix://' + path;
+}
+
 export async function inspectLocal(homeInput: string) {
   const home = await realpath(
     resolve(homeInput.replace(/^~(?=\/|$)/, homedir()) || join(homedir(), '.paseo')),
   );
   const lock = JSON.parse(await readFile(join(home, 'paseo.pid'), 'utf8')) as {
     listen?: string | null;
+    ownerEndpoint?: string;
     serverId?: string | null;
   };
   const endpoint = lock.listen;
   // The supervisor publishes the endpoint only after the worker (including plugins) is ready.
   if (endpoint == null) throw new Error('Local daemon is not ready');
+  if (lock.ownerEndpoint !== undefined)
+    return { home, endpoint: await ownerAddress(lock.ownerEndpoint), serverId: lock.serverId };
   if (typeof endpoint !== 'string' || !/^(127\.0\.0\.1|\[::1\]):\d+$/.test(endpoint))
     throw new Error('Only the selected local daemon is supported');
   const info = await lstat(join(home, 'local-credential'));
@@ -99,28 +126,36 @@ export async function inspectLocal(homeInput: string) {
   return { home, endpoint, serverId: lock.serverId };
 }
 type ClientFactory = typeof createHostClient;
+const permissionsByUse = {
+  read: ['daemon.read', 'workspace.read'],
+  write: ['daemon.read', 'workspace.read', 'workspace.write'],
+  createWorkspace: ['daemon.read', 'workspace.read', 'workspace.write', 'workspace.manage'],
+} as const;
 async function connect(
   home: string,
   endpoint: string,
   expectedId: string | null,
-  write: boolean,
+  use: keyof typeof permissionsByUse,
   factory: ClientFactory,
 ) {
-  const permissions = write
-    ? (['daemon.read', 'workspace.read', 'workspace.write'] as const)
-    : (['daemon.read', 'workspace.read'] as const);
+  const permissions = permissionsByUse[use];
+  const ipc = endpoint.startsWith('unix://') || endpoint.startsWith('pipe://');
   const client = factory(endpoint, {
     clientId: `subscription-evo-${randomUUID()}`,
     clientType: 'cli',
     appVersion: '0.21.1', // Version of the bundled client, independent of the host release.
     sessionPermissions: [...permissions],
-    localCredential: () => {
-      const lock = JSON.parse(readFileSync(join(home, 'paseo.pid'), 'utf8')) as { listen?: string };
-      if (lock.listen !== endpoint) throw new Error('Local daemon endpoint changed');
-      const token = readFileSync(join(home, 'local-credential'), 'utf8').trim();
-      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('Invalid local credential');
-      return token;
-    },
+    localCredential: ipc
+      ? undefined
+      : () => {
+          const lock = JSON.parse(readFileSync(join(home, 'paseo.pid'), 'utf8')) as {
+            listen?: string;
+          };
+          if (lock.listen !== endpoint) throw new Error('Local daemon endpoint changed');
+          const token = readFileSync(join(home, 'local-credential'), 'utf8').trim();
+          if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('Invalid local credential');
+          return token;
+        },
     connectTimeoutMs: 5000,
     // A new supervisor endpoint or grant requires a fresh identity and permission check.
     reconnect: { enabled: false },
@@ -148,7 +183,13 @@ async function connect(
 }
 export async function inspectBinding(homeInput: string, factory: ClientFactory = createHostClient) {
   const local = await inspectLocal(homeInput);
-  const { client, serverId } = await connect(local.home, local.endpoint, null, false, factory);
+  const { client, serverId } = await connect(
+    local.home,
+    local.endpoint,
+    local.serverId ?? null,
+    'read',
+    factory,
+  );
   await client.close();
   return { home: local.home, serverId };
 }
@@ -187,7 +228,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
       throw new Error('Local daemon identity is not ready');
     if (local.serverId && local.serverId !== serverId) throw new Error('Wrong daemon');
     const bridge = new LocalBridge(local.home, serverId, factory);
-    const { client } = await connect(local.home, local.endpoint, serverId, false, factory);
+    const { client } = await connect(local.home, local.endpoint, serverId, 'read', factory);
     bridge.reader = client;
     return bridge;
   }
@@ -217,7 +258,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
       local.home,
       local.endpoint,
       this.serverId,
-      false,
+      'read',
       this.factory,
     );
     if (this.stopped) {
@@ -288,9 +329,11 @@ export class LocalBridge implements Bridge, LaunchBridge {
   }
   async createScheduledAgent(launch: Launch, allowed: () => boolean) {
     if (launch.serverId !== this.serverId) throw new LaunchNotStarted('workspace');
-    const client = await this.openWriter().catch(() => {
-      throw new LaunchNotStarted('connection');
-    });
+    const client = await this.openWriter(launch.newWorkspace ? 'createWorkspace' : 'write').catch(
+      () => {
+        throw new LaunchNotStarted('connection');
+      },
+    );
     try {
       const features = client.getLastServerInfoMessage()?.features;
       // The SDK's legacy creation path can drop the idempotency key for an initial prompt.
@@ -406,15 +449,25 @@ export class LocalBridge implements Bridge, LaunchBridge {
         },
       });
       if (agent.id !== launch.agentId) throw new Error('Unexpected scheduled agent identity');
+    } catch (error) {
+      // Only a refusal of the create RPC itself proves that this attempt did not start.
+      if (
+        error instanceof DaemonRpcError &&
+        (error.code === 'access_denied' || error.code === 'permission_denied') &&
+        error.requestType ===
+          (launch.newWorkspace ? 'workspace.create.request' : 'agent.create.request')
+      )
+        throw new LaunchNotStarted('permission');
+      throw error;
     } finally {
       this.writers.delete(client);
       await client.close().catch(() => {});
     }
   }
-  private async openWriter() {
+  private async openWriter(use: 'write' | 'createWorkspace') {
     if (this.stopped) throw new Error('Connection stopped');
     const local = await inspectLocal(this.home);
-    const { client } = await connect(local.home, local.endpoint, this.serverId, true, this.factory);
+    const { client } = await connect(local.home, local.endpoint, this.serverId, use, this.factory);
     if (this.stopped) {
       await client.close();
       throw new Error('Connection stopped');
@@ -613,7 +666,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
     allowed: () => boolean,
     mode: DeliveryMode = 'idle',
   ) {
-    const client = await this.openWriter().catch((cause) => {
+    const client = await this.openWriter('write').catch((cause) => {
       throw new SendNotStarted('Writer unavailable', { cause });
     });
     try {
