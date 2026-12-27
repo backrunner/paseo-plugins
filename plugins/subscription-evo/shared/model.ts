@@ -118,6 +118,10 @@ export const Launch = LaunchDetails.extend({
   problem: z.enum(['workspace', 'connection', 'unconfirmed', 'permission']).nullable(),
   receipt: z.string(),
   recoveryAttempts,
+  originalAt: z.number().int().nonnegative().optional(),
+  startedAt: z.number().int().nonnegative().optional(),
+  canceledAt: z.number().int().nonnegative().optional(),
+  archivedAt: z.number().int().nonnegative().nullable().optional(),
 });
 export const LaunchSummary = Launch.pick({
   id: true,
@@ -128,16 +132,23 @@ export const LaunchSummary = Launch.pick({
   workspaceName: true,
   newWorkspace: true,
   at: true,
+  startedAt: true,
+  canceledAt: true,
+  archivedAt: true,
   revision: true,
   status: true,
   problem: true,
   recoveryAttempts: true,
-}).extend({ preview: z.string() });
+}).extend({
+  preview: z.string(),
+  sessionArchived: z.boolean().optional(),
+});
 export const State = z.object({
   version: z.literal(1),
   revision: z.number().int().nonnegative(),
   jobs: z.array(Job).max(500),
   launches: z.array(Launch).max(500).default([]),
+  retiredLaunchRequests: z.record(z.string(), z.number().int().nonnegative()).optional(),
   policies: z.record(z.string(), Policy),
   events: z.array(z.string()).max(300),
 });

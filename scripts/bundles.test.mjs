@@ -180,6 +180,7 @@ async function clientFixture({
         connected,
         ...(currentConnectionStatus ? { connectionStatus: currentConnectionStatus } : {}),
         error: null,
+        now: Date.now(),
       };
     }
     if (contract.name === 'launch.read')
@@ -203,11 +204,23 @@ async function clientFixture({
     if (contract.name === 'launch.edit') {
       mutations.push(input);
       const item = launches.find((l) => l.id === input.id);
-      if (
-        !item ||
-        item.revision !== input.revision ||
-        !['scheduled', 'unknown'].includes(item.status)
-      )
+      if (!item || item.revision !== input.revision)
+        throw new Error('The scheduled conversation changed');
+      if (['archive', 'unarchive', 'delete'].includes(input.action)) {
+        if (!['started', 'canceled'].includes(item.status))
+          throw new Error(
+            'Only completed or withdrawn scheduled conversations can be archived or deleted',
+          );
+        if (input.action === 'delete') {
+          const idx = launches.indexOf(item);
+          if (idx >= 0) launches.splice(idx, 1);
+          return { launch: structuredClone(item), deleted: true };
+        }
+        item.archivedAt = input.action === 'archive' ? Date.now() : null;
+        item.revision++;
+        return { launch: structuredClone(item) };
+      }
+      if (!['scheduled', 'unknown'].includes(item.status))
         throw new Error('The scheduled conversation changed');
       if (input.action === 'cancel') {
         item.status = 'canceled';
@@ -221,6 +234,35 @@ async function clientFixture({
       } else throw new Error(`Unexpected launch action: ${input.action}`);
       item.revision++;
       return { launch: structuredClone(item) };
+    }
+    if (contract.name === 'launch.history') {
+      mutations.push(input);
+      const revisions = new Map(input.targets.map(({ id, revision }) => [id, revision]));
+      let affected = 0;
+      if (input.action === 'delete') {
+        for (let i = launches.length - 1; i >= 0; i--) {
+          if (
+            revisions.get(launches[i].id) === launches[i].revision &&
+            ['started', 'canceled'].includes(launches[i].status)
+          ) {
+            launches.splice(i, 1);
+            affected++;
+          }
+        }
+      } else {
+        for (const item of launches) {
+          if (
+            revisions.get(item.id) === item.revision &&
+            ['started', 'canceled'].includes(item.status) &&
+            !item.archivedAt
+          ) {
+            item.archivedAt = Date.now();
+            item.revision++;
+            affected++;
+          }
+        }
+      }
+      return { affected };
     }
     if (contract.name === 'policy.save') {
       policyRequests.push(structuredClone(input));
@@ -506,6 +548,10 @@ async function clientFixture({
       'Action',
     ].map((name) => [name, primitive(name)]),
   );
+  // The host exports a forwardRef component, which is an object at runtime.
+  ui.ScrollView = React.forwardRef((props, ref) =>
+    React.createElement('ScrollView', { ...props, ref }, props.children),
+  );
   ui.SettingsSection = (props) =>
     React.createElement('SettingsSection', props, props.trailing, props.children);
   ui.Modal = Object.assign(
@@ -739,6 +785,12 @@ async function clientFixture({
         observer.snapshot({ entries: conversations.map((agent) => ({ agent })) });
         await queryClient.invalidateQueries({ queryKey: ['evo-queue'] });
         await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    },
+    refreshLaunches: async () => {
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['evo-launches'] });
+        await new Promise((resolve) => setTimeout(resolve, 0));
       });
     },
     slash,
@@ -2601,6 +2653,290 @@ test('incomplete cache data shows known counts and partial estimates without a f
     assert.match(usageTexts(f), /Cache writes\nAt least 10/);
     await f.setLocale('zh-CN');
     assert.match(usageTexts(f), /缺少部分缓存写入量/);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('compact mobile queue and launch editors pin Save outside ScrollView and bound multiline height', async () => {
+  const longMessage = Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 行待发送队列消息`).join(
+    '\n',
+  );
+  const f = await clientFixture({
+    compact: true,
+    dark: true,
+    locale: 'zh-CN',
+    launches: [
+      {
+        id: 'launch-compact-1',
+        requestId: 'req-compact-1',
+        serverId: 'h',
+        agentId: 'a',
+        workspaceId: 'workspace',
+        workspaceName: 'Paseo Plugins',
+        text: longMessage,
+        preview: longMessage,
+        at: Date.now() + 3_600_000,
+        revision: 0,
+        status: 'scheduled',
+        problem: null,
+      },
+    ],
+  });
+  try {
+    const msgInput = () =>
+      f.renderer.root
+        .findAllByType('TextInput')
+        .find((n) => n.props.accessibilityLabel === '消息内容');
+    await act(async () => msgInput().props.onChangeText(longMessage));
+    await f.press('安排发送');
+
+    await f.press('编辑');
+    assert.equal(msgInput().props.value, longMessage);
+    assert.ok(
+      (msgInput().props.style?.maxHeight ?? Infinity) <= 120,
+      'Compact message editor bounds multiline TextInput height',
+    );
+
+    const checkPinnedEditFooter = (surfaceLabel) => {
+      const scrollViews = f.renderer.root.findAllByType('ScrollView');
+      assert.equal(scrollViews.length, 1, `${surfaceLabel} renders a single vertical ScrollView`);
+      const insideScrollLabels = scrollViews[0]
+        .findAllByType('Pressable')
+        .map((n) => n.props.accessibilityLabel);
+      assert.ok(
+        !insideScrollLabels.includes('保存修改'),
+        `${surfaceLabel} pins Save changes outside ScrollView`,
+      );
+      assert.ok(
+        !insideScrollLabels.includes('放弃编辑'),
+        `${surfaceLabel} pins Discard edit outside ScrollView`,
+      );
+      const saveBtn = f.renderer.root
+        .findAllByType('Pressable')
+        .find((n) => n.props.accessibilityLabel === '保存修改');
+      const discardBtn = f.renderer.root
+        .findAllByType('Pressable')
+        .find((n) => n.props.accessibilityLabel === '放弃编辑');
+      assert.ok(saveBtn && discardBtn, `${surfaceLabel} renders both Save and Discard actions`);
+      const saveStyle = saveBtn.props.style({ pressed: false });
+      assert.equal(
+        saveStyle.flex,
+        1,
+        `${surfaceLabel} Save button grows beside Discard on compact`,
+      );
+      assert.equal(
+        saveStyle.width,
+        undefined,
+        `${surfaceLabel} Save button does not wrap fullWidth`,
+      );
+      for (const text of f.renderer.root.findAllByType('Text')) {
+        assert.ok(text.props.style?.color, `${surfaceLabel} text uses theme color`);
+      }
+    };
+
+    checkPinnedEditFooter('Compact popover');
+
+    const preset10 = f.renderer.root
+      .findAllByType('Pressable')
+      .find((n) => n.props.accessibilityLabel === '10 分钟后');
+    assert.equal(preset10.findByType('Text').props.children, '10分');
+
+    await act(async () =>
+      f.renderer.root
+        .findAllByType('TextInput')
+        .find((n) => n.props.accessibilityLabel === '日期')
+        .props.onChangeText('2000-01-01'),
+    );
+    await f.press('保存修改');
+    const scrollTexts = f.renderer.root
+      .findByType('ScrollView')
+      .findAllByType('Text')
+      .map((n) => n.props.children);
+    assert.ok(
+      !scrollTexts.includes('请选择一年内的未来时间'),
+      'Validation error renders in pinned footer rather than scrolling off-screen',
+    );
+    assert.ok(
+      f.renderer.root
+        .findAllByType('Text')
+        .some((n) => n.props.children === '请选择一年内的未来时间'),
+    );
+
+    await f.reopen('panel');
+    await f.press('继续编辑');
+    checkPinnedEditFooter('Compact panel');
+    await f.press('10 分钟后');
+    await f.press('保存修改');
+    assert.equal(f.state.jobs[0].status, 'queued');
+
+    await f.reopen('launch-screen', 'h');
+    await f.press('编辑');
+    const modalContent = f.renderer.root.findByType('ModalContent');
+    assert.equal(modalContent.props.scrollable, false);
+    const modalScroll = modalContent.findByType('ScrollView');
+    assert.ok(
+      !modalScroll
+        .findAllByType('Pressable')
+        .some((n) => n.props.accessibilityLabel === '保存修改'),
+      'Compact launch edit modal pins Save changes outside ScrollView',
+    );
+    await f.press('保存修改');
+    assert.equal(f.launches[0].revision, 1);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test('LaunchScreen hides Paseo-archived sessions, segments recent history by time, folds older items, and archives/deletes history', async () => {
+  const now = Date.now();
+  const todayStart = new Date(now);
+  todayStart.setHours(0, 0, 0, 0);
+  const todayTs = Math.max(todayStart.getTime(), now - 600_000);
+  const yesterdayTs = todayStart.getTime() - 4 * 3_600_000;
+  const threeDaysAgoTs = todayStart.getTime() - 3 * 86_400_000;
+  const twentyDaysAgoTs = todayStart.getTime() - 20 * 86_400_000;
+  const fiftyDaysAgoTs = todayStart.getTime() - 50 * 86_400_000;
+
+  const mkLaunch = (id, overrides) => ({
+    id,
+    requestId: `req-${id}`,
+    serverId: 'h',
+    agentId: `agent-${id}`,
+    workspaceId: 'workspace',
+    workspaceName: `WS-${id}`,
+    text: `Prompt ${id}`,
+    preview: `Prompt ${id}`,
+    at: now,
+    revision: 0,
+    status: 'started',
+    problem: null,
+    ...overrides,
+  });
+
+  const f = await clientFixture({
+    surface: 'launch-screen',
+    locale: 'zh-CN',
+    compact: true,
+    launches: [
+      mkLaunch('upcoming', {
+        status: 'scheduled',
+        at: now + 2 * 3_600_000,
+        preview: '即将执行的任务',
+      }),
+      mkLaunch('today-1', {
+        at: todayTs,
+        startedAt: todayTs,
+        preview: '今天启动的任务',
+      }),
+      mkLaunch('yesterday-1', {
+        at: yesterdayTs,
+        startedAt: yesterdayTs,
+        preview: '昨天启动的任务',
+      }),
+      mkLaunch('week-1', {
+        at: threeDaysAgoTs,
+        startedAt: threeDaysAgoTs,
+        preview: '本周早些启动的任务',
+      }),
+      mkLaunch('old-1', {
+        at: twentyDaysAgoTs,
+        startedAt: twentyDaysAgoTs,
+        preview: '二十天前的旧任务',
+      }),
+      mkLaunch('old-2', {
+        at: fiftyDaysAgoTs,
+        startedAt: fiftyDaysAgoTs,
+        preview: '五十天前的旧任务',
+      }),
+      mkLaunch('paseo-archived', {
+        at: now - 300_000,
+        startedAt: now - 300_000,
+        sessionArchived: true,
+        preview: '已在 Paseo 归档的会话不应出现',
+      }),
+    ],
+  });
+
+  const visibleTexts = () =>
+    f.renderer.root
+      .findAllByType('Text')
+      .map((n) => n.props.children)
+      .filter((v) => typeof v === 'string');
+
+  try {
+    await f.reopen('launch-screen', 'h');
+    for (const text of f.renderer.root.findAllByType('Text')) {
+      assert.ok(text.props.style?.color, 'Every LaunchScreen text uses theme color');
+    }
+
+    const initialTexts = visibleTexts();
+    // 1. Paseo-archived conversations never appear in the list.
+    assert.ok(!initialTexts.includes('已在 Paseo 归档的会话不应出现'));
+
+    // 2. Active & recent 7-day history are segmented by time headers; >7d items stay folded.
+    assert.ok(initialTexts.includes('待启动'));
+    assert.ok(initialTexts.includes('今天'));
+    assert.ok(initialTexts.includes('昨天'));
+    assert.ok(initialTexts.includes('最近 7 天'));
+    assert.ok(initialTexts.includes('即将执行的任务'));
+    assert.ok(initialTexts.includes('今天启动的任务'));
+    assert.ok(initialTexts.includes('昨天启动的任务'));
+    assert.ok(initialTexts.includes('本周早些启动的任务'));
+    assert.ok(
+      !initialTexts.includes('二十天前的旧任务') && !initialTexts.includes('五十天前的旧任务'),
+      'Older items >7 days ago are folded out of the primary list',
+    );
+    assert.ok(initialTexts.includes('更早 (2)'));
+
+    // 3. Archive today's started item -> moves into collapsed 已归档 (1) section.
+    const archiveButtons = () =>
+      f.renderer.root
+        .findAllByType('Pressable')
+        .filter((n) => n.props.accessibilityLabel === '归档');
+    await act(async () => archiveButtons()[0].props.onPress());
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    assert.ok(!visibleTexts().includes('今天启动的任务'));
+    assert.ok(visibleTexts().includes('已归档 (1)'));
+
+    // 4. Expand 已归档 (1) -> verify Unarchive & single-item Delete.
+    await f.press('展开已归档记录');
+    assert.ok(visibleTexts().includes('今天启动的任务'));
+    await f.press('取消归档');
+    assert.ok(visibleTexts().includes('今天启动的任务'));
+    assert.ok(!visibleTexts().includes('已归档 (1)'));
+
+    // Delete today's started item directly.
+    const deleteButtons = () =>
+      f.renderer.root
+        .findAllByType('Pressable')
+        .filter((n) => n.props.accessibilityLabel === '删除');
+    await act(async () => deleteButtons()[0].props.onPress());
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+    assert.ok(!visibleTexts().includes('今天启动的任务'));
+    assert.ok(!f.launches.some((l) => l.id === 'today-1'));
+
+    // 5. Expand 更早 (2) -> items appear grouped by month, then Archive all moves them to 已归档 (2) and batch Clear deletes them.
+    await f.press('展开更早记录');
+    assert.ok(visibleTexts().includes('二十天前的旧任务'));
+    assert.ok(visibleTexts().includes('五十天前的旧任务'));
+    await f.press('全部归档');
+    assert.ok(!visibleTexts().includes('更早 (2)'));
+    assert.ok(visibleTexts().includes('已归档 (2)'));
+
+    await f.press('展开已归档记录');
+    await f.press('清空已归档');
+    assert.ok(visibleTexts().some((t) => t.includes('确认删除 2 条记录？')));
+    f.launches.push(mkLaunch('another-device', { archivedAt: now }));
+    await f.refreshLaunches();
+    assert.ok(visibleTexts().includes('已归档 (3)'));
+    assert.ok(
+      visibleTexts().includes('确认删除 2 条记录？'),
+      'confirmation keeps its original targets',
+    );
+    await f.press('确认删除');
+    assert.ok(!f.launches.some((l) => l.id === 'old-1' || l.id === 'old-2'));
+    assert.ok(f.launches.some((l) => l.id === 'another-device'));
   } finally {
     await f.dispose();
   }

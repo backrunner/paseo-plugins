@@ -927,3 +927,79 @@ test('observeAgents subscribes to status.usage_report_changed and forwards manua
   assert.equal(usageReleased, 1);
   await bridge.close();
 });
+
+test('conversationArchivedState reads Paseo entity metadata safely without scanning disk and fails open on errors', async (t) => {
+  const home = await temporaryHome(t);
+  await writeFile(
+    join(home, 'paseo.pid'),
+    JSON.stringify({ pid: 123, listen: '127.0.0.1:42424', serverId: 'simulation' }),
+  );
+  let workspaceReads = 0;
+  let throwOnFetch = false;
+  const agentMap = new Map<
+    string,
+    { id: string; workspaceId: string; archivedAt: string | null } | null
+  >([
+    ['agent-active-1', { id: 'agent-active-1', workspaceId: 'ws-open', archivedAt: null }],
+    ['agent-active-2', { id: 'agent-active-2', workspaceId: 'ws-open', archivedAt: null }],
+    [
+      'agent-archived',
+      { id: 'agent-archived', workspaceId: 'ws-open', archivedAt: '2026-12-20T00:00:00Z' },
+    ],
+    [
+      'agent-ws-archived',
+      { id: 'agent-ws-archived', workspaceId: 'ws-archived', archivedAt: null },
+    ],
+    ['agent-deleted', null],
+  ]);
+  const workspaceMap = new Map<string, { id: string; archivingAt?: string | null } | null>([
+    ['ws-open', { id: 'ws-open', archivingAt: null }],
+    ['ws-archived', null],
+  ]);
+
+  const base = clientFactory();
+  const factory: typeof createHostClient = (endpoint, options) => {
+    const client = base.factory(endpoint, options);
+    client.fetchAgent = (async ({ agentId }: { agentId: string }) => {
+      if (throwOnFetch && agentId === 'agent-active-1') throw new Error('Transient IPC timeout');
+      const found = agentMap.get(agentId);
+      return found ? { agent: found as unknown as Agent } : null;
+    }) as unknown as DaemonClient['fetchAgent'];
+    client.fetchWorkspace = (async (wsId: string) => {
+      workspaceReads++;
+      return workspaceMap.get(wsId) ?? null;
+    }) as unknown as DaemonClient['fetchWorkspace'];
+    return client;
+  };
+
+  const bridge = await LocalBridge.open(home, 'simulation', factory);
+  const result = await bridge.conversationArchivedState([
+    { agentId: 'agent-active-1', workspaceId: 'ws-open' },
+    { agentId: 'agent-active-2', workspaceId: 'ws-open' },
+    { agentId: 'agent-archived', workspaceId: 'ws-open' },
+    { agentId: 'agent-ws-archived', workspaceId: 'ws-archived' },
+    { agentId: 'agent-deleted', workspaceId: 'ws-open' },
+  ]);
+
+  assert.equal(result.get('agent-active-1'), false);
+  assert.equal(result.get('agent-active-2'), false);
+  assert.equal(result.get('agent-archived'), true);
+  assert.equal(result.get('agent-ws-archived'), true);
+  assert.equal(result.get('agent-deleted'), true);
+  assert.equal(
+    workspaceReads,
+    2,
+    'Deduplicates workspace checks across conversations in the same workspace',
+  );
+
+  throwOnFetch = true;
+  const failedResult = await bridge.conversationArchivedState([
+    { agentId: 'agent-active-1', workspaceId: 'ws-open' },
+    { agentId: 'agent-archived', workspaceId: 'ws-open' },
+  ]);
+  assert.equal(failedResult.has('agent-active-1'), false);
+  assert.equal(failedResult.get('agent-archived'), true);
+  assert.equal(base.closes(), 0, 'an individual lookup error must not close the scheduler reader');
+
+  await bridge.close();
+});

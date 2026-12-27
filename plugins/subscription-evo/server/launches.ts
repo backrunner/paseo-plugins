@@ -1,11 +1,13 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
-import type { launchEdit } from '../shared/contracts';
+import type { launchEdit, launchHistory } from '../shared/contracts';
 import {
+  LaunchSummary,
   launchRetriesStopped,
   MAX_RECOVERY_ATTEMPTS,
   type Launch,
   type LaunchInput,
+  type State,
 } from '../shared/model';
 import type { Store } from './store';
 import { SubmissionRejected } from './rejection';
@@ -13,9 +15,17 @@ import type { Notifier } from './usage';
 
 type Create = z.output<typeof LaunchInput>;
 type Edit = z.output<typeof launchEdit.input>;
+type HistoryAction = z.output<typeof launchHistory.input>;
 type Workspace = { name: string; directory: string };
 type Project = { name: string; rootPath: string; kind: 'git' | 'non_git' | 'directory' };
 type Problem = Exclude<Launch['problem'], null>;
+const ARCHIVE_CACHE_ACTIVE_TTL_MS = 30_000;
+const ARCHIVE_CACHE_ARCHIVED_TTL_MS = 60_000;
+const MAX_SCHEDULE_DELAY_MS = 365 * 86_400_000;
+
+function requestKey(requestId: string) {
+  return createHash('sha256').update(requestId).digest('hex');
+}
 
 function newWorkspaceId() {
   return `wks_${randomBytes(8).toString('hex')}`;
@@ -33,6 +43,9 @@ export interface LaunchBridge {
   launchProject?(id: string): Promise<Project | null>;
   createScheduledAgent(launch: Launch, allowed: () => boolean): Promise<void>;
   confirmScheduledAgent(launch: Launch): Promise<boolean>;
+  conversationArchivedState?(
+    items: readonly { agentId: string; workspaceId: string }[],
+  ): Promise<ReadonlyMap<string, boolean>>;
 }
 
 export class LaunchQueue {
@@ -40,6 +53,9 @@ export class LaunchQueue {
   private running: Promise<void> | null = null;
   private nextCheckAt = new Map<string, number>();
   private notifiedUnknown = new Set<string>();
+  private sessionArchiveCache = new Map<string, { archived?: boolean; checkedAt: number }>();
+  private archiveRefresh: Promise<void> | null = null;
+  private pendingArchiveChecks = new Set<string>();
 
   constructor(
     private readonly store: Store,
@@ -50,6 +66,8 @@ export class LaunchQueue {
   ) {}
 
   onReconnected() {
+    this.pendingArchiveChecks.clear();
+    this.sessionArchiveCache.clear();
     for (const launch of this.store.state.launches) {
       if (
         (launch.status === 'scheduled' && launch.problem === 'connection') ||
@@ -71,13 +89,167 @@ export class LaunchQueue {
 
   private validateTime(at: number) {
     const now = this.now();
-    if (at <= now || at > now + 365 * 86_400_000)
+    if (at <= now || at > now + MAX_SCHEDULE_DELAY_MS)
       throw new SubmissionRejected('Choose a future time within one year');
+  }
+
+  markAgentArchived(agentId: string) {
+    this.recordAgentPresence(agentId, true);
+  }
+
+  markWorkspaceArchived(workspaceId: string) {
+    const at = this.now();
+    for (const launch of this.store.state.launches) {
+      if (
+        launch.status === 'started' &&
+        launch.serverId === this.bridge.serverId &&
+        launch.workspaceId === workspaceId
+      ) {
+        this.pendingArchiveChecks.delete(launch.agentId);
+        this.sessionArchiveCache.set(launch.agentId, { archived: true, checkedAt: at });
+      }
+    }
+  }
+
+  markAgentActive(agentId: string) {
+    this.recordAgentPresence(agentId, false);
+  }
+
+  private recordAgentPresence(agentId: string, archived: boolean) {
+    // The host stream covers every conversation, including those unrelated to Evo.
+    if (
+      !this.store.state.launches.some(
+        (item) =>
+          item.agentId === agentId &&
+          item.status === 'started' &&
+          item.serverId === this.bridge.serverId,
+      )
+    )
+      return;
+    this.pendingArchiveChecks.delete(agentId);
+    this.sessionArchiveCache.set(agentId, { archived, checkedAt: this.now() });
+  }
+
+  invalidateAgentArchiveCache(agentId: string) {
+    this.pendingArchiveChecks.delete(agentId);
+    this.sessionArchiveCache.delete(agentId);
+  }
+
+  private cachedArchiveState(agentId: string, now: number) {
+    const entry = this.sessionArchiveCache.get(agentId);
+    if (!entry) return undefined;
+    const ttl = entry.archived ? ARCHIVE_CACHE_ARCHIVED_TTL_MS : ARCHIVE_CACHE_ACTIVE_TTL_MS;
+    return now - entry.checkedAt < ttl ? entry.archived : undefined;
+  }
+
+  private removeHistory(state: State, index: number) {
+    const launch = state.launches.splice(index, 1)[0]!;
+    this.nextCheckAt.delete(launch.id);
+    this.notifiedUnknown.delete(launch.id);
+    this.invalidateAgentArchiveCache(launch.agentId);
+
+    // A lost submit reply may be retried even after cancellation or an edit to
+    // an earlier date. Keep only a request fingerprint until that retry expires.
+    const now = this.now();
+    const expires = launch.originalAt ?? now + MAX_SCHEDULE_DELAY_MS;
+    if (expires > now) {
+      state.retiredLaunchRequests ??= {};
+      state.retiredLaunchRequests[requestKey(launch.requestId)] = expires;
+    }
+  }
+
+  private makeRoomForLaunch(state: State): boolean {
+    const { launches } = state;
+    const now = this.now();
+    if (state.retiredLaunchRequests) {
+      for (const [key, expires] of Object.entries(state.retiredLaunchRequests)) {
+        if (expires <= now) delete state.retiredLaunchRequests[key];
+      }
+    }
+    if (launches.length < 500) return true;
+    const idx = launches.findIndex(
+      (item) =>
+        (item.status === 'started' || item.status === 'canceled') &&
+        (item.archivedAt != null ||
+          (item.status === 'started' &&
+            item.serverId === this.bridge.serverId &&
+            this.cachedArchiveState(item.agentId, now) === true)),
+    );
+    if (idx < 0) return false;
+    this.removeHistory(state, idx);
+    return launches.length < 500;
+  }
+
+  private async refreshArchiveStates() {
+    const launches = this.store.state.launches;
+    const now = this.now();
+    if (
+      !this.stopped &&
+      !this.store.fault &&
+      typeof this.bridge.conversationArchivedState === 'function'
+    ) {
+      // Prioritize unchecked records, then the oldest attempts. Unavailable
+      // sessions must not keep the rest of a long history from being checked.
+      const toCheck = launches
+        .filter(
+          (item) =>
+            item.status === 'started' &&
+            item.serverId === this.bridge.serverId &&
+            this.cachedArchiveState(item.agentId, now) === undefined,
+        )
+        .reverse()
+        .sort(
+          (a, b) =>
+            (this.sessionArchiveCache.get(a.agentId)?.checkedAt ?? -1) -
+            (this.sessionArchiveCache.get(b.agentId)?.checkedAt ?? -1),
+        )
+        .slice(0, 50)
+        .map(({ agentId, workspaceId }) => ({ agentId, workspaceId }));
+      if (toCheck.length > 0) {
+        this.pendingArchiveChecks = new Set(toCheck.map(({ agentId }) => agentId));
+        let checked: ReadonlyMap<string, boolean> | undefined;
+        try {
+          checked = await this.bridge.conversationArchivedState(toCheck);
+        } catch {
+          // History remains readable if the optional host status check fails.
+        }
+        // Archive hooks, stream updates and deletions supersede an older scan.
+        const checkedAt = this.now();
+        for (const agentId of this.pendingArchiveChecks) {
+          this.sessionArchiveCache.set(agentId, { archived: checked?.get(agentId), checkedAt });
+        }
+        this.pendingArchiveChecks.clear();
+      }
+    }
+  }
+
+  async listSummaries(): Promise<LaunchSummary[]> {
+    this.archiveRefresh ??= this.refreshArchiveStates().finally(() => {
+      this.archiveRefresh = null;
+    });
+    await this.archiveRefresh;
+    const now = this.now();
+    return this.store.state.launches.map((launch) => {
+      const sessionArchived =
+        launch.status === 'started' &&
+        launch.serverId === this.bridge.serverId &&
+        this.cachedArchiveState(launch.agentId, now) === true;
+      return LaunchSummary.parse({
+        ...launch,
+        preview: launch.text.length > 320 ? `${launch.text.slice(0, 320)}…` : launch.text,
+        ...(sessionArchived ? { sessionArchived: true } : {}),
+      });
+    });
   }
 
   async submit(input: Create) {
     const receipt = createHash('sha256').update(JSON.stringify(input)).digest('hex');
-    const prior = (launches: Launch[]) => {
+    const prior = ({ launches, retiredLaunchRequests }: State) => {
+      if ((retiredLaunchRequests?.[requestKey(input.requestId)] ?? 0) > this.now()) {
+        throw new SubmissionRejected(
+          'This schedule was removed. Open a new draft to schedule again.',
+        );
+      }
       const existing = launches.find((launch) => launch.requestId === input.requestId);
       if (!existing) return undefined;
       if (existing.receipt !== receipt)
@@ -86,7 +258,7 @@ export class LaunchQueue {
     };
     try {
       this.requireOpen();
-      const existing = prior(this.store.state.launches);
+      const existing = prior(this.store.state);
       if (existing) return existing;
       this.validateTime(input.at);
       if ('newWorkspace' in input) {
@@ -103,17 +275,18 @@ export class LaunchQueue {
           throw new SubmissionRejected('The selected project changed or is unavailable');
         if (input.newWorkspace.isolation === 'worktree' && project.kind !== 'git')
           throw new SubmissionRejected('Worktree isolation requires a Git project');
-        return await this.store.change(({ launches }) => {
+        return await this.store.change((state) => {
           this.requireOpen();
-          const saved = prior(launches);
+          const saved = prior(state);
           if (saved) return saved;
           this.validateTime(input.at);
-          if (launches.length >= 500)
+          if (!this.makeRoomForLaunch(state))
             throw new SubmissionRejected('Scheduled conversation history is full');
           const launch: Launch = {
             requestId: input.requestId,
             text: input.text,
             at: input.at,
+            originalAt: input.at,
             config: input.config,
             workspaceId: newWorkspaceId(),
             directory: project.rootPath,
@@ -130,7 +303,7 @@ export class LaunchQueue {
             problem: null,
             receipt,
           };
-          launches.push(launch);
+          state.launches.push(launch);
           return { id: launch.id };
         });
       }
@@ -140,15 +313,16 @@ export class LaunchQueue {
       });
       if (workspace?.directory !== input.directory)
         throw new SubmissionRejected('The selected workspace changed or is unavailable');
-      return await this.store.change(({ launches }) => {
+      return await this.store.change((state) => {
         this.requireOpen();
-        const saved = prior(launches);
+        const saved = prior(state);
         if (saved) return saved;
         this.validateTime(input.at);
-        if (launches.length >= 500)
+        if (!this.makeRoomForLaunch(state))
           throw new SubmissionRejected('Scheduled conversation history is full');
         const launch: Launch = {
           ...input,
+          originalAt: input.at,
           id: randomUUID(),
           agentId: randomUUID(),
           serverId: this.bridge.serverId,
@@ -158,7 +332,7 @@ export class LaunchQueue {
           problem: null,
           receipt,
         };
-        launches.push(launch);
+        state.launches.push(launch);
         return { id: launch.id };
       });
     } catch (error) {
@@ -175,14 +349,30 @@ export class LaunchQueue {
       current?.status === 'unknown' &&
       current.revision === input.revision &&
       (await this.bridge.confirmScheduledAgent(current));
-    return this.store.change(({ launches }) => {
+    return this.store.change((state) => {
       this.requireOpen();
+      const { launches } = state;
       const launch = launches.find((candidate) => candidate.id === input.id);
       if (!launch || launch.revision !== input.revision)
         throw new Error('The scheduled conversation changed. Refresh and try again.');
+      if (input.action === 'archive' || input.action === 'unarchive' || input.action === 'delete') {
+        if (launch.status !== 'started' && launch.status !== 'canceled') {
+          throw new Error(
+            'Only completed or withdrawn scheduled conversations can be archived or deleted',
+          );
+        }
+        if (input.action === 'delete') {
+          this.removeHistory(state, launches.indexOf(launch));
+          return { launch, deleted: true };
+        }
+        launch.archivedAt = input.action === 'archive' ? this.now() : null;
+        launch.revision++;
+        return { launch };
+      }
       if ((input.action === 'check' || input.action === 'retry') && launch.status === 'unknown') {
         if (confirmed) {
           launch.status = 'started';
+          launch.startedAt ??= this.now();
           launch.problem = null;
           launch.revision++;
         } else if (input.action === 'retry') {
@@ -208,6 +398,7 @@ export class LaunchQueue {
       switch (input.action) {
         case 'cancel':
           launch.status = 'canceled';
+          launch.canceledAt = this.now();
           break;
         case 'update':
           if (launch.recoveryAttempts)
@@ -226,6 +417,30 @@ export class LaunchQueue {
       this.nextCheckAt.delete(launch.id);
       this.notifiedUnknown.delete(launch.id);
       return { launch };
+    });
+  }
+
+  async manageHistory(input: HistoryAction) {
+    this.requireOpen();
+    const targets = new Map(input.targets.map(({ id, revision }) => [id, revision]));
+    return this.store.change((state) => {
+      this.requireOpen();
+      let affected = 0;
+      const now = this.now();
+      for (let i = state.launches.length - 1; i >= 0; i--) {
+        const item = state.launches[i]!;
+        if (targets.get(item.id) !== item.revision) continue;
+        if (item.status !== 'started' && item.status !== 'canceled') continue;
+        if (input.action === 'delete') {
+          this.removeHistory(state, i);
+        } else {
+          if (item.archivedAt != null) continue;
+          item.archivedAt = now;
+          item.revision++;
+        }
+        affected++;
+      }
+      return { affected };
     });
   }
 
@@ -271,6 +486,7 @@ export class LaunchQueue {
         const saved = launches.find((job) => job.id === unknown.id);
         if (!saved || saved.status !== 'unknown' || saved.revision !== unknown.revision) return;
         saved.status = 'started';
+        saved.startedAt ??= this.now();
         saved.problem = null;
         saved.revision++;
         markedStarted = true;
@@ -378,6 +594,7 @@ export class LaunchQueue {
     await this.store.change(({ launches }) => {
       const saved = launches.find((job) => job.id === launch.id)!;
       saved.status = status;
+      if (status === 'started') saved.startedAt ??= this.now();
       saved.problem = problem;
       saved.revision++;
     });

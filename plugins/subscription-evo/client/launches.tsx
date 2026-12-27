@@ -19,6 +19,7 @@ import {
   FlatList,
   Icon,
   Modal,
+  ScrollView,
   SettingsCard,
   SettingsSelect,
   SidebarRow,
@@ -71,6 +72,179 @@ type Draft = {
 };
 type EditAction = z.output<typeof rpc.launchEdit.input>['action'];
 type Appearance = Pick<PluginScreenProps, 'theme' | 'layout' | 'host'>;
+type FoldKind = 'earlier' | 'archived';
+type HistoryTargets = z.output<typeof rpc.launchHistory.input>['targets'];
+type LaunchListRow =
+  | { kind: 'section'; key: string; title: string; count: number; subtle?: boolean }
+  | { kind: 'launch'; key: string; launch: LaunchSummary }
+  | {
+      kind: 'fold';
+      key: string;
+      fold: FoldKind;
+      count: number;
+      expanded: boolean;
+      targets: HistoryTargets;
+    };
+
+function isFinishedLaunch(launch: Pick<LaunchSummary, 'status'>): boolean {
+  return launch.status === 'started' || launch.status === 'canceled';
+}
+
+function launchActivityTime(launch: LaunchSummary): number {
+  return launch.canceledAt ?? launch.startedAt ?? launch.at;
+}
+
+function buildLaunchRows({
+  allLaunches,
+  nowMs,
+  locale,
+  showEarlier,
+  showArchived,
+  c,
+}: {
+  allLaunches: readonly LaunchSummary[];
+  nowMs: number;
+  locale: string;
+  showEarlier: boolean;
+  showArchived: boolean;
+  c: (zh: string, en: string) => string;
+}): {
+  rows: LaunchListRow[];
+  hasPrimaryItems: boolean;
+  hasAnyVisible: boolean;
+  hasEarlier: boolean;
+  hasArchived: boolean;
+} {
+  // Hide started entries whose Paseo conversation (or workspace) is already archived.
+  const visible = allLaunches.filter(
+    (launch) => !(launch.status === 'started' && launch.sessionArchived),
+  );
+  const active: LaunchSummary[] = [];
+  const archived: LaunchSummary[] = [];
+  const finished: LaunchSummary[] = [];
+
+  for (const item of visible) {
+    if (!isFinishedLaunch(item)) {
+      active.push(item);
+    } else if (item.archivedAt != null) {
+      archived.push(item);
+    } else {
+      finished.push(item);
+    }
+  }
+
+  active.sort((a, b) => {
+    const aUrgent = a.status === 'unknown' || a.status === 'paused' || Boolean(a.problem) ? 0 : 1;
+    const bUrgent = b.status === 'unknown' || b.status === 'paused' || Boolean(b.problem) ? 0 : 1;
+    return aUrgent - bUrgent || a.at - b.at;
+  });
+  finished.sort((a, b) => launchActivityTime(b) - launchActivityTime(a));
+  archived.sort(
+    (a, b) => (b.archivedAt ?? launchActivityTime(b)) - (a.archivedAt ?? launchActivityTime(a)),
+  );
+
+  const todayStart = new Date(nowMs);
+  todayStart.setHours(0, 0, 0, 0);
+  const todayMs = todayStart.getTime();
+  const yesterdayStart = new Date(todayStart);
+  yesterdayStart.setDate(yesterdayStart.getDate() - 1);
+  const yesterdayMs = yesterdayStart.getTime();
+  const recentCutoff = new Date(todayStart);
+  recentCutoff.setDate(recentCutoff.getDate() - 7);
+  const recentMs = recentCutoff.getTime();
+
+  const today: LaunchSummary[] = [];
+  const yesterday: LaunchSummary[] = [];
+  const recentWeek: LaunchSummary[] = [];
+  const earlier: LaunchSummary[] = [];
+
+  for (const item of finished) {
+    const ts = launchActivityTime(item);
+    if (ts >= todayMs) today.push(item);
+    else if (ts >= yesterdayMs) yesterday.push(item);
+    else if (ts >= recentMs) recentWeek.push(item);
+    else earlier.push(item);
+  }
+
+  const rows: LaunchListRow[] = [];
+  const pushSection = (key: string, title: string, items: readonly LaunchSummary[]) => {
+    if (!items.length) return;
+    rows.push({ kind: 'section', key: `section:${key}`, title, count: items.length });
+    for (const launch of items) {
+      rows.push({ kind: 'launch', key: launch.id, launch });
+    }
+  };
+
+  pushSection('active', c('待启动', 'Scheduled'), active);
+  pushSection('today', c('今天', 'Today'), today);
+  pushSection('yesterday', c('昨天', 'Yesterday'), yesterday);
+  pushSection('recent-7d', c('最近 7 天', 'Last 7 days'), recentWeek);
+
+  if (earlier.length > 0) {
+    rows.push({
+      kind: 'fold',
+      key: 'fold:earlier',
+      fold: 'earlier',
+      count: earlier.length,
+      expanded: showEarlier,
+      targets: earlier.map(({ id, revision }) => ({ id, revision })),
+    });
+    if (showEarlier) {
+      const byMonth = new Map<string, { label: string; items: LaunchSummary[] }>();
+      for (const item of earlier) {
+        const d = new Date(launchActivityTime(item));
+        const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        let group = byMonth.get(monthKey);
+        if (!group) {
+          group = {
+            label: d.toLocaleDateString(locale, { year: 'numeric', month: 'long' }),
+            items: [],
+          };
+          byMonth.set(monthKey, group);
+        }
+        group.items.push(item);
+      }
+      for (const [monthKey, group] of byMonth) {
+        rows.push({
+          kind: 'section',
+          key: `section:earlier:${monthKey}`,
+          title: group.label,
+          count: group.items.length,
+          subtle: true,
+        });
+        for (const launch of group.items) {
+          rows.push({ kind: 'launch', key: launch.id, launch });
+        }
+      }
+    }
+  }
+
+  if (archived.length > 0) {
+    rows.push({
+      kind: 'fold',
+      key: 'fold:archived',
+      fold: 'archived',
+      count: archived.length,
+      expanded: showArchived,
+      targets: archived.map(({ id, revision }) => ({ id, revision })),
+    });
+    if (showArchived) {
+      for (const launch of archived) {
+        rows.push({ kind: 'launch', key: launch.id, launch });
+      }
+    }
+  }
+
+  const hasPrimaryItems =
+    active.length > 0 || today.length > 0 || yesterday.length > 0 || recentWeek.length > 0;
+  return {
+    rows,
+    hasPrimaryItems,
+    hasAnyVisible: visible.length > 0,
+    hasEarlier: earlier.length > 0,
+    hasArchived: archived.length > 0,
+  };
+}
 
 const NOOP_TOAST = { show() {}, error() {} };
 const useSafeToast = typeof useToast === 'function' ? useToast : () => NOOP_TOAST;
@@ -335,8 +509,8 @@ function TimeField({
     previewAt !== null ? relativeMinutes(previewAt, Date.now(), locale.startsWith('zh')) : null;
 
   return (
-    <View style={{ gap: 8 }}>
-      <View style={styles.row}>
+    <View style={{ gap: appearance.layout.compact ? 7 : 8 }}>
+      <View style={{ ...styles.row, gap: appearance.layout.compact ? 5 : 8 }}>
         {[10, 30, 60, 120].map((minutes) => (
           <Button
             key={minutes}
@@ -349,10 +523,16 @@ function TimeField({
             title={c(`${minutes} 分钟后`, `In ${minutes} min`)}
             displayTitle={
               minutes === 60
-                ? c('1 小时后', 'In 1 hour')
+                ? appearance.layout.compact
+                  ? c('1小时', '+1h')
+                  : c('1 小时后', 'In 1 hour')
                 : minutes === 120
-                  ? c('2 小时后', 'In 2 hours')
-                  : undefined
+                  ? appearance.layout.compact
+                    ? c('2小时', '+2h')
+                    : c('2 小时后', 'In 2 hours')
+                  : appearance.layout.compact
+                    ? c(`${minutes}分`, `+${minutes}m`)
+                    : undefined
             }
             action={() => {
               onChange(localTime(Date.now() + minutes * 60_000));
@@ -368,6 +548,7 @@ function TimeField({
           selected={preset === 'tomorrow-9'}
           disabled={disabled}
           title={c('明早 9:00', 'Tomorrow 9:00')}
+          displayTitle={appearance.layout.compact ? c('明早 9:00', 'Tmrw 9:00') : undefined}
           action={() => {
             const target = new Date();
             target.setDate(target.getDate() + 1);
@@ -872,7 +1053,12 @@ function LaunchForm({
             maxLength={16000}
             placeholder={c('输入定时发送的首条消息…', 'Enter the first message to send…')}
             placeholderTextColor={appearance.theme.colors.foregroundMuted}
-            style={{ ...styles.field, minHeight: 84, textAlignVertical: 'top' }}
+            style={{
+              ...styles.field,
+              minHeight: appearance.layout.compact ? 76 : 84,
+              maxHeight: appearance.layout.compact ? 140 : 220,
+              textAlignVertical: 'top',
+            }}
           />
         </View>
 
@@ -982,6 +1168,10 @@ function LaunchCard({
           toast.show(c('已确认会话已启动', 'Conversation confirmed started'), {
             variant: 'success',
           });
+        else if (action === 'archive') toast.show(c('已归档记录', 'Archived'), { variant: 'info' });
+        else if (action === 'unarchive')
+          toast.show(c('已移出归档', 'Unarchived'), { variant: 'info' });
+        else if (action === 'delete') toast.show(c('已删除记录', 'Deleted'), { variant: 'info' });
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : c('操作失败', 'Action failed'));
@@ -1037,6 +1227,45 @@ function LaunchCard({
     compact: appearance.layout.compact,
     disabled: busy,
   };
+  const archived = launch.archivedAt != null;
+  const compact = appearance.layout.compact;
+  const editorFields = editor ? (
+    <>
+      <TextInput
+        accessibilityLabel={c('首条消息', 'First message')}
+        value={text}
+        onChangeText={setText}
+        editable={!busy}
+        multiline
+        maxLength={16000}
+        style={{
+          ...styles.field,
+          minHeight: compact ? 76 : 88,
+          maxHeight: compact ? 120 : 180,
+          textAlignVertical: 'top',
+        }}
+      />
+      <TimeField appearance={appearance} value={time} onChange={setTime} disabled={busy} />
+    </>
+  ) : null;
+  const editorActions = editor ? (
+    <>
+      {error ? (
+        <Text accessibilityLiveRegion="polite" style={styles.error}>
+          {error}
+        </Text>
+      ) : null}
+      <Button
+        {...actionProps}
+        fullWidth={compact}
+        busy={busy}
+        primary
+        disabled={!text.trim()}
+        title={c('保存修改', 'Save changes')}
+        action={() => void change('update')}
+      />
+    </>
+  ) : null;
   const editable = launch.status === 'scheduled' || launch.status === 'paused';
   const cancelLabel = launch.recoveryAttempts
     ? c('停止重试', 'Stop retries')
@@ -1077,7 +1306,10 @@ function LaunchCard({
       <View style={styles.row}>
         <Icon name="Clock" size={13} color={appearance.theme.colors.foregroundMuted} />
         <Text style={styles.hint}>
-          {new Date(launch.at).toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' })}
+          {new Date(launchActivityTime(launch)).toLocaleString(locale, {
+            dateStyle: 'medium',
+            timeStyle: 'short',
+          })}
         </Text>
         {launch.newWorkspace ? (
           <View
@@ -1091,6 +1323,18 @@ function LaunchCard({
             <Text style={styles.hint}>
               {describeNewWorkspace(launch.newWorkspace, locale.startsWith('zh'))}
             </Text>
+          </View>
+        ) : null}
+        {archived ? (
+          <View
+            style={{
+              paddingHorizontal: 6,
+              paddingVertical: 1,
+              borderRadius: 4,
+              backgroundColor: appearance.theme.colors.surface2,
+            }}
+          >
+            <Text style={styles.hint}>{c('已归档', 'Archived')}</Text>
           </View>
         ) : null}
       </View>
@@ -1161,6 +1405,24 @@ function LaunchCard({
             onPress={onOpen}
           />
         ) : null}
+        {isFinishedLaunch(launch) ? (
+          <>
+            <QueueAction
+              {...actionProps}
+              icon={archived ? 'ArchiveRestore' : 'Archive'}
+              title={archived ? c('取消归档', 'Unarchive') : c('归档', 'Archive')}
+              label={archived ? c('取消归档', 'Unarchive') : c('归档', 'Archive')}
+              onPress={() => void change(archived ? 'unarchive' : 'archive')}
+            />
+            <QueueAction
+              {...actionProps}
+              icon="Trash2"
+              title={c('删除', 'Delete')}
+              label={c('删除', 'Delete')}
+              onPress={() => void change('delete')}
+            />
+          </>
+        ) : null}
       </View>
 
       {editor ? (
@@ -1171,37 +1433,39 @@ function LaunchCard({
             if (!open && !busy) setEditor(undefined);
           }}
         >
-          <Modal.Content
-            contentContainerStyle={{
-              padding: appearance.layout.compact ? 16 : 24,
-              gap: 14,
-            }}
-          >
-            <TextInput
-              accessibilityLabel={c('首条消息', 'First message')}
-              value={text}
-              onChangeText={setText}
-              editable={!busy}
-              multiline
-              maxLength={16000}
-              style={{ ...styles.field, minHeight: 88, textAlignVertical: 'top' }}
-            />
-            <TimeField appearance={appearance} value={time} onChange={setTime} disabled={busy} />
-            {error ? (
-              <Text accessibilityLiveRegion="polite" style={styles.error}>
-                {error}
-              </Text>
-            ) : null}
-            <Button
-              {...actionProps}
-              fullWidth={appearance.layout.compact}
-              busy={busy}
-              primary
-              disabled={!text.trim()}
-              title={c('保存修改', 'Save changes')}
-              action={() => void change('update')}
-            />
-          </Modal.Content>
+          {compact ? (
+            <Modal.Content
+              scrollable={false}
+              contentContainerStyle={{ padding: 0, gap: 0, flex: 1, minHeight: 0 }}
+            >
+              <ScrollView
+                style={{ flex: 1, minHeight: 0 }}
+                contentContainerStyle={{ padding: 16, paddingBottom: 12, gap: 12 }}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode="on-drag"
+              >
+                {editorFields}
+              </ScrollView>
+              <View
+                style={{
+                  flexShrink: 0,
+                  paddingHorizontal: 16,
+                  paddingTop: 10,
+                  paddingBottom: 12,
+                  gap: 8,
+                  borderTopWidth: 1,
+                  borderTopColor: appearance.theme.colors.border,
+                }}
+              >
+                {editorActions}
+              </View>
+            </Modal.Content>
+          ) : (
+            <Modal.Content contentContainerStyle={{ padding: 24, gap: 14 }}>
+              {editorFields}
+              {editorActions}
+            </Modal.Content>
+          )}
         </Modal>
       ) : null}
     </View>
@@ -1210,17 +1474,26 @@ function LaunchCard({
 
 function LaunchScreen({ draft, ...props }: PluginScreenProps & { draft?: Draft }) {
   const c = useCopy();
+  const { locale } = useTranslation(messages);
   const toast = useSafeToast();
   const queryClient = useQueryClient();
   const styles = useLaunchStyles(props);
   const list = useRpc(rpc.launchList),
     edit = useRpc(rpc.launchEdit),
+    manageHistory = useRpc(rpc.launchHistory),
     connect = useRpc(rpc.launchConnect);
   const settings = useSettings(rpc.connection);
   const [home, setHome] = useState('~/.paseo');
   const [connecting, setConnecting] = useState(false);
   const [connectionError, setConnectionError] = useState('');
   const [saved, setSaved] = useState(false);
+  const [showEarlier, setShowEarlier] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const [confirmClear, setConfirmClear] = useState<Extract<LaunchListRow, { kind: 'fold' }> | null>(
+    null,
+  );
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [historyError, setHistoryError] = useState('');
   const query = useQuery({
     queryKey: ['evo-launches', props.host.id],
     queryFn: () => list({}),
@@ -1255,8 +1528,52 @@ function LaunchScreen({ draft, ...props }: PluginScreenProps & { draft?: Draft }
         });
     }
   }, [query.data?.autoDetected, settings]);
-  const launches = (query.data?.launches ?? []).slice().reverse();
-  const draftSaved = saved || launches.some(({ requestId }) => requestId === draft?.requestId);
+  const allLaunches = query.data?.launches ?? [];
+  const draftSaved = saved || allLaunches.some(({ requestId }) => requestId === draft?.requestId);
+  const { rows, hasPrimaryItems, hasAnyVisible, hasEarlier, hasArchived } = buildLaunchRows({
+    allLaunches,
+    nowMs: query.data?.now ?? Date.now(),
+    locale,
+    showEarlier,
+    showArchived,
+    c,
+  });
+  useEffect(() => {
+    if (!hasEarlier && showEarlier) setShowEarlier(false);
+    if (!hasArchived && showArchived) setShowArchived(false);
+    if (confirmClear && !(confirmClear.fold === 'earlier' ? hasEarlier : hasArchived)) {
+      setConfirmClear(null);
+    }
+  }, [hasEarlier, hasArchived, showEarlier, showArchived, confirmClear]);
+
+  async function runHistoryBatch(targets: HistoryTargets, action: 'archive' | 'delete') {
+    if (!targets.length || historyBusy) return;
+    setHistoryBusy(true);
+    setHistoryError('');
+    try {
+      const { affected } = await manageHistory({ targets, action });
+      setConfirmClear(null);
+      if (affected > 0) {
+        toast.show(
+          action === 'archive'
+            ? c(`已归档 ${affected} 条记录`, `Archived ${affected} records`)
+            : c(`已删除 ${affected} 条记录`, `Deleted ${affected} records`),
+          { variant: 'info' },
+        );
+      }
+      if (affected !== targets.length) {
+        toast.show(c('已跳过其他设备上变更的记录', 'Skipped records that changed elsewhere'), {
+          variant: 'info',
+        });
+      }
+      await queryClient.invalidateQueries({ queryKey: ['evo-launches', props.host.id] });
+    } catch (cause) {
+      setHistoryError(cause instanceof Error ? cause.message : c('操作失败', 'Action failed'));
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
   const hostOffline =
     hostStatus === 'offline' || hostStatus === 'connecting' || hostStatus === 'idle';
   const serverStatus = query.data
@@ -1287,9 +1604,11 @@ function LaunchScreen({ draft, ...props }: PluginScreenProps & { draft?: Draft }
   const hasHeaderContent = Boolean(
     (query.isPending && !query.data) ||
       statusNotice ||
+      historyError ||
       (fatalError && !showSetupForm) ||
       showSetupForm ||
-      (query.data?.connected && (draft || draftSaved || props.params.draft || !launches.length)),
+      (query.data?.connected &&
+        (draft || draftSaved || props.params.draft || !hasAnyVisible || !hasPrimaryItems)),
   );
   const columnStyle = {
     width: '100%' as const,
@@ -1300,8 +1619,8 @@ function LaunchScreen({ draft, ...props }: PluginScreenProps & { draft?: Draft }
   return (
     <FlatList
       style={{ flex: 1, backgroundColor: props.theme.colors.surface0 }}
-      data={launches}
-      keyExtractor={(launch) => launch.id}
+      data={rows}
+      keyExtractor={(row) => row.key}
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="on-drag"
       contentContainerStyle={{
@@ -1345,6 +1664,21 @@ function LaunchScreen({ draft, ...props }: PluginScreenProps & { draft?: Draft }
                 <Icon name="RefreshCw" size={14} color={statusColors(props.theme).warning} />
                 <Text style={{ ...styles.hint, flex: 1, color: props.theme.colors.foreground }}>
                   {statusNotice}
+                </Text>
+              </View>
+            ) : null}
+            {historyError ? (
+              <View
+                style={{
+                  padding: 10,
+                  borderRadius: 8,
+                  backgroundColor: props.theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: statusColors(props.theme).danger,
+                }}
+              >
+                <Text selectable style={styles.error}>
+                  {historyError}
                 </Text>
               </View>
             ) : null}
@@ -1453,7 +1787,7 @@ function LaunchScreen({ draft, ...props }: PluginScreenProps & { draft?: Draft }
                     'Return to the original draft to review a schedule',
                   )}
                 </Text>
-              ) : !launches.length ? (
+              ) : !hasAnyVisible ? (
                 <View style={{ ...styles.card, alignItems: 'center', paddingVertical: 28 }}>
                   <Icon name="CalendarClock" size={20} color={props.theme.colors.foregroundMuted} />
                   <Text style={styles.hint}>
@@ -1466,45 +1800,213 @@ function LaunchScreen({ draft, ...props }: PluginScreenProps & { draft?: Draft }
                     )}
                   </Text>
                 </View>
+              ) : !hasPrimaryItems ? (
+                <View style={{ ...styles.card, alignItems: 'center', paddingVertical: 20 }}>
+                  <Icon name="CalendarClock" size={18} color={props.theme.colors.foregroundMuted} />
+                  <Text style={styles.hint}>
+                    {c('近期没有定时新对话', 'No upcoming or recent scheduled conversations')}
+                  </Text>
+                </View>
               ) : null
             ) : null}
           </View>
         ) : null
       }
-      renderItem={({ item }) => (
-        <View style={columnStyle}>
-          <LaunchCard
-            appearance={props}
-            launch={item}
-            onOpen={
-              props.navigation && item.serverId === props.host.id
-                ? () =>
-                    props.navigation?.openAgent({
-                      agentId: item.agentId,
-                      serverId: props.host.id,
-                      ...(props.navigation.supportsFocusHost ? { focusHost: true } : {}),
-                    })
-                : undefined
-            }
-            onChange={async (action, details) => {
-              try {
-                const { launch } = await edit({
-                  id: item.id,
-                  revision: item.revision,
-                  action,
-                  details,
-                });
-                return launch;
-              } finally {
-                void queryClient.invalidateQueries({
-                  queryKey: ['evo-launch-counts', props.host.id],
-                });
-                await queryClient.invalidateQueries({ queryKey: ['evo-launches', props.host.id] });
+      renderItem={({ item: row }) => {
+        if (row.kind === 'section') {
+          return (
+            <View
+              style={{
+                ...columnStyle,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 7,
+                paddingTop: row.subtle ? 2 : 4,
+              }}
+            >
+              <Text
+                accessibilityRole="header"
+                style={{
+                  color: row.subtle
+                    ? props.theme.colors.foregroundMuted
+                    : props.theme.colors.foreground,
+                  fontSize: 12,
+                  lineHeight: 16,
+                  fontWeight: '600',
+                }}
+              >
+                {row.title}
+              </Text>
+              <View
+                style={{
+                  minWidth: 18,
+                  height: 18,
+                  paddingHorizontal: 5,
+                  borderRadius: 4,
+                  backgroundColor: props.theme.colors.surface2,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text
+                  style={{
+                    color: props.theme.colors.foregroundMuted,
+                    fontSize: 11,
+                    lineHeight: 14,
+                    textAlign: 'center',
+                  }}
+                >
+                  {row.count}
+                </Text>
+              </View>
+            </View>
+          );
+        }
+
+        if (row.kind === 'fold') {
+          const isEarlier = row.fold === 'earlier';
+          const toggleLabel = isEarlier
+            ? c(`更早 (${row.count})`, `Earlier (${row.count})`)
+            : c(`已归档 (${row.count})`, `Archived (${row.count})`);
+          const toggleTitle = isEarlier
+            ? row.expanded
+              ? c('收起更早记录', 'Hide earlier history')
+              : c('展开更早记录', 'Show earlier history')
+            : row.expanded
+              ? c('收起已归档记录', 'Hide archived history')
+              : c('展开已归档记录', 'Show archived history');
+          // A polling refresh must never add new records to a pending deletion.
+          const confirming = confirmClear?.fold === row.fold ? confirmClear : null;
+          return (
+            <View
+              style={{
+                ...columnStyle,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                paddingTop: 6,
+                borderTopWidth: 1,
+                borderTopColor: props.theme.colors.border,
+              }}
+            >
+              <QueueAction
+                theme={props.theme}
+                compact={props.layout.compact}
+                icon={row.expanded ? 'ChevronUp' : isEarlier ? 'History' : 'Archive'}
+                title={toggleTitle}
+                label={toggleLabel}
+                expanded={row.expanded}
+                disabled={historyBusy}
+                onPress={() => {
+                  setConfirmClear(null);
+                  if (isEarlier) setShowEarlier((prev) => !prev);
+                  else setShowArchived((prev) => !prev);
+                }}
+              />
+              {row.expanded ? (
+                confirming ? (
+                  <View style={styles.row}>
+                    <Text style={styles.hint}>
+                      {c(
+                        `确认删除 ${confirming.count} 条记录？`,
+                        `Delete ${confirming.count} records?`,
+                      )}
+                    </Text>
+                    <QueueAction
+                      theme={props.theme}
+                      compact={props.layout.compact}
+                      icon="Trash2"
+                      title={c('确认删除', 'Confirm delete')}
+                      label={c('确认删除', 'Confirm delete')}
+                      disabled={historyBusy}
+                      onPress={() => void runHistoryBatch(confirming.targets, 'delete')}
+                    />
+                    <QueueAction
+                      theme={props.theme}
+                      compact={props.layout.compact}
+                      title={c('取消', 'Cancel')}
+                      label={c('取消', 'Cancel')}
+                      disabled={historyBusy}
+                      onPress={() => setConfirmClear(null)}
+                    />
+                  </View>
+                ) : (
+                  <View style={styles.row}>
+                    {isEarlier ? (
+                      <QueueAction
+                        theme={props.theme}
+                        compact={props.layout.compact}
+                        icon="Archive"
+                        title={c('全部归档', 'Archive all')}
+                        label={c('全部归档', 'Archive all')}
+                        disabled={historyBusy}
+                        onPress={() => void runHistoryBatch(row.targets, 'archive')}
+                      />
+                    ) : null}
+                    <QueueAction
+                      theme={props.theme}
+                      compact={props.layout.compact}
+                      icon="Trash2"
+                      title={
+                        isEarlier
+                          ? c('清空更早记录', 'Clear earlier')
+                          : c('清空已归档', 'Clear archived')
+                      }
+                      label={
+                        isEarlier
+                          ? c('清空更早记录', 'Clear earlier')
+                          : c('清空已归档', 'Clear archived')
+                      }
+                      disabled={historyBusy}
+                      onPress={() => setConfirmClear(row)}
+                    />
+                  </View>
+                )
+              ) : null}
+            </View>
+          );
+        }
+
+        const item = row.launch;
+        return (
+          <View style={columnStyle}>
+            <LaunchCard
+              appearance={props}
+              launch={item}
+              onOpen={
+                props.navigation && item.serverId === props.host.id
+                  ? () =>
+                      props.navigation?.openAgent({
+                        agentId: item.agentId,
+                        serverId: props.host.id,
+                        ...(props.navigation.supportsFocusHost ? { focusHost: true } : {}),
+                      })
+                  : undefined
               }
-            }}
-          />
-        </View>
-      )}
+              onChange={async (action, details) => {
+                try {
+                  const { launch } = await edit({
+                    id: item.id,
+                    revision: item.revision,
+                    action,
+                    details,
+                  });
+                  return launch;
+                } finally {
+                  void queryClient.invalidateQueries({
+                    queryKey: ['evo-launch-counts', props.host.id],
+                  });
+                  await queryClient.invalidateQueries({
+                    queryKey: ['evo-launches', props.host.id],
+                  });
+                }
+              }}
+            />
+          </View>
+        );
+      }}
     />
   );
 }

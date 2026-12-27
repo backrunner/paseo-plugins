@@ -174,6 +174,7 @@ export class Engine {
     const state = structuredClone(this.store.state);
     state.jobs = state.jobs.filter((j) => j.agentId === agentId);
     state.launches = [];
+    delete state.retiredLaunchRequests;
     state.policies = state.policies[agentId] ? { [agentId]: state.policies[agentId] } : {};
     state.events = [];
     return state;

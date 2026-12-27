@@ -200,6 +200,9 @@ export class LocalBridge implements Bridge, LaunchBridge {
   private writers = new Set<DaemonClient>();
   private observerCleanups = new Set<() => void>();
   private usageSink: ((entries: UsageReportEntry[], agentId?: string) => void) | null = null;
+  private agentPresenceSink:
+    | ((event: { kind: 'upsert'; agent: Agent } | { kind: 'remove'; agentId: string }) => void)
+    | null = null;
   private stopped = false;
   constructor(
     readonly home: string,
@@ -234,6 +237,13 @@ export class LocalBridge implements Bridge, LaunchBridge {
   }
   setUsageSink(sink: ((entries: UsageReportEntry[], agentId?: string) => void) | null) {
     this.usageSink = sink;
+  }
+  setAgentPresenceSink(
+    sink:
+      | ((event: { kind: 'upsert'; agent: Agent } | { kind: 'remove'; agentId: string }) => void)
+      | null,
+  ) {
+    this.agentPresenceSink = sink;
   }
   get readerDisconnected() {
     return (
@@ -485,6 +495,64 @@ export class LocalBridge implements Bridge, LaunchBridge {
       (await this.hasMessage(launch.agentId, launch.id))
     );
   }
+  /**
+   * Checks Paseo's own daemon entity store (`fetchAgent` / `fetchWorkspace`) over the read-only
+   * IPC connection—never reading or scanning any provider session/transcript files on disk.
+   * Fails open (omits unresolved IDs) on any transport or RPC error.
+   */
+  async conversationArchivedState(
+    items: readonly { agentId: string; workspaceId: string }[],
+  ): Promise<ReadonlyMap<string, boolean>> {
+    const resolved = new Map<string, boolean>();
+    if (!items.length || this.readerDisconnected) return resolved;
+    try {
+      await this.withReader(async (client) => {
+        // History refreshes share the scheduler's reader. Keep the whole scan
+        // within one polling interval and isolate errors to the affected IDs.
+        const deadline = Date.now() + 1_500;
+        const remaining = () => Math.max(1, deadline - Date.now());
+        const workspaceActive = new Map<string, Promise<boolean>>();
+        const isWorkspaceActive = (wsId: string): Promise<boolean> => {
+          let pending = workspaceActive.get(wsId);
+          if (!pending) {
+            pending = client
+              .fetchWorkspace(wsId, { timeout: remaining() })
+              .then((ws) => Boolean(ws && !ws.archivingAt));
+            workspaceActive.set(wsId, pending);
+          }
+          return pending;
+        };
+        const concurrency = 5;
+        for (let offset = 0; offset < items.length; offset += concurrency) {
+          if (this.stopped || Date.now() >= deadline) break;
+          const slice = items.slice(offset, offset + concurrency);
+          await Promise.allSettled(
+            slice.map(async ({ agentId, workspaceId }) => {
+              const fetched = await client.fetchAgent({ agentId, timeout: remaining() });
+              if (!fetched) {
+                resolved.set(agentId, true);
+                return;
+              }
+              if (fetched.agent.id !== agentId) return;
+              if (fetched.agent.archivedAt) {
+                resolved.set(agentId, true);
+                return;
+              }
+              const wsId = fetched.agent.workspaceId || workspaceId;
+              if (wsId && !(await isWorkspaceActive(wsId))) {
+                resolved.set(agentId, true);
+                return;
+              }
+              resolved.set(agentId, false);
+            }),
+          );
+        }
+      });
+    } catch {
+      // Fail-open: never hide conversations when the host reader is unavailable.
+    }
+    return resolved;
+  }
   async usage(id: string): Promise<QuotaReport[]> {
     const { reports } = await this.withReader((client) =>
       client.listUsageReports({ agentId: id, forceRefresh: true }),
@@ -572,13 +640,19 @@ export class LocalBridge implements Bridge, LaunchBridge {
           snapshot: ({ entries }) => {
             if (!active || this.stopped) return;
             retryAttempt = 0;
-            handlers.onSnapshot(entries.map((e) => e.agent));
+            const agents = entries.map((e) => e.agent);
+            for (const agent of agents) {
+              this.agentPresenceSink?.({ kind: 'upsert', agent });
+            }
+            handlers.onSnapshot(agents);
           },
           update: (event) => {
             if (!active || this.stopped || event.type !== 'agent_update') return;
             if (event.payload.kind === 'upsert') {
+              this.agentPresenceSink?.({ kind: 'upsert', agent: event.payload.agent });
               handlers.onUpsert(event.payload.agent);
             } else {
+              this.agentPresenceSink?.({ kind: 'remove', agentId: event.payload.agentId });
               handlers.onRemove(event.payload.agentId);
             }
           },
@@ -709,6 +783,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
   async close() {
     this.stopped = true;
     this.usageSink = null;
+    this.agentPresenceSink = null;
     for (const stop of [...this.observerCleanups]) stop();
     this.observerCleanups.clear();
     await Promise.allSettled([

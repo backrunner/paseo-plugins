@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -75,6 +76,7 @@ async function fixture(t: TestContext) {
     },
   };
   return {
+    bridge,
     get queue() {
       return queue;
     },
@@ -430,4 +432,227 @@ test('schedules a new workspace launch with deterministic workspaceId, validates
   assert.equal(f.starts[0]!.workspaceId, saved.workspaceId);
   assert.equal(f.starts[0]!.newWorkspace?.isolation, 'worktree');
   assert.equal(f.store.state.launches[0]!.status, 'started');
+  assert.equal(f.store.state.launches[0]!.startedAt, 15_000);
+});
+
+test('deleting history cannot re-arm a withdrawn or rescheduled request on a delayed retry', async (t) => {
+  const f = await fixture(t);
+  await f.queue.submit(f.input);
+  const [first] = f.store.state.launches;
+  const { launch } = await f.queue.edit({ id: first!.id, revision: 0, action: 'cancel' });
+  assert.equal(launch.canceledAt, 1000);
+  await f.queue.edit({ id: launch.id, revision: launch.revision, action: 'delete' });
+  await f.restart();
+  assert.ok('rejected' in (await f.queue.submit(f.input)));
+
+  const other = { ...f.input, requestId: 'moved-earlier' };
+  await f.queue.submit(other);
+  const id = f.store.state.launches[0]!.id;
+  await f.queue.edit({ id, revision: 0, action: 'update', details: { text: 'Edited', at: 2000 } });
+  f.advance(2000);
+  await f.queue.tick();
+  await f.queue.manageHistory({
+    targets: [{ id, revision: f.store.state.launches[0]!.revision }],
+    action: 'delete',
+  });
+  await f.restart();
+  assert.equal(f.store.state.launches.length, 0);
+  assert.ok('rejected' in (await f.queue.submit(other)));
+  assert.doesNotMatch(JSON.stringify(f.store.state), /First message|Edited|moved-earlier/);
+  f.advance(f.input.at);
+  await f.queue.tick();
+  assert.equal(f.starts.length, 1);
+  await f.queue.submit({ ...other, requestId: 'new-request', at: 20_000 });
+  assert.deepEqual(f.store.state.retiredLaunchRequests, {}, 'expired protections are pruned');
+});
+
+test('full history checks beyond the first page and evicts only a finished archived record', async (t) => {
+  const f = await fixture(t);
+  await f.queue.submit(f.input);
+  f.advance(f.input.at);
+  await f.queue.tick();
+  await f.store.change(({ launches }) => {
+    for (let i = 1; i < 500; i++) {
+      launches.push({
+        ...launches[0]!,
+        id: randomUUID(),
+        agentId: randomUUID(),
+        requestId: `full-${i}`,
+        ...(i === 1 ? { status: 'scheduled' as const, at: 20_000, archivedAt: 5000 } : {}),
+      });
+    }
+  });
+  const oldest = f.store.state.launches[0]!;
+  const newLaunch = { ...f.input, requestId: 'fresh', at: 90_000 };
+  f.queue.markAgentArchived(oldest.agentId);
+  f.advance(80_000);
+  assert.ok(
+    'rejected' in (await f.queue.submit(newLaunch)),
+    'expired archive state cannot cause eviction',
+  );
+  const checked = new Set<string>();
+  f.bridge.conversationArchivedState = async (items) => {
+    assert.ok(items.length <= 50);
+    for (const item of items) checked.add(item.agentId);
+    return new Map(
+      items.filter((item) => item.agentId === oldest.agentId).map((item) => [item.agentId, true]),
+    );
+  };
+  for (let i = 0; i < 10; i++) {
+    f.advance(80_000 + i);
+    await f.queue.listSummaries();
+  }
+  assert.equal(checked.size, 499);
+  assert.ok('id' in (await f.queue.submit(newLaunch)));
+  assert.equal(f.store.state.launches.length, 500);
+  assert.equal(f.store.state.launches[0]?.requestId, 'full-1');
+  assert.equal(f.store.state.launches.at(-1)?.requestId, 'fresh');
+});
+
+test('a late archive lookup cannot override newer host events or return deleted history', async (t) => {
+  const f = await fixture(t);
+  await f.queue.submit(f.input);
+  await f.queue.submit({ ...f.input, requestId: 'second' });
+  f.advance(f.input.at);
+  await f.queue.tick();
+  await f.queue.tick();
+  const [first, second] = f.store.state.launches;
+  let finish!: (result: ReadonlyMap<string, boolean>) => void;
+  const pending = new Promise<ReadonlyMap<string, boolean>>((resolve) => {
+    finish = resolve;
+  });
+  let reads = 0;
+  f.bridge.conversationArchivedState = () => {
+    reads++;
+    return pending;
+  };
+  const a = f.queue.listSummaries();
+  const b = f.queue.listSummaries();
+  f.queue.markAgentArchived(first!.agentId);
+  await f.queue.edit({ id: second!.id, revision: second!.revision, action: 'delete' });
+  finish(
+    new Map([
+      [first!.agentId, false],
+      [second!.agentId, false],
+    ]),
+  );
+  for (const result of await Promise.all([a, b])) {
+    assert.equal(result.length, 1);
+    assert.equal(result[0]?.sessionArchived, true);
+  }
+  assert.equal(reads, 1);
+  f.advance(f.input.at + 61_000);
+  f.bridge.conversationArchivedState = async () => new Map();
+  assert.equal((await f.queue.listSummaries())[0]?.sessionArchived, undefined);
+});
+
+test('launch history supports archive, unarchive, delete, batch cleanup, and Paseo session archive reflection', async (t) => {
+  const f = await fixture(t);
+  const archivedSessions = new Map<string, boolean>();
+  let sessionChecks = 0;
+  f.bridge.conversationArchivedState = async (items) => {
+    sessionChecks++;
+    const out = new Map<string, boolean>();
+    for (const item of items) {
+      out.set(item.agentId, archivedSessions.get(item.agentId) === true);
+    }
+    return out;
+  };
+
+  await f.queue.submit({ ...f.input, requestId: 'hist-1', at: 5_000, text: 'Started one' });
+  await f.queue.submit({ ...f.input, requestId: 'hist-2', at: 6_000, text: 'Started two' });
+  await f.queue.submit({
+    ...f.input,
+    requestId: 'hist-pending',
+    at: 50_000,
+    text: 'Still pending',
+  });
+
+  const pendingLaunch = f.store.state.launches.find((l) => l.requestId === 'hist-pending')!;
+  await assert.rejects(
+    f.queue.edit({ id: pendingLaunch.id, revision: pendingLaunch.revision, action: 'archive' }),
+    /Only completed or withdrawn/,
+  );
+  await assert.rejects(
+    f.queue.edit({ id: pendingLaunch.id, revision: pendingLaunch.revision, action: 'delete' }),
+    /Only completed or withdrawn/,
+  );
+
+  f.advance(6_500);
+  await f.queue.tick();
+  await f.queue.tick();
+
+  const first = f.store.state.launches.find((l) => l.requestId === 'hist-1')!;
+  const second = f.store.state.launches.find((l) => l.requestId === 'hist-2')!;
+  assert.equal(first.status, 'started');
+  assert.equal(second.status, 'started');
+
+  archivedSessions.set(first.agentId, true);
+  let summaries = await f.queue.listSummaries();
+  assert.equal(summaries.find((s) => s.id === first.id)?.sessionArchived, true);
+  assert.equal(summaries.find((s) => s.id === second.id)?.sessionArchived, undefined);
+  assert.equal(sessionChecks, 1);
+
+  // Cached within TTL without redundant daemon queries; real-time hooks update immediately.
+  summaries = await f.queue.listSummaries();
+  assert.equal(sessionChecks, 1);
+  f.queue.markWorkspaceArchived(second.workspaceId);
+  summaries = await f.queue.listSummaries();
+  assert.equal(summaries.find((s) => s.id === second.id)?.sessionArchived, true);
+  f.queue.markAgentActive(second.agentId);
+  summaries = await f.queue.listSummaries();
+  assert.equal(summaries.find((s) => s.id === second.id)?.sessionArchived, undefined);
+
+  // Manual archive & unarchive persist across restart.
+  f.advance(8_000);
+  const archivedRes = await f.queue.edit({
+    id: second.id,
+    revision: second.revision,
+    action: 'archive',
+  });
+  assert.equal(archivedRes.launch.archivedAt, 8_000);
+  await f.restart();
+  archivedSessions.set(second.agentId, true);
+  assert.equal(
+    (await f.queue.listSummaries()).find((s) => s.id === second.id)?.sessionArchived,
+    true,
+  );
+  assert.equal(f.store.state.launches.find((l) => l.id === second.id)?.archivedAt, 8_000);
+  const unarchivedRes = await f.queue.edit({
+    id: second.id,
+    revision: archivedRes.launch.revision,
+    action: 'unarchive',
+  });
+  assert.equal(unarchivedRes.launch.archivedAt, null);
+
+  // Batch archive ignores pending schedules and only archives finished records.
+  const pendingTarget = { id: pendingLaunch.id, revision: pendingLaunch.revision };
+  const staleTarget = { id: second.id, revision: unarchivedRes.launch.revision };
+  const batchArch = await f.queue.manageHistory({
+    targets: [staleTarget, pendingTarget],
+    action: 'archive',
+  });
+  assert.equal(batchArch.affected, 1);
+  assert.equal(f.store.state.launches.find((l) => l.id === pendingLaunch.id)?.status, 'scheduled');
+
+  // Single-item delete and batch delete remove finished records permanently.
+  const delFirst = await f.queue.edit({
+    id: first.id,
+    revision: first.revision,
+    action: 'delete',
+  });
+  assert.equal(delFirst.deleted, true);
+  assert.ok(!f.store.state.launches.some((l) => l.id === first.id));
+
+  const stale = await f.queue.manageHistory({ targets: [staleTarget], action: 'delete' });
+  assert.equal(stale.affected, 0, 'a stale selection cannot delete a changed record');
+  const batchDel = await f.queue.manageHistory({
+    targets: [{ id: second.id, revision: staleTarget.revision + 1 }, pendingTarget],
+    action: 'delete',
+  });
+  assert.equal(batchDel.affected, 1);
+  assert.deepEqual(
+    f.store.state.launches.map((l) => l.id),
+    [pendingLaunch.id],
+  );
 });

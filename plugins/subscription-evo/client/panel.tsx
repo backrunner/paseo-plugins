@@ -103,6 +103,7 @@ export function Button({
   quiet = false,
   dense = false,
   fullWidth = false,
+  grow = false,
   displayTitle,
 }: {
   theme: PluginAgentPanelProps['theme'];
@@ -116,6 +117,7 @@ export function Button({
   quiet?: boolean;
   dense?: boolean;
   fullWidth?: boolean;
+  grow?: boolean;
   displayTitle?: string;
 }) {
   const [hovered, setHovered] = useState(false);
@@ -142,21 +144,23 @@ export function Button({
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       style={({ pressed }) => ({
-        paddingHorizontal: dense ? (compact ? 10 : 9) : 14,
-        paddingVertical: dense ? (compact ? 6 : 4) : compact ? 10 : 7,
+        paddingHorizontal: dense ? (compact ? 8 : 9) : 14,
+        paddingVertical: dense ? (compact ? 5 : 4) : compact ? 10 : 7,
         borderRadius: 6,
         backgroundColor: pressed
           ? primary
             ? theme.colors.accent
             : theme.colors.surface2
           : inactiveBg,
-        minHeight: dense ? (compact ? 34 : 28) : compact ? 44 : 36,
+        minHeight: dense ? (compact ? 32 : 28) : compact ? 42 : 36,
         justifyContent: 'center',
         ...(fullWidth
           ? { width: '100%' as const, alignSelf: 'stretch' as const }
-          : primary
-            ? { minWidth: 112 }
-            : {}),
+          : grow
+            ? { flex: 1, minWidth: 0 }
+            : primary
+              ? { minWidth: 112 }
+              : {}),
         ...(dense
           ? {
               borderWidth: 1,
@@ -608,6 +612,11 @@ function Panel({
   const staleRules = !!rules && JSON.stringify(rules.base) !== JSON.stringify(policy);
   const rulesDisabled = busy || isReconnecting || staleRules;
 
+  const showComposeFooter = Boolean(
+    !showSetupForm && query.data?.connected && section === 'compose',
+  );
+  const inlineError = showComposeFooter ? fatalError : actionError || fatalError;
+
   const header =
     !fixedSection && (section === 'queue' || section === 'compose') ? (
       <QueueHeader
@@ -620,6 +629,50 @@ function Panel({
         onNavigate={() => setSection(section === 'queue' ? 'compose' : 'queue')}
       />
     ) : null;
+
+  const footer = showComposeFooter ? (
+    <View style={{ gap: 8 }}>
+      {actionError ? (
+        <Text selectable accessibilityLiveRegion="polite" style={{ ...hint, color: colors.danger }}>
+          {actionError}
+        </Text>
+      ) : pendingRequest.current ? (
+        <Text style={hint}>
+          {c('保存结果尚未确认，请重试原操作', 'Save is unconfirmed. Retry the same action.')}
+        </Text>
+      ) : null}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          gap: 8,
+        }}
+      >
+        {editing ? (
+          <Button
+            {...buttonProps}
+            quiet={!layout.compact}
+            title={c('放弃编辑', 'Discard edit')}
+            disabled={busy || Boolean(pendingRequest.current)}
+            action={finishEditor}
+          />
+        ) : null}
+        <Button
+          {...buttonProps}
+          primary
+          grow={layout.compact && Boolean(editing)}
+          fullWidth={layout.compact && !editing}
+          displayTitle={editing ? c('保存修改', 'Save changes') : c('安排发送', 'Schedule')}
+          title={editing ? c('保存修改', 'Save changes') : c('安排发送', 'Schedule message')}
+          disabled={!text.trim() || (editChanged && !pendingRequest.current)}
+          action={() => {
+            void submit();
+          }}
+        />
+      </View>
+    </View>
+  ) : null;
 
   const content = (
     <>
@@ -659,7 +712,7 @@ function Panel({
           <Text style={{ ...hint, flex: 1, color: fg }}>{showStatusNotice}</Text>
         </View>
       ) : null}
-      {fatalError || actionError ? (
+      {inlineError ? (
         <View
           style={{
             gap: 8,
@@ -671,7 +724,7 @@ function Panel({
           }}
         >
           <Text selectable style={{ ...hint, color: colors.danger }}>
-            {actionError || fatalError}
+            {inlineError}
           </Text>
         </View>
       ) : null}
@@ -781,19 +834,7 @@ function Panel({
             </View>
           ) : null}
           {section === 'compose' ? (
-            <View style={{ gap: 10 }}>
-              {editing ? (
-                <View style={{ ...row, justifyContent: 'flex-end' }}>
-                  <QueueAction
-                    theme={theme}
-                    compact={layout.compact}
-                    title={c('放弃编辑', 'Discard edit')}
-                    label={c('放弃编辑', 'Discard edit')}
-                    disabled={busy || Boolean(pendingRequest.current)}
-                    onPress={finishEditor}
-                  />
-                </View>
-              ) : null}
+            <View style={{ gap: layout.compact ? 9 : 10 }}>
               {editing && editChanged && !pendingRequest.current ? (
                 <View style={{ gap: 8 }}>
                   <Text style={hint}>
@@ -828,7 +869,12 @@ function Panel({
                 maxLength={16000}
                 placeholder={c('输入要发送的消息', 'Message to send')}
                 placeholderTextColor={muted}
-                style={{ ...input, minHeight: 84, maxHeight: 168, textAlignVertical: 'top' }}
+                style={{
+                  ...input,
+                  minHeight: layout.compact ? 72 : 84,
+                  maxHeight: layout.compact ? 116 : 168,
+                  textAlignVertical: 'top',
+                }}
               />
               {!editing && !text.trim() && !pendingRequest.current && composerPrompt ? (
                 <QueueAction
@@ -849,8 +895,8 @@ function Panel({
                 disabled={busy || Boolean(pendingRequest.current)}
               />
               {mode === 'at' ? (
-                <View style={{ gap: 8 }}>
-                  <View style={{ ...row, gap: 6 }}>
+                <View style={{ gap: layout.compact ? 7 : 8 }}>
+                  <View style={{ ...row, gap: layout.compact ? 5 : 6 }}>
                     {[10, 30, 60, 120].map((minutes) => (
                       <Button
                         {...buttonProps}
@@ -860,10 +906,16 @@ function Panel({
                         title={c(`${minutes} 分钟后`, `In ${minutes} min`)}
                         displayTitle={
                           minutes === 60
-                            ? c('1 小时后', 'In 1 hour')
+                            ? layout.compact
+                              ? c('1小时', '+1h')
+                              : c('1 小时后', 'In 1 hour')
                             : minutes === 120
-                              ? c('2 小时后', 'In 2 hours')
-                              : undefined
+                              ? layout.compact
+                                ? c('2小时', '+2h')
+                                : c('2 小时后', 'In 2 hours')
+                              : layout.compact
+                                ? c(`${minutes}分`, `+${minutes}m`)
+                                : undefined
                         }
                         disabled={Boolean(pendingRequest.current)}
                         action={() => {
@@ -877,6 +929,7 @@ function Panel({
                       dense
                       selected={preset === 'tomorrow-9'}
                       title={c('明早 9:00', 'Tomorrow 9:00')}
+                      displayTitle={layout.compact ? c('明早 9:00', 'Tmrw 9:00') : undefined}
                       disabled={Boolean(pendingRequest.current)}
                       action={() => {
                         const target = new Date();
@@ -947,8 +1000,8 @@ function Panel({
                 </View>
               ) : null}
               {mode === 'quota' ? (
-                <View style={{ gap: 8 }}>
-                  <View style={{ ...row, gap: 6 }}>
+                <View style={{ gap: layout.compact ? 7 : 8 }}>
+                  <View style={{ ...row, gap: layout.compact ? 5 : 6 }}>
                     {(
                       [
                         [0, 0, c('立即（0 分钟）', '0 min')],
@@ -1000,37 +1053,6 @@ function Panel({
                     </View>
                   </View>
                 </View>
-              ) : null}
-              <View
-                style={{
-                  ...row,
-                  justifyContent: 'flex-end',
-                  paddingTop: 10,
-                  borderTopWidth: 1,
-                  borderTopColor: theme.colors.border,
-                }}
-              >
-                <Button
-                  {...buttonProps}
-                  primary
-                  fullWidth={layout.compact}
-                  displayTitle={editing ? c('保存修改', 'Save changes') : c('安排发送', 'Schedule')}
-                  title={
-                    editing ? c('保存修改', 'Save changes') : c('安排发送', 'Schedule message')
-                  }
-                  disabled={!text.trim() || (editChanged && !pendingRequest.current)}
-                  action={() => {
-                    void submit();
-                  }}
-                />
-              </View>
-              {pendingRequest.current && !error ? (
-                <Text style={hint}>
-                  {c(
-                    '保存结果尚未确认，请重试原操作',
-                    'Save is unconfirmed. Retry the same action.',
-                  )}
-                </Text>
               ) : null}
             </View>
           ) : null}
@@ -1192,6 +1214,7 @@ function Panel({
       <View style={{ gap: 12, width: '100%' }}>
         {header}
         {content}
+        {footer}
       </View>
     );
   }
@@ -1202,9 +1225,10 @@ function Panel({
         {header ? (
           <View
             style={{
+              flexShrink: 0,
               paddingHorizontal: pad,
-              paddingTop: 10,
-              paddingBottom: layout.compact ? 10 : 8,
+              paddingTop: layout.compact ? 8 : 10,
+              paddingBottom: 8,
               borderBottomWidth: 1,
               borderBottomColor: theme.colors.border,
             }}
@@ -1216,39 +1240,84 @@ function Panel({
           style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}
           contentContainerStyle={{
             paddingHorizontal: pad,
-            paddingTop: 12,
-            paddingBottom: layout.compact ? 20 : 14,
-            gap: 12,
+            paddingTop: layout.compact ? 10 : 12,
+            paddingBottom: footer ? 12 : layout.compact ? 20 : 14,
+            gap: layout.compact ? 10 : 12,
           }}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
         >
           {content}
         </ScrollView>
+        {footer ? (
+          <View
+            style={{
+              flexShrink: 0,
+              paddingHorizontal: pad,
+              paddingTop: 10,
+              paddingBottom: layout.compact ? 12 : 10,
+              borderTopWidth: 1,
+              borderTopColor: theme.colors.border,
+            }}
+          >
+            {footer}
+          </View>
+        ) : null}
       </View>
     );
   }
+  const panelPad = layout.compact ? 14 : 16;
   return (
-    <ScrollView
-      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
-      contentContainerStyle={{
-        padding: layout.compact ? 14 : 16,
-        paddingBottom: layout.compact ? 28 : 20,
-      }}
-      keyboardShouldPersistTaps="handled"
-      keyboardDismissMode="on-drag"
-    >
-      <View
-        style={{
-          gap: 16,
-          maxWidth: 780,
-          width: '100%',
-          alignSelf: 'center',
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}>
+      {header ? (
+        <View
+          style={{
+            flexShrink: 0,
+            paddingHorizontal: panelPad,
+            paddingTop: layout.compact ? 10 : 12,
+            paddingBottom: 10,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+          }}
+        >
+          <View style={{ maxWidth: 780, width: '100%', alignSelf: 'center' }}>{header}</View>
+        </View>
+      ) : null}
+      <ScrollView
+        style={{ flex: 1, minHeight: 0 }}
+        contentContainerStyle={{
+          padding: panelPad,
+          paddingBottom: footer ? 14 : layout.compact ? 28 : 20,
         }}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
       >
-        {header}
-        {content}
-      </View>
-    </ScrollView>
+        <View
+          style={{
+            gap: layout.compact ? 12 : 16,
+            maxWidth: 780,
+            width: '100%',
+            alignSelf: 'center',
+          }}
+        >
+          {content}
+        </View>
+      </ScrollView>
+      {footer ? (
+        <View
+          style={{
+            flexShrink: 0,
+            paddingHorizontal: panelPad,
+            paddingTop: 10,
+            paddingBottom: layout.compact ? 14 : 12,
+            borderTopWidth: 1,
+            borderTopColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+          }}
+        >
+          <View style={{ maxWidth: 780, width: '100%', alignSelf: 'center' }}>{footer}</View>
+        </View>
+      ) : null}
+    </View>
   );
 }

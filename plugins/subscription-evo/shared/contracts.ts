@@ -67,6 +67,7 @@ export const launchList = defineRpc({
     error: z.string().nullable(),
     errorCode: z.string().nullable().optional(),
     autoDetected: AutoBinding.nullable().optional(),
+    now: z.number().optional(),
   }),
 });
 export const launchCounts = defineRpc({
@@ -97,10 +98,21 @@ export const launchEdit = defineRpc({
   input: z.object({
     id,
     revision: z.number().int().nonnegative(),
-    action: z.enum(['cancel', 'update', 'check', 'retry']),
+    action: z.enum(['cancel', 'update', 'check', 'retry', 'archive', 'unarchive', 'delete']),
     details: LaunchDetails.optional(),
   }),
-  output: z.object({ launch: Launch }),
+  output: z.object({ launch: Launch, deleted: z.boolean().optional() }),
+});
+export const launchHistory = defineRpc({
+  name: 'launch.history',
+  input: z.object({
+    targets: z
+      .array(launchEdit.input.pick({ id: true, revision: true }))
+      .min(1)
+      .max(500),
+    action: z.enum(['archive', 'delete']),
+  }),
+  output: z.object({ affected: z.number().int().nonnegative() }),
 });
 export const add = defineRpc({
   name: 'queue.add',

@@ -1,7 +1,7 @@
 import type { PluginServerContext, PluginSettingsState } from '@getpaseo/plugin/server';
 import { join } from 'node:path';
 import * as rpc from './shared/contracts';
-import { freshState, LaunchSummary } from './shared/model';
+import { freshState } from './shared/model';
 import { connectionRetryDelay, inspectBinding, LocalBridge } from './server/bridge';
 import { Store } from './server/store';
 import { Engine } from './server/engine';
@@ -161,6 +161,14 @@ export default function contribute(server: PluginServerContext) {
         bridge.setUsageSink((entries, agentId) => {
           telemetry?.ingestUsageReports(entries, agentId);
         });
+        bridge.setAgentPresenceSink((event) => {
+          if (event.kind === 'upsert') {
+            if (event.agent.archivedAt) engine?.launches.markAgentArchived(event.agent.id);
+            else engine?.launches.markAgentActive(event.agent.id);
+          } else {
+            engine?.launches.invalidateAgentArchiveCache(event.agentId);
+          }
+        });
         telemetry.start();
         engine.start();
         hasEverConnected = true;
@@ -301,17 +309,13 @@ export default function contribute(server: PluginServerContext) {
     await configuration;
     const status = statusSnapshot();
     return {
-      launches: (engine?.store.state.launches ?? []).map((launch) =>
-        LaunchSummary.parse({
-          ...launch,
-          preview: launch.text.length > 320 ? `${launch.text.slice(0, 320)}…` : launch.text,
-        }),
-      ),
+      launches: engine ? await engine.launches.listSummaries() : [],
       connected: status.connected,
       connectionStatus: status.connectionStatus,
       error: status.error,
       errorCode: status.errorCode,
       autoDetected: status.autoDetected,
+      now: Date.now(),
     };
   });
   server.handle(rpc.launchCounts, async () => {
@@ -339,6 +343,9 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(rpc.launchSubmit, async (input) => (await requireEngine()).launches.submit(input));
   server.handle(rpc.launchEdit, async (input) => (await requireEngine()).launches.edit(input));
+  server.handle(rpc.launchHistory, async (input) =>
+    (await requireEngine()).launches.manageHistory(input),
+  );
   server.handle(rpc.add, async (input) => (await requireEngine()).add(input));
   server.handle(rpc.submit, async (input) => (await requireEngine()).submit(input));
   server.handle(rpc.edit, async (input) => (await requireEngine()).edit(input));
@@ -425,8 +432,16 @@ export default function contribute(server: PluginServerContext) {
       engine?.wakeAgent(agent.id);
     }),
     server.addHook('agent.archive.after', ({ agent }) => {
-      telemetry?.onAgentInactive(agent.id);
-      return guard(() => engine?.pauseAgent(agent.id, 'archived'));
+      if (agent?.id) {
+        telemetry?.onAgentInactive(agent.id);
+        engine?.launches.markAgentArchived(agent.id);
+      }
+      return guard(() => (agent?.id ? engine?.pauseAgent(agent.id, 'archived') : undefined));
+    }),
+    server.addHook('workspace.archive.after', async ({ workspace }) => {
+      if (workspace?.id) {
+        engine?.launches.markWorkspaceArchived(workspace.id);
+      }
     }),
     server.addHook('agent.close.after', ({ agent }) => {
       telemetry?.onAgentInactive(agent.id);
