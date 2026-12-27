@@ -61,6 +61,10 @@ export function faultMessageKey(fault: GoalFaultCode) {
       return 'faultNativeUnsupported' as const;
     case 'invalid_objective':
       return 'faultInvalidObjective' as const;
+    case 'invalid_addition':
+      return 'faultInvalidAddition' as const;
+    case 'invalid_checklist':
+      return 'faultInvalidChecklist' as const;
     case 'delivery_unconfirmed':
       return 'faultDeliveryUnconfirmed' as const;
     case 'read_failed':

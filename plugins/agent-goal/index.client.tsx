@@ -3,6 +3,7 @@ import { goalMutateRpc } from './shared/contracts';
 import { GoalChatFooterCard } from './client/chat-footer';
 import { GoalComposerPillItem } from './client/composer-pill';
 import { GOAL_STATUS_ICONS } from './client/icons';
+import { faultMessageKey } from './client/labels';
 import { messages } from './client/messages';
 import { GoalDetailScreen, GoalInspectorPanel, WorkspaceGoalsPanel } from './client/panels';
 import { GoalSettingsScreen } from './client/settings';
@@ -234,10 +235,11 @@ export default function contribute(client: PluginClientContext) {
       async onSubmit({ args, agent, rpc, workspaceLayout }) {
         const trimmed = args.trim();
         if (trimmed) {
-          await rpc(goalMutateRpc, {
+          const result = await rpc(goalMutateRpc, {
             agentId: agent.id,
             operation: { type: 'start', objective: trimmed },
           });
+          if (!result.ok) throw new Error(client.i18n.t(messages, faultMessageKey(result.fault)));
         }
         workspaceLayout.open(
           { panelId: 'goal-inspector', params: { agentId: agent.id } },

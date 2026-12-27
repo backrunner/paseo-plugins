@@ -60,6 +60,8 @@ export const goalFaultCodeSchema = z.enum([
   'turn_active',
   'native_unsupported',
   'invalid_objective',
+  'invalid_addition',
+  'invalid_checklist',
   'delivery_unconfirmed',
   'read_failed',
   'write_failed',
@@ -137,6 +139,7 @@ export const goalHandoffCandidateSchema = z.object({
 export type GoalHandoffCandidate = z.output<typeof goalHandoffCandidateSchema>;
 
 export const goalViewSnapshotSchema = z.object({
+  revision: z.string().optional(),
   agentId: z.string().min(1),
   provider: z.string().min(1),
   sessionId: z.string().nullable(),
@@ -155,6 +158,8 @@ export const goalViewSnapshotSchema = z.object({
 export type GoalViewSnapshot = z.output<typeof goalViewSnapshotSchema>;
 
 export const goalMetadataSummarySchema = z.object({
+  // Older daemon snapshots omit this until the next inspection.
+  revision: z.string().optional(),
   hasGoal: z.boolean(),
   goalId: z.string().nullable(),
   objectivePreview: z.string().nullable(),
@@ -248,6 +253,7 @@ export const goalMutateRpc = defineRpc({
     agentId: z.string().min(1),
     expectedSessionId: z.string().nullable().optional(),
     expectedGoalId: z.string().nullable().optional(),
+    expectedRevision: z.string().optional(),
     operation: goalMutationOperationSchema,
   }),
   output: goalRpcResultSchema,
@@ -371,6 +377,7 @@ export function buildMetadataSummary(
         : null
       : (note?.currentStep ?? counts.inProgressTitle ?? null);
   return {
+    ...(snapshot.revision ? { revision: snapshot.revision } : {}),
     hasGoal: goal !== null,
     goalId: goal?.id ?? null,
     objectivePreview: preview,
@@ -394,7 +401,12 @@ export function metadataSummaryFingerprint(
   summary: GoalMetadataSummary | null | undefined,
 ): string {
   if (!summary || !summary.hasGoal) return 'empty';
-  return [
+  // Legacy summaries only expose a preview and counters. New ones also cover
+  // the full objective, ordered checklist and notes via the daemon revision.
+  return JSON.stringify([
+    summary.revision,
+    summary.objectivePreview,
+    summary.accumulatedSeconds,
     summary.goalId ?? '',
     summary.state ?? '',
     summary.interrupted ? '1' : '0',
@@ -406,7 +418,7 @@ export function metadataSummaryFingerprint(
     summary.isTicking ? '1' : '0',
     summary.footerDismissed ? '1' : '0',
     summary.followUpAfterComplete ? '1' : '0',
-  ].join('|');
+  ]);
 }
 
 export function parseMetadataSummary(raw: unknown): GoalMetadataSummary | null {

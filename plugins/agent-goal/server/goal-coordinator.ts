@@ -46,7 +46,6 @@ import {
   seedStoppedCodexThreadGoal,
 } from './codex-adapter';
 import {
-  activityNoteKey,
   applyChecklistToggle,
   buildActivityNotePatch,
   buildChecklistPatch,
@@ -54,12 +53,15 @@ import {
   buildHandoffAndSummaryPatch,
   buildSessionScopeKey,
   buildStaleMetadataCleanupPatch,
+  clearedNativeGoalKey,
   completedGoalMetaKey,
   computeHandoffCandidate,
   createChecklistFromTitles,
+  goalRevision,
   pluginGoalKey,
   readStoredActivityNote,
   readStoredChecklist,
+  readClearedNativeGoal,
   readStoredCompletedGoalMeta,
   readStoredHandoff,
   readStoredPluginGoal,
@@ -68,6 +70,7 @@ import {
   shouldSuppressClearedCompletedGoal,
   timersEqual,
   toPluginGoalRecord,
+  visibleActivityNote,
   type StoredCompletedGoalMeta,
   type StoredPluginGoal,
   type TimerSyncIntent,
@@ -107,12 +110,34 @@ interface RawInspection {
   claudeClearedObjective?: string;
 }
 
+interface SnapshotOptions {
+  intent?: TimerSyncIntent;
+  overrideTurnStartedAtMs?: number | null;
+  migratedChecklist?: GoalChecklistItem[];
+  migratedNote?: GoalActivityNote | null;
+  completedMetaOverride?: StoredCompletedGoalMeta | null;
+  extraMetadataPatch?: Record<string, unknown>;
+}
+
 const CONFIRM_BACKOFF_MS = [0, 150, 320, 600, 1050, 1600, 2200] as const;
+
+async function writeMetadata(
+  paseo: PaseoClient,
+  agentId: string,
+  patch: Record<string, unknown>,
+): Promise<void> {
+  try {
+    await paseo.agents.ref(agentId).setMetadata(patch as Record<string, never>);
+  } catch {
+    throw new GoalFaultError('write_failed');
+  }
+}
 
 export class GoalCoordinator {
   private readonly getConfig: () => GoalPluginConfig;
   private readonly notifications?: PluginNotifications;
   private readonly inFlightAgents = new Set<string>();
+  private readonly agentOperations = new Map<string, Promise<unknown>>();
   private readonly turnStartTimes = new Map<string, number>();
   private readonly deferredDispatches = new Map<string, DeferredNativeDispatch>();
   private readonly lastNotifiedState = new Map<string, string>();
@@ -135,6 +160,7 @@ export class GoalCoordinator {
   dispose(): void {
     this.lifetime.abort();
     this.inFlightAgents.clear();
+    this.agentOperations.clear();
     this.turnStartTimes.clear();
     this.deferredDispatches.clear();
     this.lastNotifiedState.clear();
@@ -164,20 +190,22 @@ export class GoalCoordinator {
     }
 
     try {
-      const raw = await this.inspectRaw(paseo, agentId, this.lifetime.signal, false);
-      if (!raw.goal || raw.goal.state !== 'complete') {
-        await this.finalizeSnapshot(paseo, raw);
-        return;
-      }
-      const nextCompletedMeta: StoredCompletedGoalMeta = {
-        goalId: raw.goal.id,
-        updatedAtMs: raw.goal.updatedAtMs ?? 0,
-        footerDismissed: true,
-        followUpAfterComplete: true,
-        cleared: false,
-      };
-      await this.finalizeSnapshot(paseo, raw, {
-        completedMetaOverride: nextCompletedMeta,
+      await this.inAgentOrder(agentId, this.lifetime.signal, async () => {
+        const raw = await this.inspectRaw(paseo, agentId, this.lifetime.signal, false);
+        if (!raw.goal || raw.goal.state !== 'complete') {
+          await this.finalizeSnapshot(paseo, raw);
+          return;
+        }
+        const nextCompletedMeta: StoredCompletedGoalMeta = {
+          goalId: raw.goal.id,
+          updatedAtMs: raw.goal.updatedAtMs ?? 0,
+          footerDismissed: true,
+          followUpAfterComplete: true,
+          cleared: false,
+        };
+        await this.finalizeSnapshot(paseo, raw, {
+          completedMetaOverride: nextCompletedMeta,
+        });
       });
     } catch {
       // Best-effort follow-up transition check
@@ -199,13 +227,15 @@ export class GoalCoordinator {
     }
 
     try {
-      const raw = await this.inspectRaw(paseo, agentId, this.lifetime.signal, false);
-      const snapshot = await this.finalizeSnapshot(paseo, raw, {
-        intent: { kind: 'observe', turnEnded: true },
-        overrideTurnStartedAtMs: recordedStart,
-      });
+      await this.inAgentOrder(agentId, this.lifetime.signal, async () => {
+        const raw = await this.inspectRaw(paseo, agentId, this.lifetime.signal, false);
+        const snapshot = await this.finalizeSnapshot(paseo, raw, {
+          intent: { kind: 'observe', turnEnded: true },
+          overrideTurnStartedAtMs: recordedStart,
+        });
 
-      await this.maybeSendTransitionNotification(raw.agent, snapshot);
+        await this.maybeSendTransitionNotification(raw.agent, snapshot);
+      });
     } catch (err) {
       if (!(err instanceof GoalFaultError)) {
         console.warn(
@@ -234,6 +264,7 @@ export class GoalCoordinator {
       agentId: string;
       expectedSessionId?: string | null;
       expectedGoalId?: string | null;
+      expectedRevision?: string;
       operation: GoalMutationOperation;
     },
   ): Promise<GoalRpcResult> {
@@ -295,6 +326,27 @@ export class GoalCoordinator {
     return rows;
   }
 
+  // Inspections also persist summaries, timers and handoffs. Order those
+  // read-modify-writes with edits without treating a passive read as a busy agent.
+  private async inAgentOrder<T>(
+    agentId: string,
+    signal: AbortSignal,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.agentOperations.get(agentId) ?? Promise.resolve();
+    const run = () => {
+      assertNotAborted(signal);
+      return work();
+    };
+    const current = previous.then(run, run);
+    this.agentOperations.set(agentId, current);
+    try {
+      return await current;
+    } finally {
+      if (this.agentOperations.get(agentId) === current) this.agentOperations.delete(agentId);
+    }
+  }
+
   private async withAgentLock<T>(
     agentId: string,
     signal: AbortSignal,
@@ -305,8 +357,7 @@ export class GoalCoordinator {
     }
     this.inFlightAgents.add(agentId);
     try {
-      assertNotAborted(signal);
-      return await work();
+      return await this.inAgentOrder(agentId, signal, work);
     } finally {
       this.inFlightAgents.delete(agentId);
     }
@@ -432,7 +483,7 @@ export class GoalCoordinator {
     );
 
     const existingPluginGoal = readStoredPluginGoal(agent.metadata, scopeKey);
-    const completedMeta = readStoredCompletedGoalMeta(agent.metadata, scopeKey);
+    const completedMeta = readClearedNativeGoal(agent.metadata, scopeKey);
 
     try {
       if (preferredEngine === 'codex-native') {
@@ -591,18 +642,7 @@ export class GoalCoordinator {
     }
   }
 
-  private async finalizeSnapshot(
-    paseo: PaseoClient,
-    raw: RawInspection,
-    options: {
-      intent?: TimerSyncIntent;
-      overrideTurnStartedAtMs?: number | null;
-      migratedChecklist?: GoalChecklistItem[];
-      migratedNote?: GoalActivityNote | null;
-      completedMetaOverride?: StoredCompletedGoalMeta | null;
-      extraMetadataPatch?: Record<string, unknown>;
-    } = {},
-  ): Promise<GoalViewSnapshot> {
+  private buildSnapshot(raw: RawInspection, options: SnapshotOptions = {}) {
     const nowMs = Date.now();
     const { agent, sessionId, scopeKey, preferredEngine, nativeAvailable, goal } = raw;
     const turnStartedAtMs =
@@ -612,16 +652,17 @@ export class GoalCoordinator {
 
     const prevTimer = readStoredTimer(agent.metadata);
     const intent: TimerSyncIntent = options.intent ?? { kind: 'observe' };
-    if (intent.kind === 'reset' && this.turnStartTimes.has(agent.id)) {
-      this.turnStartTimes.set(agent.id, nowMs);
-    }
     const { nextStored: nextTimer, view: timerView } = reconcileTimerState({
       previous: prevTimer,
       goal,
       codexNativeSeconds: raw.codexNativeSeconds,
       codexUpdatedAtMs: raw.codexUpdatedAtMs,
       sessionKey: scopeKey,
-      turnStartedAtMs,
+      // A new managed timer starts now, even if the current turn started earlier.
+      turnStartedAtMs:
+        intent.kind === 'reset' && goal?.engine !== 'codex-native' && turnStartedAtMs !== null
+          ? nowMs
+          : turnStartedAtMs,
       nowMs,
       intent,
     });
@@ -641,15 +682,7 @@ export class GoalCoordinator {
 
     const note =
       options.migratedNote !== undefined
-        ? goal?.state === 'complete'
-          ? options.migratedNote?.currentStep && options.migratedNote.isCompletionSummary
-            ? {
-                currentStep: options.migratedNote.currentStep,
-                isCompletionSummary: true,
-                updatedAtMs: options.migratedNote.updatedAtMs,
-              }
-            : null
-          : options.migratedNote
+        ? visibleActivityNote(options.migratedNote, goal?.state ?? null)
         : readStoredActivityNote(agent.metadata, scopeKey, goal?.id ?? null, goal?.state ?? null);
 
     const storedCompletedMeta =
@@ -704,6 +737,18 @@ export class GoalCoordinator {
       ...(warningCode ? { warningCode } : {}),
     };
 
+    if (goal) snapshot.revision = goalRevision(snapshot);
+    return { snapshot, nowMs, prevTimer, nextTimer, autoCompletedChecklist, storedCompletedMeta };
+  }
+
+  private async finalizeSnapshot(
+    paseo: PaseoClient,
+    raw: RawInspection,
+    options: SnapshotOptions = {},
+  ): Promise<GoalViewSnapshot> {
+    const { agent, sessionId, scopeKey, preferredEngine, goal } = raw;
+    const { snapshot, nowMs, prevTimer, nextTimer, autoCompletedChecklist, storedCompletedMeta } =
+      this.buildSnapshot(raw, options);
     const metadataPatch: Record<string, unknown> = {
       ...buildStaleMetadataCleanupPatch({
         existingMetadata: agent.metadata,
@@ -712,6 +757,17 @@ export class GoalCoordinator {
       }),
       ...(options.extraMetadataPatch ?? {}),
     };
+    // A busy provider can reject a new native run. Retire the previous managed
+    // goal and its dismissal state only once the new native goal is confirmed.
+    if (options.intent?.kind === 'reset' && goal && goal.engine !== 'plugin-managed') {
+      for (const key of [
+        pluginGoalKey(scopeKey),
+        completedGoalMetaKey(scopeKey),
+        clearedNativeGoalKey(scopeKey),
+      ]) {
+        if (agent.metadata?.[key] !== undefined) metadataPatch[key] = null;
+      }
+    }
     // Clear stale Claude pause record if a new native Claude goal took over in chat
     if (preferredEngine === 'claude-native' && sessionId && goal && goal.state !== 'paused') {
       const pauseKey = claudePausedMetadataKey(sessionId);
@@ -723,7 +779,10 @@ export class GoalCoordinator {
       metadataPatch[TIMER_METADATA_KEY] = nextTimer;
     }
     if (options.migratedChecklist !== undefined || autoCompletedChecklist) {
-      Object.assign(metadataPatch, buildChecklistPatch(scopeKey, goal?.id ?? null, checklist));
+      Object.assign(
+        metadataPatch,
+        buildChecklistPatch(scopeKey, goal?.id ?? null, snapshot.checklist),
+      );
     }
     if (options.migratedNote !== undefined) {
       Object.assign(
@@ -732,9 +791,15 @@ export class GoalCoordinator {
       );
     }
     if (options.completedMetaOverride !== undefined) {
+      // Dismissing a managed follow-up must not resurrect the previous native goal.
+      const override = options.completedMetaOverride;
+      const legacy = readStoredCompletedGoalMeta(agent.metadata, scopeKey);
+      if (override?.cleared || legacy?.cleared) {
+        metadataPatch[clearedNativeGoalKey(scopeKey)] = override?.cleared ? override : legacy;
+      }
       Object.assign(
         metadataPatch,
-        buildCompletedGoalMetaPatch(scopeKey, options.completedMetaOverride),
+        buildCompletedGoalMetaPatch(scopeKey, override?.cleared ? null : override),
       );
     } else if (
       goal &&
@@ -752,11 +817,17 @@ export class GoalCoordinator {
     });
     Object.assign(metadataPatch, handoffAndSummary);
 
+    const previousStart = this.turnStartTimes.get(agent.id);
     if (Object.keys(metadataPatch).length > 0) {
-      await paseo.agents
-        .ref(agent.id)
-        .setMetadata(metadataPatch as Record<string, never>)
-        .catch(() => {});
+      await writeMetadata(paseo, agent.id, metadataPatch);
+    }
+    if (
+      options.intent?.kind === 'reset' &&
+      goal?.engine !== 'codex-native' &&
+      previousStart !== undefined &&
+      this.turnStartTimes.get(agent.id) === previousStart
+    ) {
+      this.turnStartTimes.set(agent.id, nowMs);
     }
 
     return snapshot;
@@ -767,16 +838,18 @@ export class GoalCoordinator {
     agentId: string,
     signal: AbortSignal,
   ): Promise<GoalViewSnapshot> {
-    const raw = await this.inspectRaw(paseo, agentId, signal, true);
-    const deferred = this.deferredDispatches.get(agentId);
-    if (
-      deferred &&
-      deferred.sessionId === raw.sessionId &&
-      this.operationReflected(deferred.operation, raw.goal)
-    ) {
-      this.deferredDispatches.delete(agentId);
-    }
-    return this.finalizeSnapshot(paseo, raw);
+    return this.inAgentOrder(agentId, signal, async () => {
+      const raw = await this.inspectRaw(paseo, agentId, signal, true);
+      const deferred = this.deferredDispatches.get(agentId);
+      if (
+        deferred &&
+        deferred.sessionId === raw.sessionId &&
+        this.operationReflected(deferred.operation, raw.goal)
+      ) {
+        this.deferredDispatches.delete(agentId);
+      }
+      return this.finalizeSnapshot(paseo, raw);
+    });
   }
 
   private operationReflected(op: GoalMutationOperation, goal: GoalRecord | null): boolean {
@@ -807,6 +880,7 @@ export class GoalCoordinator {
       agentId: string;
       expectedSessionId?: string | null;
       expectedGoalId?: string | null;
+      expectedRevision?: string;
       operation: GoalMutationOperation;
       source?: 'user' | 'agent';
     },
@@ -830,6 +904,14 @@ export class GoalCoordinator {
         throw new GoalFaultError('session_changed');
       }
       if (expectedGoalId !== undefined && (before.goal?.id ?? null) !== expectedGoalId) {
+        throw new GoalFaultError('goal_conflict');
+      }
+      // Native commands can change a goal without updating Paseo metadata first.
+      // Compare the freshly observed state without publishing an intermediate write.
+      if (
+        input.expectedRevision !== undefined &&
+        this.buildSnapshot(before).snapshot.revision !== input.expectedRevision
+      ) {
         throw new GoalFaultError('goal_conflict');
       }
 
@@ -882,20 +964,9 @@ export class GoalCoordinator {
                 cleared: true,
               }
             : null;
-        const clearPatch: Record<string, unknown> = {
-          [pluginGoalKey(before.scopeKey)]: null,
-          ...buildCompletedGoalMetaPatch(before.scopeKey, tombstone),
-          ...buildChecklistPatch(before.scopeKey, null, []),
-          ...buildActivityNotePatch(before.scopeKey, null, null),
-        };
-        await paseo.agents
-          .ref(before.agent.id)
-          .setMetadata(clearPatch as Record<string, never>)
-          .catch(() => {
-            throw new GoalFaultError('write_failed');
-          });
-        const after = await this.inspectRaw(paseo, before.agent.id, signal, false);
+        const after = { ...before, goal: null };
         const snapshot = await this.finalizeSnapshot(paseo, after, {
+          extraMetadataPatch: { [pluginGoalKey(before.scopeKey)]: null },
           intent: { kind: 'clear' },
           migratedChecklist: [],
           migratedNote: null,
@@ -917,7 +988,7 @@ export class GoalCoordinator {
           nextChecklist = applyChecklistToggle(prevChecklist, operation.itemId, operation.done);
         } else if (operation.type === 'checklist_add') {
           if (prevChecklist.length >= 24) {
-            throw new GoalFaultError('goal_conflict', 'Maximum 24 checklist items reached.');
+            throw new GoalFaultError('invalid_checklist', 'Maximum 24 checklist items reached.');
           }
           nextChecklist = [
             ...prevChecklist,
@@ -1012,27 +1083,6 @@ export class GoalCoordinator {
         });
       }
 
-      // If the user explicitly starts a fresh Goal from the GUI on a native-capable session, clear any
-      // prior plugin-managed follow-up record or completed tombstone so native `/goal` takes over cleanly.
-      if (
-        source === 'user' &&
-        operation.type === 'start' &&
-        before.preferredEngine !== 'plugin-managed'
-      ) {
-        if (
-          before.agent.metadata?.[pluginGoalKey(before.scopeKey)] ||
-          before.agent.metadata?.[completedGoalMetaKey(before.scopeKey)]
-        ) {
-          await paseo.agents
-            .ref(before.agent.id)
-            .setMetadata({
-              [pluginGoalKey(before.scopeKey)]: null,
-              [completedGoalMetaKey(before.scopeKey)]: null,
-            } as Record<string, never>)
-            .catch(() => {});
-        }
-      }
-
       // Determine effective target engine for this mutation
       const targetEngine: GoalEngineKind =
         source === 'user' && operation.type === 'start'
@@ -1111,7 +1161,9 @@ export class GoalCoordinator {
       completedMetaTombstone: StoredCompletedGoalMeta | null;
     },
   ): Promise<GoalViewSnapshot> {
-    const existing = readStoredPluginGoal(before.agent.metadata, before.scopeKey);
+    const existing = followUpSeed?.seedCompletedNativeGoal
+      ? null
+      : readStoredPluginGoal(before.agent.metadata, before.scopeKey);
     const seedObjective = existing?.objective ?? followUpSeed?.seedCompletedNativeGoal?.objective;
     const nowMs = Date.now();
     let nextGoal: StoredPluginGoal | null = existing;
@@ -1238,29 +1290,14 @@ export class GoalCoordinator {
     }
 
     assertNotAborted(signal);
-    const patch: Record<string, unknown> = {
-      [pluginGoalKey(before.scopeKey)]: nextGoal,
-      ...buildChecklistPatch(before.scopeKey, nextGoal?.id ?? null, nextChecklist),
-      ...buildActivityNotePatch(before.scopeKey, nextGoal?.id ?? null, nextNote),
-      ...(followUpSeed?.completedMetaTombstone
-        ? buildCompletedGoalMetaPatch(before.scopeKey, followUpSeed.completedMetaTombstone)
-        : nextGoal
-          ? buildCompletedGoalMetaPatch(before.scopeKey, null)
-          : {}),
-    };
-    await paseo.agents
-      .ref(before.agent.id)
-      .setMetadata(patch as Record<string, never>)
-      .catch(() => {
-        throw new GoalFaultError('write_failed');
-      });
-
-    const after = await this.inspectRaw(paseo, before.agent.id, signal, false);
+    // Publish the managed goal, details and revision in a single metadata update.
+    const after = { ...before, goal: nextGoal ? toPluginGoalRecord(nextGoal) : null };
     const resolvedIntent: TimerSyncIntent =
       timerIntent.kind === 'carry'
         ? { ...timerIntent, preEditTurnStartMs: editTurnStartMs }
         : timerIntent;
     const snapshot = await this.finalizeSnapshot(paseo, after, {
+      extraMetadataPatch: { [pluginGoalKey(before.scopeKey)]: nextGoal },
       intent: resolvedIntent,
       migratedChecklist: nextChecklist,
       migratedNote: nextNote,
@@ -1330,13 +1367,13 @@ export class GoalCoordinator {
         : [];
       let baseInspection = before;
       const oldGoalId = before.goal?.id;
-      if (before.goal || before.codexHasUnderlyingRow) {
+      if (before.codexHasUnderlyingRow) {
         baseInspection = await this.dispatchCodexSlashAndConfirm({
           paseo,
           agentId,
           before,
           slashArg: 'clear',
-          expectedCheck: (after) => after.goal === null && !after.codexHasUnderlyingRow,
+          expectedCheck: (after) => !after.codexHasUnderlyingRow,
           signal: this.lifetime.signal,
         });
       }
@@ -1347,7 +1384,9 @@ export class GoalCoordinator {
         slashArg: operation.objective,
         previousGoalId: oldGoalId,
         expectedCheck: (next) =>
-          next.goal?.objective === operation.objective && next.goal.state === 'active',
+          next.goal?.engine === 'codex-native' &&
+          next.goal.objective === operation.objective &&
+          next.goal.state === 'active',
         signal: this.lifetime.signal,
       });
       return this.finalizeSnapshot(paseo, after, {
@@ -1506,15 +1545,6 @@ export class GoalCoordinator {
       if (!isValidGoalObjectiveText(targetObjective)) {
         throw new GoalFaultError('invalid_objective');
       }
-      if (before.sessionId) {
-        await paseo.agents
-          .ref(agentId)
-          .setMetadata({ [claudePausedMetadataKey(before.sessionId)]: null } as Record<
-            string,
-            never
-          >)
-          .catch(() => {});
-      }
       const after = await sendClaudeSlash(
         targetObjective,
         (next) => next.goal?.objective === targetObjective && next.goal.id !== before.goal?.id,
@@ -1545,12 +1575,9 @@ export class GoalCoordinator {
         throw new GoalFaultError('no_active_goal');
       }
       const pausedPayload = { ...before.goal, state: 'paused' as const };
-      await paseo.agents
-        .ref(agentId)
-        .setMetadata({ [claudePausedMetadataKey(before.sessionId)]: pausedPayload } as Record<
-          string,
-          never
-        >);
+      await writeMetadata(paseo, agentId, {
+        [claudePausedMetadataKey(before.sessionId)]: pausedPayload,
+      });
       const after = await sendClaudeSlash(
         'clear',
         (next) => next.goal?.state === 'paused' && next.goal.id === before.goal?.id,
@@ -1577,12 +1604,6 @@ export class GoalCoordinator {
         before.goal.state,
       );
       const resumeObjective = before.goal.objective.trim();
-      await paseo.agents
-        .ref(agentId)
-        .setMetadata({ [claudePausedMetadataKey(before.sessionId)]: null } as Record<
-          string,
-          never
-        >);
       const after = await sendClaudeSlash(
         resumeObjective,
         (next) => next.goal?.objective === resumeObjective && next.goal.state === 'active',
@@ -1600,20 +1621,15 @@ export class GoalCoordinator {
     if (operation.type === 'clear') {
       if (!before.goal || !before.sessionId) throw new GoalFaultError('no_active_goal');
       const wasPaused = before.goal.state === 'paused';
-      await paseo.agents
-        .ref(agentId)
-        .setMetadata({ [claudePausedMetadataKey(before.sessionId)]: null } as Record<
-          string,
-          never
-        >);
       const after = wasPaused
-        ? await this.inspectRaw(paseo, agentId, signal, false)
+        ? { ...before, goal: null }
         : await sendClaudeSlash(
             'clear',
             (next) => next.goal === null && next.claudeClearedObjective === before.goal?.objective,
             allowInterrupt,
           );
       return this.finalizeSnapshot(paseo, after, {
+        extraMetadataPatch: { [claudePausedMetadataKey(before.sessionId)]: null },
         intent: { kind: 'clear' },
         migratedChecklist: [],
         migratedNote: null,
@@ -1744,12 +1760,12 @@ export class GoalCoordinator {
       const pausedGoal =
         operation.type === 'pause' ? ({ ...cleanGoal, state: 'paused' } as const) : null;
 
-      await handle.setMetadata({
+      await writeMetadata(paseo, agentId, {
         [antigravityControlMetadataKey(sessionId)]: {
           turnId: before.antigravityTurnId,
           pausedGoal,
         },
-      } as Record<string, never>);
+      });
 
       if (before.goal.state === 'active') {
         const current = await this.fetchActiveAgent(paseo, agentId);
@@ -1774,12 +1790,12 @@ export class GoalCoordinator {
         throw new GoalFaultError('no_active_goal');
       }
       const { interrupted: _ignored, ...cleanGoal } = before.goal;
-      await handle.setMetadata({
+      await writeMetadata(paseo, agentId, {
         [antigravityControlMetadataKey(sessionId)]: {
           turnId: before.antigravityTurnId,
           pausedGoal: { ...cleanGoal, state: 'blocked' as const },
         },
-      } as Record<string, never>);
+      });
       const after = await this.inspectRaw(paseo, agentId, signal, false);
       const snapshot = await this.finalizeSnapshot(paseo, after, {
         migratedNote: {
@@ -1962,11 +1978,9 @@ export class GoalCoordinator {
         state: candidate.state,
         updatedAtMs: nowMs,
       };
-      await paseo.agents.ref(before.agent.id).setMetadata({
-        [pluginGoalKey(before.scopeKey)]: newPluginGoal,
-      } as Record<string, never>);
-      const after = await this.inspectRaw(paseo, before.agent.id, signal, false);
+      const after = { ...before, goal: toPluginGoalRecord(newPluginGoal) };
       return this.finalizeSnapshot(paseo, after, {
+        extraMetadataPatch: { [pluginGoalKey(before.scopeKey)]: newPluginGoal },
         intent: { kind: 'carry', carrySeconds: candidate.accumulatedSeconds },
         migratedChecklist: candidate.checklist,
       });

@@ -23,11 +23,12 @@ const hostModules = [
   'zod',
 ];
 
-async function compileBundle(target) {
+async function compileBundle(
+  target,
+  entry = target === 'client' ? 'index.client.tsx' : 'index.server.ts',
+) {
   const result = await build({
-    entryPoints: [
-      resolve(pluginRoot, target === 'client' ? 'index.client.tsx' : 'index.server.ts'),
-    ],
+    entryPoints: [resolve(pluginRoot, entry)],
     bundle: true,
     format: 'cjs',
     jsx: 'automatic',
@@ -98,7 +99,7 @@ async function compileBundle(target) {
   return result.outputFiles[0].text;
 }
 
-function evalBundle(code, requireFn) {
+function evalBundle(code, requireFn, exportName = 'default') {
   const context = {
     console,
     process,
@@ -120,7 +121,7 @@ function evalBundle(code, requireFn) {
     `(function(require) { const module = { exports: {} }; const exports = module.exports; ${code}\nreturn module.exports; })`,
     context,
   );
-  return factory(requireFn).default;
+  return factory(requireFn)[exportName];
 }
 
 const mockTheme = {
@@ -281,6 +282,226 @@ test('agent-goal server bundle registers RPCs, settings, hooks, and injects goal
   cleanup();
 });
 
+test('independent goal caches follow host changes at idle and recover missed changes on reconnect', async (t) => {
+  const { QueryClient, QueryClientProvider } = pluginRequire('@tanstack/react-query');
+  const GoalCoordinator = evalBundle(
+    await compileBundle('server', 'server/goal-coordinator.ts'),
+    pluginRequire,
+    'GoalCoordinator',
+  );
+  const hooks = await compileBundle('client', 'client/hooks.ts');
+  const coordinator = new GoalCoordinator();
+  const agentId = 'agent_1';
+  let agent = { id: agentId, hostId: 'host1', provider: 'test', status: 'idle', metadata: {} };
+  const devices = [];
+  const paseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent }),
+        async setMetadata(patch) {
+          const metadata = { ...agent.metadata };
+          for (const [key, value] of Object.entries(patch)) {
+            if (value === null) delete metadata[key];
+            else metadata[key] = structuredClone(value);
+          }
+          agent = { ...agent, metadata };
+          for (const device of devices) {
+            if (device.online) device.publish(agent);
+          }
+        },
+      }),
+    },
+  };
+
+  // Only the host transport is simulated. Each client runs the actual hook,
+  // with two observers sharing its own React Query cache.
+  function mount() {
+    const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const listeners = new Set();
+    const device = {
+      online: true,
+      reads: 0,
+      writes: 0,
+      local: agent,
+      cache,
+      publish(value) {
+        device.local = value;
+        for (const notify of listeners) notify();
+      },
+      setOnline(online) {
+        device.online = online;
+        // Do not replay missed metadata. The host may reconnect with a stale summary.
+        device.publish({ ...device.local });
+      },
+    };
+    devices.push(device);
+    const host = {
+      useHosts: () => [{ serverId: agent.hostId, status: device.online ? 'online' : 'offline' }],
+      useAgent: (_, select) =>
+        select(
+          React.useSyncExternalStore(
+            (notify) => {
+              listeners.add(notify);
+              return () => listeners.delete(notify);
+            },
+            () => device.local,
+          ),
+        ),
+      useRpc:
+        ({ name }) =>
+        async (input) => {
+          assert.ok(device.online);
+          if (name === 'goal.inspect') {
+            device.reads++;
+            return coordinator.inspectRpc(paseo, input.agentId);
+          }
+          assert.equal(name, 'goal.mutate');
+          device.writes++;
+          const reply = await coordinator.mutateRpc(paseo, input);
+          if (device.dropReply) throw new Error('lost response');
+          if (device.holdReply) await device.holdReply;
+          return reply;
+        },
+    };
+    const useGoal = evalBundle(
+      hooks,
+      (id) => (id === '@getpaseo/plugin/client' ? host : pluginRequire(id)),
+      'useGoalController',
+    );
+    function Surface({ name }) {
+      device[name] = useGoal(agentId);
+      return null;
+    }
+    device.tree = TestRenderer.create(
+      React.createElement(
+        QueryClientProvider,
+        { client: cache },
+        React.createElement(Surface, { name: 'pill' }),
+        React.createElement(Surface, { name: 'card' }),
+      ),
+    );
+    return device;
+  }
+
+  t.after(async () => {
+    await act(async () => {
+      for (const device of devices) device.tree.unmount();
+    });
+    for (const device of devices) device.cache.clear();
+    coordinator.dispose();
+  });
+  async function step(action) {
+    await act(action);
+    // Flush TanStack's scheduled observer notifications after React effects.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+  let desktop, phone;
+  await step(async () => {
+    desktop = mount();
+    phone = mount();
+  });
+  await step(async () => {
+    for (const [operation, fault] of [
+      [{ type: 'start', objective: 'clear' }, 'invalid_objective'],
+      [{ type: 'append', addition: 'a'.repeat(2001) }, 'invalid_addition'],
+      [
+        { type: 'start', objective: 'Valid', checklistTitles: Array(25).fill('Step') },
+        'invalid_checklist',
+      ],
+      [{ type: 'checklist_add', title: 'a'.repeat(281) }, 'invalid_checklist'],
+    ]) {
+      const result = await desktop.card.mutate(operation);
+      assert.equal(result.fault, fault);
+    }
+    assert.equal(desktop.writes, 0, 'invalid edits never reach the host');
+  });
+  await step(async () => {
+    await desktop.card.mutate({
+      type: 'start',
+      objective: 'Original',
+      checklistTitles: ['one', 'two'],
+    });
+  });
+  assert.equal(phone.pill.snapshot.goal.objective, 'Original');
+  const staleMutate = phone.card.mutate;
+  const reads = phone.reads;
+  await step(async () => {
+    await desktop.card.mutate({ type: 'replace', objective: 'Changed' });
+  });
+  assert.equal(phone.pill.snapshot.goal.objective, 'Changed');
+  assert.equal(phone.reads, reads + 1, 'one read for both mounted surfaces');
+  await step(async () => {
+    const result = await staleMutate({ type: 'replace', objective: 'Stale edit' });
+    assert.equal(result.fault, 'goal_conflict');
+  });
+  assert.equal(phone.card.snapshot.goal.objective, 'Changed');
+  const { goal, checklist } = desktop.card.snapshot;
+  await step(async () => {
+    await coordinator.reportAgentProgress({
+      paseo,
+      agentId,
+      goalId: goal.id,
+      checklist: [checklist[0], { ...checklist[1], title: 'renamed' }],
+      signal: coordinator.signal,
+    });
+  });
+  assert.equal(phone.card.snapshot.checklist[1].title, 'renamed');
+  await step(async () => {
+    phone.setOnline(false);
+  });
+  await step(async () => {
+    await desktop.card.mutate({ type: 'append', addition: 'Missed' });
+  });
+  assert.equal(phone.card.snapshot.goal.objective, 'Changed');
+  await step(async () => {
+    phone.setOnline(true);
+  });
+  assert.equal(phone.card.snapshot.goal.objective, 'Changed\n\nMissed');
+  phone.dropReply = true;
+  await step(async () => {
+    const ack = await phone.pill.mutate({ type: 'append', addition: 'Once' });
+    assert.equal(ack.fault, 'delivery_unconfirmed');
+  });
+  assert.equal(phone.writes, 2, 'the dropped reply is never retried');
+  assert.equal(phone.card.snapshot.goal.objective, 'Changed\n\nMissed\n\nOnce');
+  assert.equal(desktop.card.snapshot.goal.objective, phone.card.snapshot.goal.objective);
+  phone.dropReply = false;
+  const delayed = Promise.withResolvers();
+  phone.holdReply = delayed.promise;
+  let pending;
+  await step(async () => {
+    pending = phone.card.mutate({ type: 'replace', objective: 'Earlier edit' });
+  });
+  assert.equal(desktop.card.snapshot.goal.objective, 'Earlier edit');
+  await step(async () => {
+    await desktop.card.mutate({ type: 'replace', objective: 'Latest edit' });
+  });
+  assert.equal(phone.card.snapshot.goal.objective, 'Latest edit');
+  await step(async () => {
+    delayed.resolve();
+    await pending;
+  });
+  assert.equal(
+    phone.card.snapshot.goal.objective,
+    'Latest edit',
+    'late replies cannot overwrite newer state',
+  );
+  await step(async () => {
+    phone.setOnline(false);
+  });
+  await step(async () => {
+    await desktop.pill.mutate({ type: 'clear' });
+  });
+  await step(async () => {
+    phone.setOnline(true);
+  });
+  assert.equal(phone.card.snapshot.goal, null);
+  assert.equal(phone.card.meta.summary.hasGoal, true, 'host summary still predates the clear');
+  assert.equal(phone.card.fallbackSummary, null);
+});
+
 test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1 collapse, and isolate handoff drafts', async () => {
   const clientCode = await compileBundle('client');
   const zod = pluginRequire('zod');
@@ -324,6 +545,8 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
   };
 
   let mutationsDispatched = [];
+  let failMutation = false;
+  const errors = [];
 
   let activeSummary = {
     hasGoal: true,
@@ -372,7 +595,7 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
     SettingsSwitch: mkHostElem('SettingsSwitch'),
     SettingsSelect: mkHostElem('SettingsSelect'),
     copyText: async () => {},
-    useToast: () => ({ show() {}, error() {} }),
+    useToast: () => ({ show() {}, error: (message) => errors.push(message) }),
   };
 
   const mockClient = {
@@ -403,6 +626,7 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
       reload: async () => {},
     }),
     useComposers: () => [{ prompt: 'Draft prompt in composer' }],
+    useHosts: () => [{ serverId: 'host1', label: 'Local', status: 'online' }],
     useAgent: (_id, selector) =>
       selector({
         id: 'agent_1',
@@ -497,10 +721,12 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
       isPending: false,
       mutateAsync: async (input) => {
         mutationsDispatched.push(input.operation);
+        if (failMutation) return { ok: false, fault: 'write_failed' };
         return { ok: true, snapshot: activeSnapshot };
       },
     }),
     useQueryClient: () => ({
+      cancelQueries: async () => {},
       invalidateQueries: async () => {},
       setQueryData: () => {},
     }),
@@ -554,6 +780,7 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
   const registeredActionIds = new Set();
 
   const cleanup = contributeClient({
+    i18n: { t: (defs, key) => defs.resources.en[key] },
     addScreen: (c) => (assertKebabId(c.id, 'screen id'), registrations.screens.push(c), () => {}),
     addSettingsScreen: (c) => (
       assertKebabId(c.id, 'settings screen id'),
@@ -619,6 +846,16 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
     },
     onNotificationOpen: () => () => {},
   });
+
+  await assert.rejects(
+    registrations.slashCommands[0].onSubmit({
+      args: 'Unsaved goal',
+      agent: { id: 'agent_1' },
+      rpc: async () => ({ ok: false, fault: 'write_failed' }),
+      workspaceLayout: { open: () => assert.fail('should not proceed on a failed start') },
+    }),
+    /Could not save goal state/,
+  );
 
   const baseHostProps = {
     theme: mockTheme,
@@ -782,6 +1019,43 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
   const inspectorJson = JSON.stringify(inspectorTree.toJSON());
   assert.match(inspectorJson, /Confirm target host in Paseo/);
   assert.match(inspectorJson, /Implement multi-provider adapters/);
+
+  // An open editor keeps its local draft and never targets a replacement goal.
+  const popoverButton = (label) =>
+    popoverTree.root.findAllByType('Pressable').find((p) => p.props.accessibilityLabel === label);
+  const updatePopover = () =>
+    popoverTree.update(
+      React.createElement(capturedPopoverComp, {
+        ...baseHostProps,
+        workspaceId: 'ws_1',
+        agentId: 'agent_1',
+        close() {},
+        openScreen() {},
+      }),
+    );
+  await act(async () => popoverButton('Replace').props.onPress());
+  await act(async () => popoverTree.root.findByType('TextInput').props.onChangeText('Local draft'));
+  activeSnapshot = {
+    ...activeSnapshot,
+    goal: { ...activeSnapshot.goal, objective: 'New remote objective' },
+  };
+  await act(async () => updatePopover());
+  assert.equal(popoverTree.root.findByType('TextInput').props.value, 'Local draft');
+  assert.equal(popoverButton('Replace').props.disabled, true);
+  assert.match(JSON.stringify(popoverTree.toJSON()), /Goal changed elsewhere/);
+  await act(async () => popoverButton('Cancel').props.onPress());
+  await act(async () => popoverButton('Clear goal').props.onPress());
+  assert.ok(popoverButton('Clear'));
+  activeSnapshot = { ...activeSnapshot, goal: { ...activeSnapshot.goal, id: 'other' } };
+  await act(async () => updatePopover());
+  assert.equal(popoverButton('Clear'), undefined, 'confirmation cannot transfer to the new goal');
+  await act(async () => popoverButton('Replace').props.onPress());
+  activeSnapshot = { ...activeSnapshot, goal: null };
+  await act(async () => updatePopover());
+  assert.equal(popoverButton('Replace').props.disabled, true);
+  await act(async () => popoverButton('Cancel').props.onPress());
+  assert.equal(popoverTree.root.findByType('TextInput').props.value, '');
+  assert.ok(popoverButton('Start'));
 
   // 4. Handoff Draft Isolation Regression Check (switching to "New goal" and canceling preserves handoff draft)
   activeSummary = null;
@@ -982,12 +1256,21 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
 
   // Click [X] Dismiss button on completed footer bar -> hides immediately & dispatches dismiss_footer!
   mutationsDispatched = [];
-  const dismissBtn = lifecycleFooterTree.root
-    .findAllByType('Pressable')
-    .find((p) => p.props.accessibilityLabel === 'Dismiss');
-  assert.ok(dismissBtn, 'Completed footer bar renders a Dismiss [X] button');
+  const findDismiss = () =>
+    lifecycleFooterTree.root
+      .findAllByType('Pressable')
+      .find((p) => p.props.accessibilityLabel === 'Dismiss');
+  assert.ok(findDismiss(), 'Completed footer bar renders a Dismiss [X] button');
+  failMutation = true;
   await act(async () => {
-    dismissBtn.props.onPress();
+    await findDismiss().props.onPress();
+  });
+  assert.ok(findDismiss(), 'failed dismissal restores the card');
+  assert.deepEqual(errors, ['Could not save goal state.']);
+  failMutation = false;
+  mutationsDispatched = [];
+  await act(async () => {
+    await findDismiss().props.onPress();
   });
   assert.equal(
     lifecycleFooterTree.toJSON(),
@@ -996,6 +1279,21 @@ test('agent-goal client UI surfaces render cleanly, avoid desktop popover flex:1
   );
   assert.equal(mutationsDispatched.length, 1);
   assert.equal(mutationsDispatched[0].type, 'dismiss_footer');
+
+  // The same managed goal ID can enter another active/completed cycle.
+  for (const state of ['active', 'complete']) {
+    activeSnapshot = { ...activeSnapshot, goal: { ...activeSnapshot.goal, state } };
+    await act(async () => {
+      lifecycleFooterTree.update(
+        React.createElement(FooterComp, {
+          ...baseHostProps,
+          agentId: 'agent_1',
+          openScreen() {},
+        }),
+      );
+    });
+  }
+  assert.ok(findDismiss(), 'a previous optimistic dismissal cannot hide a new completion');
 
   // Follow-up conversation state: Pill collapses quietly to 'Done' & Workbench offers 'New goal' + 1-click Clear
   activeSnapshot = {

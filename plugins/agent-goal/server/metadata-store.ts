@@ -11,6 +11,8 @@ import {
   goalEngineKindSchema,
   goalLifecycleStateSchema,
   handoffStateSchema,
+  metadataSummaryFingerprint,
+  parseMetadataSummary,
   type ChecklistItemStatus,
   type GoalActivityNote,
   type GoalChecklistItem,
@@ -45,6 +47,34 @@ export type StoredTimerState = z.output<typeof storedTimerStateSchema>;
 
 export function hashGoalObjective(objective: string): string {
   return createHash('sha256').update(objective).digest('hex').slice(0, 16);
+}
+
+// Keep private detail out of the summary. Serialize fields in a fixed order so
+// a metadata round trip or a ticking clock cannot generate a new revision.
+export function goalRevision(snapshot: GoalViewSnapshot): string {
+  const { goal, note, timer } = snapshot;
+  const content = [
+    snapshot.provider,
+    snapshot.sessionId,
+    goal?.id,
+    goal?.engine,
+    goal?.state,
+    goal?.objective,
+    goal?.interrupted,
+    goal?.nativeRounds,
+    goal?.nativeReason,
+    snapshot.checklist.map(({ id, title, status, detail }) => [id, title, status, detail]),
+    note?.currentStep,
+    note?.isCompletionSummary,
+    note?.blockerReason,
+    note?.requiredUserAction,
+    timer.accumulatedSeconds,
+    timer.turnStartedAtMs,
+    timer.isTicking,
+    snapshot.footerDismissed,
+    snapshot.followUpAfterComplete,
+  ];
+  return createHash('sha256').update(JSON.stringify(content)).digest('hex').slice(0, 24);
 }
 
 function resolveStoredTimerObjectiveHash(timer: StoredTimerState): string {
@@ -109,6 +139,22 @@ export function activityNoteKey(scopeKey: string): string {
 
 export function completedGoalMetaKey(scopeKey: string): string {
   return `agent-goal.completed.${scopeKey}`;
+}
+
+export function clearedNativeGoalKey(scopeKey: string): string {
+  return `agent-goal.native-cleared.${scopeKey}`;
+}
+
+export function readClearedNativeGoal(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+  scopeKey: string,
+): StoredCompletedGoalMeta | null {
+  // Older versions used the same key for native suppression and footer dismissal.
+  const legacy = readStoredCompletedGoalMeta(metadata, scopeKey);
+  if (legacy?.cleared) return legacy;
+  return (
+    storedCompletedGoalMetaSchema.safeParse(metadata?.[clearedNativeGoalKey(scopeKey)]).data ?? null
+  );
 }
 
 export function readStoredCompletedGoalMeta(
@@ -204,7 +250,20 @@ export function readStoredActivityNote(
   if (!goalId || !goalState) return null;
   const parsed = storedNoteEnvelopeSchema.safeParse(metadata?.[activityNoteKey(scopeKey)]);
   if (!parsed.success || parsed.data.goalId !== goalId) return null;
-  const { note } = parsed.data;
+  return visibleActivityNote(parsed.data.note, goalState);
+}
+
+export function visibleActivityNote(
+  note: GoalActivityNote | null,
+  goalState: GoalLifecycleState | null,
+): GoalActivityNote | null {
+  if (
+    !note ||
+    !goalState ||
+    (!note.currentStep && !note.blockerReason && !note.requiredUserAction)
+  ) {
+    return null;
+  }
   if (goalState === 'complete') {
     if (note.currentStep && note.isCompletionSummary) {
       return {
@@ -536,6 +595,7 @@ const SCOPED_METADATA_PREFIXES = [
   'agent-goal.checklist.',
   'agent-goal.note.',
   'agent-goal.completed.',
+  'agent-goal.native-cleared.',
 ] as const;
 
 const SESSION_METADATA_PREFIXES = [
@@ -591,22 +651,12 @@ export function buildHandoffAndSummaryPatch(params: {
     }
   } else {
     const nextSummary = buildMetadataSummary(snapshot, nowMs);
-    // Ignore transient `updatedAtMs` and in-turn `liveSecondsAtWrite` ticks when comparing persisted summaries
-    // so passive `goal.inspect` polling never spams daemon metadata writes during a running turn.
-    const sameSummary =
-      typeof currentSummaryRaw === 'object' &&
-      currentSummaryRaw !== null &&
-      JSON.stringify({
-        ...currentSummaryRaw,
-        liveSecondsAtWrite: 0,
-        updatedAtMs: 0,
-      }) ===
-        JSON.stringify({
-          ...nextSummary,
-          liveSecondsAtWrite: 0,
-          updatedAtMs: 0,
-        });
-    if (!sameSummary) {
+    // Compare the same semantic fields clients observe, independent of JSON
+    // key order, write timestamps and in-turn elapsed time.
+    if (
+      metadataSummaryFingerprint(parseMetadataSummary(currentSummaryRaw)) !==
+      metadataSummaryFingerprint(nextSummary)
+    ) {
       patch[SUMMARY_METADATA_KEY] = nextSummary;
     }
   }

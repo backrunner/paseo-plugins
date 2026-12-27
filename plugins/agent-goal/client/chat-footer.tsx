@@ -5,8 +5,8 @@ import {
   type PluginChatFooterItemProps,
   type PluginWorkspaceLayout,
 } from '@getpaseo/plugin/client';
-import { Icon } from '@getpaseo/plugin/client/ui';
-import { useMemo, useState } from 'react';
+import { Icon, useToast } from '@getpaseo/plugin/client/ui';
+import { useEffect, useMemo, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import {
   DEFAULT_GOAL_PLUGIN_CONFIG,
@@ -18,7 +18,7 @@ import {
 } from '../shared/contracts';
 import { useGoalController, useLiveTimerSeconds } from './hooks';
 import { GOAL_STATUS_ICONS, resolveToneColor, resolveVisualGoalTone } from './icons';
-import { stateLabelKey } from './labels';
+import { faultMessageKey, stateLabelKey } from './labels';
 import { messages } from './messages';
 
 export function GoalChatFooterCard({
@@ -28,13 +28,22 @@ export function GoalChatFooterCard({
   openScreen,
 }: PluginChatFooterItemProps) {
   const { t, locale } = useTranslation(messages);
+  const toast = useToast();
   const settings = useSettings(goalPluginSettings);
   const showFooter =
     settings.status === 'ready'
       ? settings.values.showChatFooter
       : DEFAULT_GOAL_PLUGIN_CONFIG.showChatFooter;
 
-  const { meta, snapshot, dataUpdatedAt, fault, isMutating, mutate } = useGoalController(agentId, {
+  const {
+    meta,
+    fallbackSummary: summary,
+    snapshot,
+    dataUpdatedAt,
+    fault,
+    isMutating,
+    mutate,
+  } = useGoalController(agentId, {
     enabled: Boolean(agentId) && showFooter,
   });
 
@@ -44,7 +53,6 @@ export function GoalChatFooterCard({
   const [optimisticDismissedGoalId, setOptimisticDismissedGoalId] = useState<string | null>(null);
 
   const goal = snapshot?.goal ?? null;
-  const summary = meta?.summary ?? null;
   const currentGoalId = goal?.id ?? summary?.goalId ?? null;
   const effectiveState = goal?.state ?? summary?.state ?? null;
   const effectiveInterrupted = goal?.interrupted ?? summary?.interrupted;
@@ -52,6 +60,15 @@ export function GoalChatFooterCard({
   const footerDismissed = snapshot
     ? snapshot.footerDismissed || snapshot.followUpAfterComplete
     : Boolean(summary?.footerDismissed || summary?.followUpAfterComplete);
+  useEffect(() => {
+    if (
+      footerDismissed ||
+      effectiveState !== 'complete' ||
+      optimisticDismissedGoalId !== currentGoalId
+    ) {
+      setOptimisticDismissedGoalId(null);
+    }
+  }, [currentGoalId, effectiveState, footerDismissed, optimisticDismissedGoalId]);
 
   // IMPORTANT: Keep every React hook unconditionally above early returns (prevents React error #310).
   const checklistInfo = useMemo(() => {
@@ -148,16 +165,21 @@ export function GoalChatFooterCard({
       codeSize={codeSize}
       monoFont={monoFont}
       compact={layout.compact}
-      onToggle={() => {
+      onToggle={async () => {
         if (isMutating || !canToggle) return;
-        void mutate({ type: effectiveState === 'active' ? 'pause' : 'resume' });
+        const result = await mutate({ type: effectiveState === 'active' ? 'pause' : 'resume' });
+        if (!result.ok) toast.error(t(faultMessageKey(result.fault)));
       }}
-      onDismiss={() => {
-        if (!canDismiss) return;
+      onDismiss={async () => {
+        if (!canDismiss || isMutating) return;
         if (currentGoalId) {
           setOptimisticDismissedGoalId(currentGoalId);
         }
-        void mutate({ type: 'dismiss_footer' });
+        const result = await mutate({ type: 'dismiss_footer' });
+        if (!result.ok) {
+          setOptimisticDismissedGoalId(null);
+          toast.error(t(faultMessageKey(result.fault)));
+        }
       }}
       openScreen={openScreen}
     />

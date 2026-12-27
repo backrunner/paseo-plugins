@@ -5,7 +5,12 @@ import os from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { DEFAULT_GOAL_PLUGIN_CONFIG, type GoalPluginConfig } from '../shared/contracts';
+import {
+  DEFAULT_GOAL_PLUGIN_CONFIG,
+  SUMMARY_METADATA_KEY,
+  parseMetadataSummary,
+  type GoalPluginConfig,
+} from '../shared/contracts';
 import { GoalCoordinator, buildGoalManagerTool } from './goal-coordinator';
 
 function createFakePaseoHarness(options: {
@@ -15,6 +20,7 @@ function createFakePaseoHarness(options: {
   initialProvider?: string;
   initialSessionId?: string;
   nativeGoalAvailable?: boolean;
+  beforeWrite?: (patch: Record<string, unknown>) => void;
 }) {
   let provider = options.initialProvider ?? 'codex';
   let sessionId: string | null = options.initialSessionId ?? 'thread_1';
@@ -144,6 +150,7 @@ function createFakePaseoHarness(options: {
             };
           },
           async setMetadata(patch: Record<string, unknown>) {
+            await options.beforeWrite?.(patch);
             for (const [k, v] of Object.entries(patch)) {
               if (v === null) delete metadata[k];
               else metadata[k] = v;
@@ -248,6 +255,7 @@ function createFakePaseoHarness(options: {
     paseo: paseo as never,
     metadata,
     sentPrompts,
+    writeCodexRow,
     getReloadCount: () => reloadCount,
     setProviderSession(nextProvider: string, nextSessionId: string | null) {
       provider = nextProvider;
@@ -274,6 +282,241 @@ function createFakePaseoHarness(options: {
     },
   };
 }
+
+test('full goal revisions survive rereads and change even when the preview and counts do not', async (t) => {
+  const writes: Record<string, unknown>[] = [];
+  const { paseo, metadata } = createFakePaseoHarness({
+    cwd: os.tmpdir(),
+    initialProvider: 'test',
+    beforeWrite: (patch) => writes.push(patch),
+  });
+  const coordinator = new GoalCoordinator();
+  t.after(() => coordinator.dispose());
+  const agentId = 'agent_1';
+  const prefix = 'x'.repeat(180);
+  const summary = () => parseMetadataSummary(metadata[SUMMARY_METADATA_KEY])!;
+  const started = await coordinator.mutateRpc(paseo, {
+    agentId,
+    operation: { type: 'start', objective: prefix + ' A', checklistTitles: ['one', 'two'] },
+  });
+  assert.ok(started.ok && started.snapshot.goal);
+  assert.equal(writes.length, 1);
+  const first = summary();
+  assert.ok(first.revision);
+  assert.equal(started.snapshot.revision, first.revision);
+  await coordinator.mutateRpc(paseo, {
+    agentId,
+    operation: { type: 'replace', objective: prefix + ' B' },
+  });
+  const second = summary();
+  assert.equal(first.objectivePreview, second.objectivePreview);
+  assert.notEqual(first.revision, second.revision);
+  const [one, two] = started.snapshot.checklist;
+  let previous = second;
+  for (const checklist of [
+    [two, one],
+    [{ ...two, detail: 'a note' }, one],
+    [{ ...two, detail: 'a note', status: 'blocked' as const }, one],
+  ]) {
+    const snapshot = await coordinator.reportAgentProgress({
+      paseo,
+      agentId,
+      goalId: started.snapshot.goal.id,
+      checklist,
+      signal: coordinator.signal,
+    });
+    const current = summary();
+    assert.equal(current.checklistDone, 0);
+    assert.equal(current.checklistTotal, 2);
+    assert.notEqual(current.revision, previous.revision);
+    assert.equal(current.revision, snapshot.revision);
+    const count: number = writes.length;
+    const reread = await coordinator.inspectRpc(paseo, agentId);
+    assert.equal(reread.snapshot?.revision, current.revision);
+    assert.equal(writes.length, count, 'reading must not trigger a subscription loop');
+    previous = current;
+  }
+  const active = await coordinator.reportAgentProgress({
+    paseo,
+    agentId,
+    goalId: started.snapshot.goal.id,
+    currentStep: 'Review',
+    blockerReason: 'Pending provider status',
+    signal: coordinator.signal,
+  });
+  const saved = summary();
+  metadata[SUMMARY_METADATA_KEY] = Object.fromEntries(Object.entries(saved).reverse());
+  const count = writes.length;
+  const again = await coordinator.inspectRpc(paseo, agentId);
+  assert.deepEqual(active.note, again.snapshot?.note);
+  assert.equal(active.revision, again.snapshot?.revision);
+  assert.equal(writes.length, count, 'wire key order must not cause a second metadata write');
+});
+
+test('failed metadata commits reject goal edits, progress reports and clearing without publishing partial state', async (t) => {
+  let reject = false;
+  const { paseo, metadata } = createFakePaseoHarness({
+    cwd: os.tmpdir(),
+    initialProvider: 'test',
+    beforeWrite: () => {
+      if (reject) throw new Error('unavailable');
+    },
+  });
+  const coordinator = new GoalCoordinator();
+  t.after(() => coordinator.dispose());
+  const agentId = 'agent_1';
+  const started = await coordinator.mutateRpc(paseo, {
+    agentId,
+    operation: { type: 'start', objective: 'Original', checklistTitles: ['one'] },
+  });
+  assert.ok(started.ok && started.snapshot.goal);
+  const goalId = started.snapshot.goal.id;
+  const saved = structuredClone(metadata);
+  reject = true;
+  for (const operation of [
+    { type: 'replace', objective: 'Unsaved' },
+    { type: 'checklist_toggle', itemId: started.snapshot.checklist[0].id, done: true },
+    { type: 'clear' },
+  ] as const) {
+    const result = await coordinator.mutateRpc(paseo, { agentId, operation });
+    assert.ok(!result.ok && result.fault === 'write_failed');
+    assert.equal(result.snapshot?.revision, started.snapshot.revision);
+    assert.deepEqual(metadata, saved);
+  }
+  await assert.rejects(
+    coordinator.reportAgentProgress({
+      paseo,
+      agentId,
+      goalId,
+      currentStep: 'Unsaved',
+      signal: coordinator.signal,
+    }),
+    { code: 'write_failed' },
+  );
+  assert.deepEqual(metadata, saved);
+});
+
+test('a goal started during a turn keeps its initial timer and revision on the next read', async (t) => {
+  const { paseo, setTurnState } = createFakePaseoHarness({
+    cwd: os.tmpdir(),
+    initialProvider: 'test',
+  });
+  const coordinator = new GoalCoordinator();
+  t.after(() => coordinator.dispose());
+  const agentId = 'agent_1';
+  setTurnState('running');
+  coordinator.recordTurnStarted(agentId, Date.now() - 60_000);
+  const started = await coordinator.mutateRpc(paseo, {
+    agentId,
+    operation: { type: 'start', objective: 'New objective' },
+  });
+  assert.ok(started.ok && started.snapshot.revision);
+  assert.equal(started.snapshot.timer.liveSeconds, 0);
+  const reread = await coordinator.inspectRpc(paseo, agentId);
+  assert.ok(reread.ok);
+  assert.equal(reread.snapshot.revision, started.snapshot.revision);
+  assert.equal(reread.snapshot.timer.accumulatedSeconds, 0);
+});
+
+test('a stale edit cannot replace the same goal after another client updated it', async (t) => {
+  const { paseo, metadata } = createFakePaseoHarness({ cwd: os.tmpdir(), initialProvider: 'test' });
+  const coordinator = new GoalCoordinator();
+  t.after(() => coordinator.dispose());
+  const agentId = 'agent_1';
+  const first = await coordinator.mutateRpc(paseo, {
+    agentId,
+    operation: { type: 'start', objective: 'First' },
+  });
+  assert.ok(first.ok && first.snapshot.goal && first.snapshot.revision);
+  const base = {
+    agentId,
+    expectedGoalId: first.snapshot.goal.id,
+    expectedRevision: first.snapshot.revision,
+  };
+  const saved = await coordinator.mutateRpc(paseo, {
+    ...base,
+    operation: { type: 'replace', objective: 'Second' },
+  });
+  assert.ok(saved.ok);
+  const stale = await coordinator.mutateRpc(paseo, {
+    ...base,
+    operation: { type: 'replace', objective: 'Stale' },
+  });
+  assert.ok(!stale.ok && stale.fault === 'goal_conflict');
+  assert.equal(stale.snapshot?.goal?.objective, 'Second');
+  assert.equal(
+    parseMetadataSummary(metadata[SUMMARY_METADATA_KEY])?.revision,
+    saved.snapshot.revision,
+  );
+});
+
+test('a native edit outside Paseo invalidates the displayed revision before a slash command can run', async (t) => {
+  const cwd = await mkdtemp(join(os.tmpdir(), 'agent-goal-native-revision-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const { paseo, sentPrompts, writeCodexRow } = createFakePaseoHarness({ cwd, codexHome: cwd });
+  const coordinator = new GoalCoordinator();
+  t.after(() => coordinator.dispose());
+  const agentId = 'agent_1';
+  const row = { id: 'same-id', status: 'active', seconds: 10, objective: 'First' };
+  writeCodexRow(row);
+  const first = await coordinator.inspectRpc(paseo, agentId);
+  assert.ok(first.ok && first.snapshot.revision);
+  writeCodexRow({ ...row, objective: 'Updated in Codex' });
+  const stale = await coordinator.mutateRpc(paseo, {
+    agentId,
+    expectedGoalId: row.id,
+    expectedRevision: first.snapshot.revision,
+    operation: { type: 'replace', objective: 'Stale' },
+  });
+  assert.deepEqual(sentPrompts, []);
+  assert.ok(!stale.ok && stale.fault === 'goal_conflict');
+  assert.equal(stale.snapshot?.goal?.objective, 'Updated in Codex');
+  assert.notEqual(stale.snapshot?.revision, first.snapshot.revision);
+});
+
+test('an inspection that repairs missing metadata cannot overwrite a simultaneous edit', async (t) => {
+  let hold = false;
+  let entered!: () => void;
+  let finish!: () => void;
+  const repairing = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const { paseo, metadata } = createFakePaseoHarness({
+    cwd: os.tmpdir(),
+    initialProvider: 'test',
+    async beforeWrite() {
+      if (!hold) return;
+      hold = false;
+      entered();
+      await gate;
+    },
+  });
+  const coordinator = new GoalCoordinator();
+  t.after(() => coordinator.dispose());
+  const agentId = 'agent_1';
+  await coordinator.mutateRpc(paseo, {
+    agentId,
+    operation: { type: 'start', objective: 'Initial' },
+  });
+  delete metadata[SUMMARY_METADATA_KEY];
+  hold = true;
+  const inspection = coordinator.inspectRpc(paseo, agentId);
+  await repairing;
+  const edit = coordinator.mutateRpc(paseo, {
+    agentId,
+    operation: { type: 'replace', objective: 'Latest' },
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  finish();
+  const [, saved] = await Promise.all([inspection, edit]);
+  assert.ok(saved.ok);
+  const summary = parseMetadataSummary(metadata[SUMMARY_METADATA_KEY]);
+  assert.equal(summary?.objectivePreview, 'Latest');
+  assert.equal(summary?.revision, saved.snapshot.revision);
+});
 
 test('GoalCoordinator manages Codex, Claude Code, and Antigravity native goals plus cross-provider handoff', async () => {
   const tmpDir = await mkdtemp(join(os.tmpdir(), 'agent-goal-coord-'));
@@ -361,6 +604,28 @@ test('GoalCoordinator manages Codex, Claude Code, and Antigravity native goals p
     assert.equal(paused.ok, true);
     if (!paused.ok) return;
     assert.equal(paused.snapshot.goal?.state, 'paused');
+    harness.setTurnState('running', 'unrelated-turn');
+    const busyResume = await coordinator.mutateRpc(harness.paseo, {
+      agentId: 'agent_1',
+      operation: { type: 'resume' },
+    });
+    assert.ok(!busyResume.ok && busyResume.fault === 'turn_active');
+    assert.equal(busyResume.snapshot?.goal?.id, paused.snapshot.goal?.id);
+    assert.equal(busyResume.snapshot?.goal?.state, 'paused');
+    harness.setTurnState('idle');
+    const resumed = await coordinator.mutateRpc(harness.paseo, {
+      agentId: 'agent_1',
+      operation: { type: 'resume' },
+    });
+    assert.ok(resumed.ok && resumed.snapshot.goal?.state === 'active');
+    assert.ok(
+      !Object.keys(harness.metadata).some((key) => key.startsWith('agent-goal.claude.paused.')),
+    );
+    const pausedAgain = await coordinator.mutateRpc(harness.paseo, {
+      agentId: 'agent_1',
+      operation: { type: 'pause' },
+    });
+    assert.ok(pausedAgain.ok && pausedAgain.snapshot.goal?.state === 'paused');
 
     // 2. Switch conversation to Codex -> handoff candidate appears with checklist preserved!
     harness.setProviderSession('codex', 'codex_thread_99');
@@ -664,9 +929,22 @@ test('Completed goals auto-collapse on follow-up turns, support bar dismissal, a
     });
     assert.equal(dismissed.ok, true);
     if (dismissed.ok) {
+      assert.equal(dismissed.snapshot.goal?.id, reopenedInspect.snapshot.goal?.id);
       assert.equal(dismissed.snapshot.footerDismissed, true);
       assert.equal(dismissed.snapshot.note?.currentStep, 'Added and verified 4 Acid Bass presets');
     }
+    const remote = await coordinator.inspectRpc(harness.paseo, 'agent_1');
+    assert.equal(remote.snapshot?.goal?.id, reopenedInspect.snapshot.goal?.id);
+    assert.equal(remote.snapshot?.footerDismissed, true);
+
+    const busyStart = await coordinator.mutateRpc(harness.paseo, {
+      agentId: 'agent_1',
+      operation: { type: 'start', objective: 'Run after the current turn' },
+    });
+    assert.ok(!busyStart.ok && busyStart.fault === 'turn_active');
+    assert.equal(busyStart.snapshot?.goal?.id, remote.snapshot?.goal?.id);
+    assert.equal(busyStart.snapshot?.footerDismissed, true);
+    assert.equal(busyStart.snapshot?.note?.currentStep, remote.snapshot?.note?.currentStep);
 
     const clearedByAgent = await tool.execute(
       {
@@ -685,6 +963,16 @@ test('Completed goals auto-collapse on follow-up turns, support bar dismissal, a
     if (afterClear.ok) {
       assert.equal(afterClear.snapshot.goal, null);
     }
+
+    harness.setTurnState('idle');
+    const next = await coordinator.mutateRpc(harness.paseo, {
+      agentId: 'agent_1',
+      operation: { type: 'start', objective: 'Start fresh' },
+    });
+    assert.ok(next.ok && next.snapshot.goal?.engine === 'antigravity-native');
+    assert.ok(
+      !Object.keys(harness.metadata).some((key) => key.startsWith('agent-goal.native-cleared.')),
+    );
 
     coordinator.dispose();
   } finally {

@@ -138,7 +138,13 @@ export function GoalComposerPillItem({
       ? settings.values.showChatFooter
       : DEFAULT_GOAL_PLUGIN_CONFIG.showChatFooter;
 
-  const { meta, snapshot, dataUpdatedAt, fault } = useGoalController(agentId, {
+  const {
+    meta,
+    fallbackSummary: summary,
+    snapshot,
+    dataUpdatedAt,
+    fault,
+  } = useGoalController(agentId, {
     enabled: Boolean(agentId) && showPill,
   });
 
@@ -146,7 +152,6 @@ export function GoalComposerPillItem({
   const liveSeconds = useLiveTimerSeconds(snapshot?.timer, meta?.summary, isRunning, dataUpdatedAt);
 
   const goal = snapshot?.goal ?? null;
-  const summary = meta?.summary ?? null;
   const handoff = snapshot?.handoff ?? null;
 
   const effectiveState = goal?.state ?? summary?.state ?? null;

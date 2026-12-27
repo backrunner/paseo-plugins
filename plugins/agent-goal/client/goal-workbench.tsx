@@ -29,7 +29,7 @@ import { GOAL_STATUS_ICONS, resolveToneColor, resolveVisualGoalTone } from './ic
 import { engineLabelKey, faultMessageKey, formatProviderName, stateLabelKey } from './labels';
 import { messages } from './messages';
 
-type EditorMode = 'closed' | 'start' | 'replace' | 'append';
+type GoalEditor = { mode: 'start' | 'replace' | 'append'; target: string };
 
 const EMPTY_COMPOSERS: readonly PluginComposer[] = [];
 const useSafeComposers = typeof useComposers === 'function' ? useComposers : () => EMPTY_COMPOSERS;
@@ -59,6 +59,7 @@ export function GoalWorkbench({
 
   const {
     meta,
+    fallbackSummary,
     snapshot,
     dataUpdatedAt,
     fault,
@@ -89,7 +90,15 @@ export function GoalWorkbench({
   );
   const checklistStats = useMemo(() => summarizeChecklist(checklist), [checklist]);
 
-  const [editorMode, setEditorMode] = useState<EditorMode>('closed');
+  const [editor, setEditor] = useState<GoalEditor | null>(null);
+  const editorMode = editor?.mode ?? 'closed';
+  // A background refresh may update progress without invalidating the draft.
+  // A different session, goal or objective requires a fresh edit.
+  const target = useMemo(
+    () => JSON.stringify([agentId, snapshot?.sessionId, goal?.id, goal?.objective]),
+    [agentId, snapshot?.sessionId, goal?.id, goal?.objective],
+  );
+  const staleEditor = editor !== null && (!snapshot || editor.target !== target);
   const [draftText, setDraftText] = useState('');
   const [showStepsInput, setShowStepsInput] = useState(false);
   const [draftMilestones, setDraftMilestones] = useState('');
@@ -125,19 +134,22 @@ export function GoalWorkbench({
   const hasSnapshot = Boolean(snapshot);
   const prevHasGoalRef = useRef<boolean>(hasGoal);
   useEffect(() => {
-    setConfirmingClear(false);
     const hadGoal = prevHasGoalRef.current;
     prevHasGoalRef.current = hasGoal;
     if (!hasSnapshot) return;
     if (!hasGoal && !hasHandoff) {
-      setEditorMode((current) => (current === 'closed' ? 'start' : current));
-    } else if (!hadGoal && hasGoal) {
-      setEditorMode((current) => (current === 'start' ? 'closed' : current));
+      setEditor((current) => current ?? { mode: 'start', target });
+    } else if (!hadGoal && hasGoal && !draftText.trim() && !draftMilestones.trim()) {
+      setEditor((current) => (current?.mode === 'start' ? null : current));
     }
-  }, [hasSnapshot, hasGoal, hasHandoff]);
+  }, [hasSnapshot, hasGoal, hasHandoff, target, draftText, draftMilestones]);
 
-  const effectiveState = goal?.state ?? meta?.summary?.state ?? null;
-  const effectiveInterrupted = goal?.interrupted ?? meta?.summary?.interrupted;
+  useEffect(() => {
+    setConfirmingClear(false);
+  }, [target, goal?.state]);
+
+  const effectiveState = goal?.state ?? fallbackSummary?.state ?? null;
+  const effectiveInterrupted = goal?.interrupted ?? fallbackSummary?.interrupted;
 
   const tone = resolveVisualGoalTone({
     state: effectiveState,
@@ -159,21 +171,21 @@ export function GoalWorkbench({
     setDraftText('');
     setDraftMilestones('');
     setShowStepsInput(false);
-    setEditorMode('start');
+    setEditor({ mode: 'start', target });
   };
 
   const openReplaceEditor = () => {
     if (!goal) return;
     setConfirmingClear(false);
     setDraftText(goal.objective);
-    setEditorMode('replace');
+    setEditor({ mode: 'replace', target });
   };
 
   const openAppendEditor = () => {
     if (!goal) return;
     setConfirmingClear(false);
     setDraftText('');
-    setEditorMode('append');
+    setEditor({ mode: 'append', target });
   };
 
   const handleTogglePause = async () => {
@@ -186,11 +198,11 @@ export function GoalWorkbench({
   };
 
   const handleSaveEditor = async () => {
-    if (isMutating) return;
+    if (isMutating || staleEditor) return;
     const trimmed = draftText.trim();
     if (!trimmed) return;
 
-    if (editorMode === 'start' || (!goal && editorMode !== 'append')) {
+    if (editorMode === 'start') {
       const checklistTitles = showStepsInput
         ? draftMilestones
             .split(/\r?\n/)
@@ -206,7 +218,7 @@ export function GoalWorkbench({
         setDraftText('');
         setDraftMilestones('');
         setShowStepsInput(false);
-        setEditorMode('closed');
+        setEditor(null);
       }
       return;
     }
@@ -214,7 +226,8 @@ export function GoalWorkbench({
     if (editorMode === 'replace') {
       const res = await mutate({ type: 'replace', objective: trimmed });
       if (res.ok) {
-        setEditorMode('closed');
+        setDraftText('');
+        setEditor(null);
       }
       return;
     }
@@ -223,7 +236,7 @@ export function GoalWorkbench({
       const res = await mutate({ type: 'append', addition: trimmed });
       if (res.ok) {
         setDraftText('');
-        setEditorMode('closed');
+        setEditor(null);
       }
     }
   };
@@ -237,7 +250,7 @@ export function GoalWorkbench({
       ...(trimmed !== handoff.objective ? { objectiveOverride: trimmed } : {}),
     });
     if (res.ok) {
-      setEditorMode('closed');
+      setEditor(null);
     }
   };
 
@@ -301,7 +314,7 @@ export function GoalWorkbench({
     },
     {
       scope: editorScope,
-      enabled: Boolean(draftText.trim() && !isMutating),
+      enabled: Boolean(draftText.trim() && !isMutating && !staleEditor),
     },
   );
 
@@ -354,10 +367,10 @@ export function GoalWorkbench({
     ? liveSeconds
     : handoff
       ? handoff.accumulatedSeconds
-      : meta?.summary?.hasGoal
+      : fallbackSummary?.hasGoal
         ? liveSeconds
         : 0;
-  const showTimer = Boolean(goal || meta?.summary?.hasGoal || displaySeconds > 0);
+  const showTimer = Boolean(goal || fallbackSummary?.hasGoal || displaySeconds > 0);
   const showShortcuts = !compact && variant === 'panel' && typeof Shortcut === 'function';
 
   return (
@@ -634,7 +647,7 @@ export function GoalWorkbench({
               compact={compact}
               colors={c}
               sm={sm}
-              onPress={() => setEditorMode('start')}
+              onPress={openStartEditor}
             />
 
             <SolidAction
@@ -846,6 +859,11 @@ export function GoalWorkbench({
       {/* Clean Start / Edit / Append Form */}
       {editorMode !== 'closed' && (
         <View style={{ gap: 10 }}>
+          {staleEditor && (
+            <Text accessibilityLiveRegion="polite" style={{ color: c.statusWarning, fontSize: sm }}>
+              {t('faultGoalConflict')}
+            </Text>
+          )}
           <TextInput
             multiline
             value={draftText}
@@ -908,13 +926,18 @@ export function GoalWorkbench({
             }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              {(goal || handoff) && (
+              {(goal || handoff || staleEditor) && (
                 <GhostAction
                   label={t('btnCancel')}
                   compact={compact}
                   colors={c}
                   sm={sm}
-                  onPress={() => setEditorMode('closed')}
+                  onPress={() => {
+                    setDraftText('');
+                    setDraftMilestones('');
+                    setShowStepsInput(false);
+                    setEditor(goal || handoff ? null : { mode: 'start', target });
+                  }}
                 />
               )}
 
@@ -942,7 +965,7 @@ export function GoalWorkbench({
                     : t('btnStartGoal')
               }
               shortcutAction={showShortcuts ? 'goal.save' : undefined}
-              disabled={!draftText.trim() || isMutating}
+              disabled={!draftText.trim() || isMutating || staleEditor}
               compact={compact}
               colors={c}
               sm={sm}
