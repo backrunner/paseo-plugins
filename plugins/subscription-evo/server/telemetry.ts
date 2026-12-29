@@ -227,7 +227,7 @@ export class TelemetryCollector {
     { turnId: string; provider: string; sessionId: string | null; model: string; selection: string }
   >();
   private verifying = new Map<string, Promise<void>>();
-  private turnStartTimes = new Map<string, number>();
+  private turnStartTimes = new Map<string, { sinceTs: number; afterDelta?: boolean }>();
   private stopObserver: (() => void) | null = null;
   private quotaTimer: ReturnType<typeof setInterval> | null = null;
   private initialQuotaTimer: ReturnType<typeof setTimeout> | null = null;
@@ -340,7 +340,7 @@ export class TelemetryCollector {
 
   private currentInFlightScopes(): InFlightTurnScope[] {
     const out: InFlightTurnScope[] = [];
-    for (const [agentId, sinceTs] of this.turnStartTimes.entries()) {
+    for (const [agentId, { sinceTs }] of this.turnStartTimes.entries()) {
       const tracker = this.hydrateTracker(agentId);
       if (!tracker || STEP_BASED_PROVIDERS.has(tracker.provider)) continue;
       out.push({
@@ -381,7 +381,7 @@ export class TelemetryCollector {
   async onTurnBefore(agentId: string): Promise<void> {
     if (this.stopped) return;
     if (!this.turnStartTimes.has(agentId)) {
-      this.turnStartTimes.set(agentId, this.now());
+      this.turnStartTimes.set(agentId, { sinceTs: this.now() });
     }
     if (this.liveSeeded.has(agentId) || this.trackers.has(agentId)) return;
     try {
@@ -649,21 +649,15 @@ export class TelemetryCollector {
     }
     if (options.details) model = options.details.model;
 
-    // Track turn start times for non-step providers so long turns match mid-turn quota ticks
-    if (!isStepProvider) {
-      if (agent.activeTurn && !options.turnEnded) {
-        const parsedStart = agent.activeTurn.startedAt
-          ? Date.parse(agent.activeTurn.startedAt)
-          : NaN;
-        if (Number.isFinite(parsedStart) && parsedStart > 0) {
-          const prevStart = this.turnStartTimes.get(agent.id);
-          this.turnStartTimes.set(
-            agent.id,
-            prevStart !== undefined ? Math.min(prevStart, parsedStart) : parsedStart,
-          );
-        } else if (!this.turnStartTimes.has(agent.id)) {
-          this.turnStartTimes.set(agent.id, this.now());
-        }
+    // The host repeats the original start on every update. It can refine the
+    // first interval, but later deltas begin where the last one ended.
+    if (!isStepProvider && agent.activeTurn && !options.turnEnded) {
+      const prev = this.turnStartTimes.get(agent.id);
+      const parsed = agent.activeTurn.startedAt ? Date.parse(agent.activeTurn.startedAt) : NaN;
+      if (!prev?.afterDelta && parsed > 0 && (!prev || parsed < prev.sinceTs)) {
+        this.turnStartTimes.set(agent.id, { sinceTs: parsed });
+      } else if (!prev) {
+        this.turnStartTimes.set(agent.id, { sinceTs: this.now() });
       }
     }
 
@@ -778,7 +772,8 @@ export class TelemetryCollector {
           outputTokens: norm.outputTokens,
         },
         lastReportedCostUsd: preservedCost,
-        costBaselineUnknown: provider === 'claude' && !raw.hasReportedCost,
+        costBaselineUnknown:
+          !raw.hasReportedCost && (provider === 'claude' || !!priorTracker?.costBaselineUnknown),
       };
       this.trackers.set(agent.id, tracker);
       this.persistBaselineOnly(agent.id, tracker);
@@ -786,7 +781,7 @@ export class TelemetryCollector {
     }
 
     const nowTs = this.now();
-    const observedTurnStart = this.turnStartTimes.get(agent.id);
+    const observedTurnStart = this.turnStartTimes.get(agent.id)?.sinceTs;
 
     if (!existing) {
       const tracker: AgentUsageTracker = {
@@ -811,10 +806,7 @@ export class TelemetryCollector {
         !isStepProvider && observedTurnStart !== undefined && observedTurnStart <= nowTs
           ? observedTurnStart
           : nowTs;
-      if (!isStepProvider) {
-        if (turnFinished) this.turnStartTimes.delete(agent.id);
-        else this.turnStartTimes.set(agent.id, nowTs);
-      }
+      if (!isStepProvider && turnFinished) this.turnStartTimes.delete(agent.id);
       return this.recordNormalizedDelta({
         ts: nowTs,
         startedAt,
@@ -926,7 +918,7 @@ export class TelemetryCollector {
       }
 
       if (raw.hasReportedCost) {
-        if (existing.costBaselineUnknown) {
+        if (!providerChanged && !sessionChanged && existing.costBaselineUnknown) {
           // A resumed session total has no known origin. Even a plausible
           // amount may include earlier turns. Price this turn by its tokens
           // and use the new cumulative value only as the next baseline.
@@ -976,10 +968,7 @@ export class TelemetryCollector {
       !isStepProvider && observedTurnStart !== undefined && observedTurnStart <= nowTs
         ? observedTurnStart
         : nowTs;
-    if (!isStepProvider) {
-      if (turnFinished) this.turnStartTimes.delete(agent.id);
-      else this.turnStartTimes.set(agent.id, nowTs);
-    }
+    if (!isStepProvider && turnFinished) this.turnStartTimes.delete(agent.id);
 
     if (
       deltaUncached === 0 &&
@@ -1075,6 +1064,21 @@ export class TelemetryCollector {
       },
       this.store.state.pricingOverrides,
     );
+
+    if (input.mode === 'delta' && !input.settleDeferred) {
+      this.turnStartTimes.set(input.agentId, { sinceTs: input.ts, afterDelta: true });
+    }
+    // An ACP usage_update may follow the token counters. Once an estimate
+    // was charged, the next cumulative total can only seed the baseline.
+    if (
+      input.mode === 'delta' &&
+      input.turnId?.startsWith('acp:') &&
+      !input.tracker.lastRaw.hasReportedCost &&
+      priced.costSource === 'estimated' &&
+      priced.costUsd > 0
+    ) {
+      input.tracker.costBaselineUnknown = true;
+    }
 
     const inFlight = input.settleDeferred ? this.currentInFlightScopes() : undefined;
     this.store.mutate((state: TelemetryState) => {

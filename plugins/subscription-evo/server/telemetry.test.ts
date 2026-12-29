@@ -506,6 +506,122 @@ test('ACP / Antigravity per-turn tokens are never subtracted across distinct tur
   await collector.stop();
 });
 
+test('an ACP bill arriving after a token estimate only seeds the next cumulative delta', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-acp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new TelemetryStore(dir);
+  await store.open();
+  const first = fakeAgent({
+    id: 'acp',
+    provider: 'opencode',
+    model: 'openai/gpt-5.4',
+    activeTurn: { turnId: 'acp:one', startedAt: null },
+    lastUsage: { inputTokens: 50000, outputTokens: 2000 },
+  });
+  const collector = new TelemetryCollector(store, { snapshot: async () => first });
+  collector.observeAgent(first);
+  const estimate = store.state.recentEvents[0]!;
+  assert.equal(estimate.costSource, 'estimated');
+  assert.ok(estimate.costUsd > 0);
+  await collector.stop();
+
+  // Reloading with the same token counts must preserve the gap in the bill.
+  const reopened = new TelemetryStore(dir);
+  await reopened.open();
+  const next = new TelemetryCollector(reopened, { snapshot: async () => first });
+  next.observeAgent(first, { seedOnly: true });
+  const billed = { ...first, lastUsage: { ...first.lastUsage, totalCostUsd: 0.4 } };
+  assert.equal(next.observeAgent(billed), false);
+  assert.equal(reopened.state.recentEvents.length, 1);
+  next.observeAgent({
+    ...first,
+    activeTurn: { turnId: 'acp:two', startedAt: null },
+    lastUsage: { inputTokens: 40000, outputTokens: 1000, totalCostUsd: 0.65 },
+  });
+  assert.equal(reopened.state.recentEvents.at(-1)?.costUsd, 0.25);
+  const third = {
+    ...first,
+    activeTurn: { turnId: 'acp:three', startedAt: null },
+    lastUsage: { inputTokens: 45000, outputTokens: 1500 },
+  };
+  next.observeAgent(third);
+  assert.equal(
+    next.observeAgent({ ...third, lastUsage: { ...third.lastUsage, totalCostUsd: 1 } }),
+    false,
+  );
+  assert.equal(reopened.state.recentEvents.length, 3);
+
+  // If no local price was available, retain the first real bill.
+  const unknown = { ...first, id: 'unknown', model: 'unknown' };
+  next.observeAgent(unknown);
+  next.observeAgent({ ...unknown, lastUsage: billed.lastUsage });
+  assert.equal(reopened.state.recentEvents.at(-1)?.costUsd, 0.4);
+  // A missing bill in one session cannot suppress the next session's bill.
+  const switched = { ...first, id: 'switched' };
+  next.observeAgent({ ...switched, persistence: { provider: 'opencode', sessionId: 'old' } });
+  next.observeAgent({
+    ...switched,
+    persistence: { provider: 'opencode', sessionId: 'new' },
+    activeTurn: { turnId: 'acp:new', startedAt: null },
+    lastUsage: { inputTokens: 10, outputTokens: 25, totalCostUsd: 0.02 },
+  });
+  assert.equal(reopened.state.recentEvents.at(-1)?.costUsd, 0.02);
+  await next.stop();
+});
+
+test('repeated activeTurn timestamps cannot extend a later delta into an earlier quota interval', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'evo-progress-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const start = Date.UTC(2026, 11, 16, 10);
+  let now = start;
+  const step = 5 * 60_000;
+  const store = new TelemetryStore(dir, () => now);
+  await store.open();
+  const agent = fakeAgent({
+    id: 'progress',
+    provider: 'claude',
+    model: 'claude-opus-5-5',
+    activeTurn: { turnId: 'one', startedAt: new Date(start).toISOString() },
+  });
+  const collector = new TelemetryCollector(store, { snapshot: async () => agent }, () => now);
+  const observed = (n: number) => ({
+    ...agent,
+    lastUsage: { inputTokens: n * 100, outputTokens: n * 200, totalCostUsd: n },
+  });
+  const report = (usedPct: number) =>
+    ({
+      id: 'claude:acct',
+      sourceId: 'claude',
+      sourceLabel: 'Claude',
+      fetchedAt: new Date(now).toISOString(),
+      report: {
+        status: 'available',
+        windows: [{ id: 'five_hour', label: 'Session', usedPct, remainingPct: 100 - usedPct }],
+      },
+    }) as UsageReportEntry;
+  collector.ingestUsageReports([report(0)]);
+  collector.observeAgent(agent);
+  now += step;
+  collector.observeAgent(observed(1));
+  collector.ingestUsageReports([report(10)]);
+  now += 1000;
+  assert.equal(collector.observeAgent(observed(1)), false);
+  now = start + step * 2;
+  collector.observeAgent(observed(2));
+  now += step;
+  collector.observeAgent({ ...observed(3), status: 'idle', activeTurn: null });
+  assert.deepEqual(
+    store.state.recentEvents.map((e) => [e.startedAt, e.ts, e.costUsd]),
+    [
+      [start, start + step, 1],
+      [start + step, start + 2 * step, 1],
+      [start + 2 * step, start + 3 * step, 1],
+    ],
+  );
+  assert.equal(store.state.calibrationSamples['claude:acct::five_hour']?.[0]?.deltaCostUsd, 1);
+  await collector.stop();
+});
+
 test('in-flight long turns defer mid-turn quota ticks and settle accurately upon turn completion', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'evo-telemetry-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

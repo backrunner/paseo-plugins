@@ -4,6 +4,7 @@ import {
   appendUsageEvent,
   buildQuotaCards,
   buildUsageDashboard,
+  hasSettleableCalibrations,
   matchesWindowScope,
   migrateCalibrationState,
   pruneTelemetryState,
@@ -12,6 +13,224 @@ import {
 } from './calibration';
 import { estimateUsageCost, normalizeUsageTokens } from './pricing';
 import { CURRENT_CALIBRATION_VERSION, freshTelemetryState } from './usage-model';
+
+function weeklyFixture() {
+  const base = Date.UTC(2026, 11, 29, 8);
+  const state = freshTelemetryState(base);
+  const key = 'codex:acct::weekly';
+  let seq = 0;
+  const makeId = () => `w-${++seq}`;
+  const spend = (sec: number, costUsd: number) =>
+    appendUsageEvent(state, {
+      id: makeId(),
+      agentId: 'a',
+      provider: 'codex',
+      model: 'gpt-5.4',
+      ts: base + sec * 1000,
+      mode: 'step',
+      costSource: 'estimated',
+      costUsd,
+      uncachedInputTokens: 100,
+      cachedInputTokens: 0,
+      outputTokens: 100,
+    });
+  const poll = (sec: number, usedPct: number, start = base) => {
+    const ts = base + sec * 1000;
+    return recordQuotaSnapshots(
+      state,
+      [
+        {
+          reportId: 'codex:acct',
+          sourceId: 'codex',
+          sourceLabel: 'Codex',
+          windowId: 'weekly',
+          windowLabel: 'Weekly',
+          durationSeconds: 604800,
+          resetsAt: new Date(start + 604800000).toISOString(),
+          fetchedAt: ts,
+          usedPct,
+          remainingPct: 100 - usedPct,
+        },
+      ],
+      ts,
+      makeId,
+    );
+  };
+  const card = () => buildQuotaCards(state, state.updatedAt)[0]!;
+  return { state, key, base, poll, spend, card };
+}
+
+test('a same-cycle dip and rebound keep all spend since the last real tick', () => {
+  const { state, key, base, poll, spend, card } = weeklyFixture();
+  poll(0, 0);
+  for (let i = 1; i <= 3; i++) {
+    spend(i * 600 - 1, 15);
+    poll(i * 600, i);
+  }
+  assert.equal(card().estimatedBudgetUsd, 1500);
+  poll(1810, 0);
+  assert.equal(card().usedPct, 0); // The card still shows the provider reading.
+  assert.equal(hasSettleableCalibrations(state), false);
+  spend(1811, 0.06);
+  assert.equal(poll(1812, 3), 0);
+  assert.equal(hasSettleableCalibrations(state), false);
+  spend(2000, 4);
+  poll(2050, 2);
+  poll(2051, 3);
+  spend(2399, 10.94);
+  poll(2400, 4);
+  const samples = state.calibrationSamples[key]!;
+  assert.equal(samples.length, 4);
+  assert.equal(samples.at(-1)!.fromTs, base + 1800_000);
+  assert.equal(samples.at(-1)!.deltaCostUsd, 15);
+  assert.equal(card().estimatedBudgetUsd, 1500);
+  assert.equal(card().rejectedExternalCount, 0);
+  // A real new cycle can immediately calibrate from zero.
+  poll(604800, 0, base + 604800000);
+  spend(604899, 15);
+  assert.equal(poll(604900, 1, base + 604800000), 1);
+  assert.equal(card().estimatedBudgetUsd, 1500);
+});
+
+test('a multi-step rebound does not imply a new budget or an hourly burst', () => {
+  const { state, key, poll, spend, card } = weeklyFixture();
+  poll(0, 0);
+  for (let i = 1; i <= 3; i++) {
+    spend(i * 600 - 1, 30);
+    poll(i * 600, i * 2);
+  }
+  poll(1810, 0);
+  for (let i = 1; i <= 3; i++) {
+    spend(1809 + i * 2, 0.06);
+    poll(1810 + i * 2, i * 2);
+  }
+  spend(2399, 14.82);
+  poll(2400, 7);
+  assert.equal(card().estimatedBudgetUsd, 1500);
+  assert.equal(state.calibrationSamples[key]!.length, 4);
+  poll(86400 + 1810, 7);
+  assert.equal(card().burnRatePctPerHour, 0.04);
+});
+
+test('a sustained lower reading can establish a new baseline within a cycle', () => {
+  const { state, key, poll, spend, card } = weeklyFixture();
+  poll(0, 32);
+  poll(300, 20);
+  assert.equal(state.calibrationAnchors?.[key]?.usedPct, 32);
+  poll(3900, 20);
+  assert.equal(state.calibrationAnchors?.[key]?.usedPct, 20);
+  spend(4000, 4);
+  poll(4200, 22);
+  assert.equal(card().estimatedBudgetUsd, 200);
+});
+
+test('an unusually large third reading does not dominate the first two observations', () => {
+  const { poll, spend, card } = weeklyFixture();
+  poll(0, 0);
+  spend(100, 2);
+  poll(200, 2);
+  spend(300, 2);
+  poll(400, 4);
+  spend(500, 0.5);
+  poll(600, 29);
+  assert.equal(card().estimatedBudgetUsd, 100);
+  assert.equal(card().sampleCount, 2);
+  assert.equal(card().rejectedExternalCount, 1);
+});
+
+test('rejected positive-cost spikes cannot set their own baseline or displace good samples', () => {
+  for (const [cost, reason] of [
+    [0.5, 'external_usage'],
+    [250, 'outlier'],
+  ] as const) {
+    const { state, key, poll, spend, card } = weeklyFixture();
+    poll(0, 0);
+    for (let i = 1; i <= 8; i++) {
+      spend(i * 300 - 1, 2);
+      poll(i * 300, i * 2);
+    }
+    spend(2699, cost);
+    poll(2700, 41);
+    assert.equal(state.calibrationSamples[key]!.at(-1)!.rejectReason, reason);
+    assert.equal(card().estimatedBudgetUsd, 100);
+    assert.equal(card().estimatedRemainingUsd, 59);
+    assert.equal(card().sampleCount, 8);
+    assert.equal(card().rejectedExternalCount, reason === 'external_usage' ? 1 : 0);
+    assert.equal(card().externalDriftDetected, reason === 'external_usage');
+    spend(2999, 2);
+    poll(3000, 43);
+    assert.equal(card().estimatedBudgetUsd, 100);
+  }
+});
+
+test('legacy rejected rebounds at separate boundaries do not look like a tier change', () => {
+  const { state, key, base, poll, spend, card } = weeklyFixture();
+  poll(0, 0);
+  for (let i = 1; i <= 4; i++) {
+    spend(i * 600 - 1, 15);
+    poll(i * 600, i);
+  }
+  const samples = state.calibrationSamples[key]!;
+  const last = samples.at(-1)!;
+  for (let i = 0; i < 32; i++) {
+    const fromTs = base + (2410 + i * 10) * 1000;
+    samples.push({
+      ...last,
+      id: 'legacy-' + i,
+      fromTs,
+      ts: fromTs + 2000,
+      deltaPct: 3,
+      deltaCostUsd: 0.06,
+      estimatedBudgetUsd: 2,
+      valid: false,
+      rejectReason: 'external_usage',
+    });
+  }
+  assert.equal(card().estimatedBudgetUsd, 1500);
+  assert.equal(card().sampleCount, 4);
+  assert.equal(card().rejectedExternalCount, 32);
+});
+
+test('confirmed changes stay active as new samples arrive, including previously rejected ratios', () => {
+  for (const nextBudget of [10, 50, 200, 1000]) {
+    const { state, key, poll, spend, card } = weeklyFixture();
+    poll(0, 0);
+    for (let i = 1; i <= 12; i++) {
+      spend(i * 300 - 1, (i <= 4 ? 100 : nextBudget) * 0.04);
+      poll(i * 300, i * 4);
+      if (i >= 7) {
+        assert.equal(card().estimatedBudgetUsd, nextBudget, `new budget ${nextBudget}, tick ${i}`);
+        assert.equal(card().sampleCount, i - 4);
+      }
+      if (i >= 8) assert.equal(state.calibrationSamples[key]!.at(-1)!.valid, true);
+    }
+  }
+});
+
+test('a first poll mid-cycle cannot infer earlier tracking from the start of a bucket', () => {
+  const { state, base, poll, spend, card } = weeklyFixture();
+  // A different provider was already being tracked before this cycle.
+  appendUsageEvent(state, {
+    id: 'earlier',
+    ts: base - 86400000,
+    agentId: 'other',
+    provider: 'claude',
+    model: 'claude-opus-5-5',
+    uncachedInputTokens: 200,
+    cachedInputTokens: 0,
+    outputTokens: 100,
+    costSource: 'reported',
+    costUsd: 1,
+    mode: 'delta',
+  });
+  spend(6300, 2);
+  assert.equal(poll(7200, 52), 0);
+  assert.equal(card().estimatedBudgetUsd, null);
+  assert.equal(Object.keys(state.calibrationSamples).length, 0);
+  spend(8400, 4);
+  poll(9000, 54);
+  assert.equal(card().estimatedBudgetUsd, 200);
+});
 
 test('token normalization handles inclusive Codex inputs vs exclusive Claude/Antigravity inputs', () => {
   const codex = normalizeUsageTokens('codex', {

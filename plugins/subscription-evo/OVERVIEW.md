@@ -24,6 +24,8 @@ Open **Token usage** from the sidebar or Command Center. Choose a day, week, or 
 
 Usage comes from Paseo runtime events. Claude turns appear as pending until the result arrives. The model filter narrows local contributions and hides unrelated model limits. Shared limits and budget estimates still cover the full account window. Subscription limits reflect the latest cached reports even when viewing past usage. Estimates use changes in reported quota and local usage without additional provider requests. Estimated API costs may differ from actual charges.
 
+The provider supplies the percentage on each quota card. Evo estimates the dollar equivalent from local API costs. If a whole-number reading drops and rebounds within the same reset cycle, Evo keeps the previous calibration point unless the lower reading holds for an hour. Changes in model mix and activity outside Paseo can affect the estimate. Automatic quota recovery uses the provider's quota report.
+
 Under **Settings → Plugins → SubscriptionEvo → Pricing & data**, set prices for future estimates or export and clear usage history. Exported JSON includes account labels and conversation IDs.
 
 **Verify local Claude usage** is off by default. When enabled, new Claude results can be checked against the matching Claude Code file under `~/.claude/projects` on the host. Evo reads up to 32 MiB from the end of that file, checks the session, time, input, cache reads and output, and keeps usage data only. It does not save conversation text or rewrite older events. A verified multi-model result with a single bill is marked `mixed`. Unresolved model conflicts are marked `unknown`.

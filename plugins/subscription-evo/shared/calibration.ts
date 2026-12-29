@@ -458,50 +458,36 @@ export function pruneRecentEventsFairly(
   return out;
 }
 
-function earliestTrackingMs(
+// Only evidence for this allowance can establish coverage before a first
+// reading. A bucket tells us usage occurred by its end, not at its start.
+function trackedBeforeCycle(
   state: TelemetryState,
-  extraSnapshots?: ReadonlyArray<readonly QuotaSnapshotRecord[]>,
-): number | null {
-  let earliest = Infinity;
-  for (const b of Object.values(state.dailyBuckets)) {
-    const dayStart = parseUtcDayKey(b.key);
-    if (dayStart > 0 && dayStart < earliest) earliest = dayStart;
-  }
-  for (const b of Object.values(state.hourlyBuckets)) {
-    const hourStart = parseUtcHourKey(b.key);
-    if (hourStart > 0 && hourStart < earliest) earliest = hourStart;
-  }
+  window: Pick<IncomingQuotaWindow, 'reportId' | 'sourceId' | 'windowId'>,
+  cycleStartMs: number,
+  reportsBySource: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
   for (const ev of state.recentEvents) {
-    const t =
-      typeof ev.startedAt === 'number' && Number.isFinite(ev.startedAt) && ev.startedAt < ev.ts
-        ? ev.startedAt
-        : ev.ts;
-    if (t > 0 && t < earliest) earliest = t;
+    if (Math.min(ev.startedAt ?? ev.ts, ev.ts) > cycleStartMs) continue;
+    if (!matchesAccountScope(window.reportId, window.sourceId, ev.reportId, reportsBySource))
+      continue;
+    if (matchesWindowScope(window.sourceId, window.windowId, ev.provider, ev.model)) return true;
   }
-  for (const snaps of Object.values(state.quotaSnapshots)) {
-    for (const s of snaps) {
-      if (s.ts > 0 && s.ts < earliest) earliest = s.ts;
-    }
-  }
-  if (extraSnapshots) {
-    for (const snaps of extraSnapshots) {
-      for (const s of snaps) {
-        if (s.ts > 0 && s.ts < earliest) earliest = s.ts;
-      }
-    }
-  }
-  return Number.isFinite(earliest) ? earliest : null;
+  if (!matchesAccountScope(window.reportId, window.sourceId, null, reportsBySource)) return false;
+  const matches = (b: UsageBucket, start: number, duration: number) =>
+    start > 0 &&
+    start + duration <= cycleStartMs &&
+    matchesWindowScope(window.sourceId, window.windowId, b.provider, b.model);
+  return (
+    Object.values(state.hourlyBuckets).some((b) => matches(b, parseUtcHourKey(b.key), HOUR_MS)) ||
+    Object.values(state.dailyBuckets).some((b) => matches(b, parseUtcDayKey(b.key), DAY_MS))
+  );
 }
 
 function syntheticCycleStartAnchor(
-  trackingSinceMs: number | null,
+  state: TelemetryState,
+  reportsBySource: ReadonlyMap<string, ReadonlySet<string>>,
   prev: { ts: number; resetsAt?: string | null } | undefined,
-  record: {
-    durationSeconds?: number | null;
-    resetsAt?: string | null;
-    planLabel?: string | null;
-    usedPct: number;
-  },
+  record: QuotaSnapshotRecord,
   effectiveTs: number,
 ): CalibrationAnchorRecord | null {
   if (record.usedPct <= 0) return null;
@@ -537,7 +523,7 @@ function syntheticCycleStartAnchor(
   }
 
   if (cycleStartMs >= effectiveTs) return null;
-  if (trackingSinceMs === null || trackingSinceMs > cycleStartMs) return null;
+  if (!prev && !trackedBeforeCycle(state, record, cycleStartMs, reportsBySource)) return null;
 
   return {
     ts: Math.round(cycleStartMs),
@@ -668,19 +654,9 @@ function emitCalibrationSample(
     return false;
   }
 
-  const planScoped = samples
-    .filter(
-      (s) => s.valid && s.deltaCostUsd > 0.0001 && !planLabelChanged(s.planLabel, target.planLabel),
-    )
-    .slice(-30);
-  const newestPlanTs = planScoped.at(-1)?.ts ?? windowTo;
-  const planScopedBudgets = planScoped.map((s, i) => ({
-    value: s.estimatedBudgetUsd,
-    weight:
-      sampleRecencyWeight(i, planScoped.length, s.ts, newestPlanTs) *
-      Math.min(20, Math.max(1, s.deltaPct)),
-  }));
-  const baselineMedian = planScopedBudgets.length >= 3 ? weightedMedian(planScopedBudgets) : null;
+  // Use the same history as the dashboard, including confirmed tier changes.
+  const { inliers, reference } = selectCalibrationSamples(samples, target.planLabel);
+  const baselineMedian = inliers.length >= 3 ? reference : null;
 
   let valid = true;
   let rejectReason: CalibrationSample['rejectReason'];
@@ -750,6 +726,18 @@ function collectPendingCycleSnapshots(
   return pending;
 }
 
+// Cached integer readings can fall and recover in several steps. Only a
+// sustained lower reading within the same reset cycle establishes a new
+// boundary. Use observation times, not time elapsed since the last poll.
+function transientDecrease(prev: { usedPct: number }, snap: QuotaSnapshotRecord) {
+  return (
+    snap.usedPct < prev.usedPct - 0.001 &&
+    !!snap.resetsAt &&
+    !isFractionalPair(prev.usedPct, snap.usedPct) &&
+    snap.fetchedAt - snap.ts < HOUR_MS
+  );
+}
+
 function settleWindowSnapshots(
   state: TelemetryState,
   key: string,
@@ -795,6 +783,7 @@ function settleWindowSnapshots(
     }
 
     if (snap.usedPct < anchor.usedPct - 0.001) {
+      if (transientDecrease(anchor, snap)) continue;
       // Rolling window decay within the same reset cycle: re-seat anchor at lower reading.
       anchor = {
         ts: snap.ts,
@@ -915,7 +904,7 @@ export function hasSettleableCalibrations(
       if (hasMatchingInFlightTurn(snap, snap.ts, options.inFlight, reportsBySource)) {
         break;
       }
-      if (snap.usedPct < anchor.usedPct - 0.001) return true;
+      if (snap.usedPct < anchor.usedPct - 0.001 && !transientDecrease(anchor, snap)) return true;
       if (snap.usedPct - anchor.usedPct >= MIN_CALIBRATION_DELTA_PCT) return true;
     }
   }
@@ -935,7 +924,6 @@ export function recordQuotaSnapshots(
 ): number {
   let addedSamples = 0;
   const anchors = (state.calibrationAnchors ??= {});
-  const trackingSince = earliestTrackingMs(state);
 
   // Ensure report counts include incoming sources so multi-account detection works on initial batch
   const reportsBySource = countDistinctReportsBySource(state);
@@ -1027,7 +1015,13 @@ export function recordQuotaSnapshots(
         isExactBoundary: record.usedPct === 0,
       };
     } else if (isNewCycle) {
-      const synthetic = syntheticCycleStartAnchor(trackingSince, prev, record, effectiveTs);
+      const synthetic = syntheticCycleStartAnchor(
+        state,
+        reportsBySource,
+        prev,
+        record,
+        effectiveTs,
+      );
       anchors[key] = synthetic ?? {
         ts: effectiveTs,
         usedPct: record.usedPct,
@@ -1128,7 +1122,6 @@ export function migrateCalibrationState(
     //      cycle-start anchors, and
     //   2) settle deferred historical snapshots stuck behind an old anchor up to `replayCutoffTs`.
     const reportsBySource = countDistinctReportsBySource(state);
-    const trackingSince = earliestTrackingMs(state);
     const anchors = (state.calibrationAnchors ??= {});
 
     for (const [winKey, snaps] of Object.entries(state.quotaSnapshots)) {
@@ -1167,7 +1160,7 @@ export function migrateCalibrationState(
             prevCycleLast && planLabelChanged(prevCycleLast.planLabel, first.planLabel),
           );
           const synthetic = !isPlanChangeFromPrev
-            ? syntheticCycleStartAnchor(trackingSince, prevCycleLast, first, first.ts)
+            ? syntheticCycleStartAnchor(state, reportsBySource, prevCycleLast, first, first.ts)
             : null;
 
           anchors[winKey] = synthetic ?? {
@@ -1262,10 +1255,6 @@ export function migrateCalibrationState(
   const oldSamples = state.calibrationSamples;
   const oldSnapshots = state.quotaSnapshots;
   const allSnapshotsByKey = Object.entries(oldSnapshots);
-  const trackingSince = earliestTrackingMs(
-    state,
-    allSnapshotsByKey.map(([, s]) => s),
-  );
 
   state.calibrationSamples = {};
   state.calibrationAnchors = {};
@@ -1337,7 +1326,7 @@ export function migrateCalibrationState(
       const isFinalSegment = segEnd >= boundedSnaps.length;
 
       const synthetic = !isPlanChangeFromPrev
-        ? syntheticCycleStartAnchor(trackingSince, prevCycleLast, first, first.ts)
+        ? syntheticCycleStartAnchor(state, reportsBySource, prevCycleLast, first, first.ts)
         : null;
 
       state.calibrationAnchors[winKey] = synthetic ?? {
@@ -1453,6 +1442,103 @@ function sampleRecencyWeight(
   return indexWeight * timeWeight;
 }
 
+function sampleBudget(sample: CalibrationSample) {
+  return sample.deltaCostUsd / (sample.deltaPct / 100);
+}
+
+function calibrationReference(samples: readonly CalibrationSample[]) {
+  const newest = samples.at(-1)?.ts ?? 0;
+  // A large percentage jump is not independent confirmation. Weight by
+  // recency here and by actual percentage only in the final ratio of sums.
+  return weightedMedian(
+    samples.map((s, i) => ({
+      value: sampleBudget(s),
+      weight: sampleRecencyWeight(i, samples.length, s.ts, newest),
+    })),
+  );
+}
+
+function pricedSample(s: CalibrationSample) {
+  return s.rejectReason !== 'zero_cost' && s.deltaCostUsd > 0.0001 && s.deltaPct > 0;
+}
+
+function confirmsBudgetChange(
+  tail: readonly CalibrationSample[],
+  reference: number | null,
+  previous: CalibrationSample | undefined,
+) {
+  if (tail.length !== 3 || !tail.every(pricedSample)) return false;
+  // Older collectors recorded rebounds as separate, often nearly identical,
+  // rejected samples. Within one cycle a real series of ticks shares boundaries.
+  if (tail.some((s) => !s.valid)) {
+    for (let i = 0; i < tail.length; i++) {
+      const prev = i ? tail[i - 1] : previous;
+      if (!prev) continue;
+      const curr = tail[i]!;
+      if (
+        curr.fromTs < prev.ts ||
+        (sameResetTimestamp(prev.resetsAt, curr.resetsAt) && curr.fromTs !== prev.ts)
+      )
+        return false;
+    }
+  }
+  const ratios = tail.map(sampleBudget);
+  const low = Math.min(...ratios);
+  const high = Math.max(...ratios);
+  const median = rawMedian(ratios)!;
+  const deltaPct = tail.reduce((sum, s) => sum + s.deltaPct, 0);
+  if (reference === null) {
+    // A legacy history may have rolled off every trusted point.
+    return tail.every((s) => !s.valid) && deltaPct >= 5 && high <= low * 1.8;
+  }
+  const extreme = high <= low * 2.5 && (low > reference * 4 || high < reference / 4);
+  const moderate =
+    deltaPct >= 5 &&
+    high <= low * 1.8 &&
+    ((median >= reference * 1.8 && low >= reference * 1.5) ||
+      (median <= reference / 1.8 && high <= reference / 1.5));
+  return extreme || moderate;
+}
+
+function selectCalibrationSamples(
+  samples: readonly CalibrationSample[],
+  currentPlanLabel: string | null | undefined,
+) {
+  const scoped = samples.filter((s) => !planLabelChanged(s.planLabel, currentPlanLabel));
+  let active: CalibrationSample[] = [];
+  let rejectedExternalCount = 0;
+  // Scan in time order so a confirmed change remains in effect after its
+  // first three samples leave the tail. Rejected spikes never vote for the
+  // reference that decides whether to accept them.
+  for (let i = 0; i < scoped.length; i++) {
+    const sample = scoped[i]!;
+    if (!pricedSample(sample)) {
+      if (sample.rejectReason === 'external_usage') rejectedExternalCount++;
+      continue;
+    }
+    const tail = scoped.slice(i, i + 3);
+    if (confirmsBudgetChange(tail, calibrationReference(active), scoped[i - 1])) {
+      active = tail;
+      rejectedExternalCount = 0;
+      i += 2;
+    } else if (sample.valid) {
+      active.push(sample);
+      if (active.length > 30) active.shift();
+    } else if (sample.rejectReason === 'external_usage') {
+      rejectedExternalCount++;
+    }
+  }
+
+  const ref = calibrationReference(active);
+  const inliers = active.filter((s) => {
+    if (active.length < 3 || ref === null) return true;
+    const ratio = sampleBudget(s);
+    if (ratio < ref / 4) rejectedExternalCount++;
+    return ratio >= ref / 4 && ratio <= ref * 4;
+  });
+  return { inliers, reference: calibrationReference(inliers), rejectedExternalCount };
+}
+
 function evaluateWindowSamples(
   samples: readonly CalibrationSample[],
   currentPlanLabel: string | null | undefined,
@@ -1463,109 +1549,7 @@ function evaluateWindowSamples(
   rejectedExternalCount: number;
   lastCalibratedAt: number | null;
 } {
-  const planScoped = samples.filter((s) => !planLabelChanged(s.planLabel, currentPlanLabel));
-  let zeroCostExternalCount = 0;
-  const priced: CalibrationSample[] = [];
-
-  for (const s of planScoped) {
-    if (s.rejectReason === 'zero_cost') continue;
-    if (s.deltaCostUsd <= 0.0001 || s.deltaPct <= 0) {
-      if (s.rejectReason === 'external_usage' || s.deltaCostUsd <= 0.0001) {
-        zeroCostExternalCount++;
-      }
-      continue;
-    }
-    priced.push(s);
-  }
-
-  let activePriced = priced.slice(-30);
-  if (!activePriced.length) {
-    return {
-      estimatedBudgetUsd: null,
-      confidence: 'none',
-      inlierCount: 0,
-      rejectedExternalCount: zeroCostExternalCount,
-      lastCalibratedAt: null,
-    };
-  }
-
-  const ratioOf = (s: CalibrationSample) => s.deltaCostUsd / (s.deltaPct / 100);
-  const computeWeightedRef = (list: readonly CalibrationSample[]) => {
-    const len = list.length;
-    const newest = list[len - 1]?.ts ?? 0;
-    return weightedMedian(
-      list.map((s, i) => ({
-        value: ratioOf(s),
-        weight: sampleRecencyWeight(i, len, s.ts, newest) * Math.min(20, Math.max(1, s.deltaPct)),
-      })),
-    );
-  };
-  let refMedian = computeWeightedRef(activePriced);
-
-  // Dynamic regime-shift adaptation: if a provider dynamically changes quota limits without
-  // changing `planLabel` (e.g. peak/off-peak shifts, tier adjustments, or model-mix changes),
-  // 3+ consecutive consistent recent samples supersede stale history.
-  if (activePriced.length >= 4 && refMedian !== null) {
-    const tail3 = activePriced.slice(-3);
-    const tailRatios = tail3.map(ratioOf);
-    const minTail = Math.min(...tailRatios);
-    const maxTail = Math.max(...tailRatios);
-    const tailDeltaPct = tail3.reduce((sum, s) => sum + s.deltaPct, 0);
-    const tailMedian = rawMedian(tailRatios)!;
-    const head = activePriced.slice(0, -3);
-    const headRef = computeWeightedRef(head);
-
-    const extremeShift =
-      activePriced.length >= 6 &&
-      minTail > 0 &&
-      maxTail <= minTail * 2.5 &&
-      (tailRatios.every((r) => r > refMedian! * 4.0) ||
-        tailRatios.every((r) => r < refMedian! * 0.25));
-
-    const moderateShift =
-      headRef !== null &&
-      headRef > 0 &&
-      tailDeltaPct >= 5.0 &&
-      minTail > 0 &&
-      maxTail <= minTail * 1.8 &&
-      ((tailMedian >= headRef * 1.8 && minTail >= headRef * 1.5) ||
-        (tailMedian <= headRef / 1.8 && maxTail <= headRef / 1.5));
-
-    if (extremeShift || moderateShift) {
-      const bandLow = extremeShift ? 0.4 : 0.55;
-      const bandHigh = extremeShift ? 2.5 : 1.8;
-      let startIdx = activePriced.length - 3;
-      while (startIdx > 0) {
-        const r = ratioOf(activePriced[startIdx - 1]!);
-        if (r >= tailMedian * bandLow && r <= tailMedian * bandHigh) startIdx--;
-        else break;
-      }
-      activePriced = activePriced.slice(startIdx);
-      refMedian = tailMedian;
-      zeroCostExternalCount = 0;
-    }
-  }
-
-  const inliers: CalibrationSample[] = [];
-  let lowRatioExternalCount = 0;
-
-  if (activePriced.length < 3 || refMedian === null) {
-    for (const s of activePriced) {
-      if (s.valid || s.rejectReason === undefined) inliers.push(s);
-      else if (s.rejectReason === 'external_usage') lowRatioExternalCount++;
-    }
-  } else {
-    for (const s of activePriced) {
-      const r = ratioOf(s);
-      if (r < refMedian * 0.25) {
-        lowRatioExternalCount++;
-      } else if (r <= refMedian * 4.0) {
-        inliers.push(s);
-      }
-    }
-  }
-
-  const rejectedExternalCount = zeroCostExternalCount + lowRatioExternalCount;
+  const { inliers, rejectedExternalCount } = selectCalibrationSamples(samples, currentPlanLabel);
   if (!inliers.length) {
     return {
       estimatedBudgetUsd: null,
@@ -1703,62 +1687,55 @@ function collectIntervalUsage(
     : Infinity;
   const distinctForSource = reportsBySource.get(windowSrc);
   const singleAccount = !distinctForSource || distinctForSource.size <= 1;
-  let hasEvictedHourlyHistory = false;
+  let usedHourlyBackfill = false;
   if (singleAccount && oldestProviderRecentTs > fromMs) {
-    for (const bucket of Object.values(state.hourlyBuckets)) {
-      if (canonicalUsageSource(bucket.provider) !== windowSrc) continue;
-      const hourStart = parseUtcHourKey(bucket.key);
-      if (hourStart > 0 && hourStart < oldestRecentHourStart && hourStart + HOUR_MS > fromMs) {
-        hasEvictedHourlyHistory = true;
-        break;
+    // The oldest retained hour can be partially evicted. Subtract *all*
+    // retained events in it, even those after toMs or excluded from replay.
+    // Those events have their own exact timing in the loop below.
+    const retained: Record<string, UsageBucket> = {};
+    if (Number.isFinite(oldestRecentHourStart) && oldestRecentHourStart < toMs) {
+      const hourKey = utcHourKey(oldestRecentHourStart);
+      for (const ev of state.recentEvents) {
+        if (ev.ts < oldestRecentHourStart || ev.ts >= oldestRecentHourStart + HOUR_MS) continue;
+        if (canonicalUsageSource(ev.provider) === windowSrc)
+          addToBucket(retained, hourKey, ev, false);
       }
     }
-  }
-
-  // When `recentEvents` evicted older events (e.g. >6000 Codex steps within a 7-day window),
-  // backfill evicted hours from 45-day `hourlyBuckets` and stitch exact `recentEvents` for the tail.
-  const stitchHourMs = hasEvictedHourlyHistory
-    ? Math.min(
-        toMs,
-        Number.isFinite(oldestRecentHourStart) ? oldestRecentHourStart + HOUR_MS : toMs,
-      )
-    : fromMs;
-
-  let usedHourlyBackfill = false;
-  if (hasEvictedHourlyHistory && stitchHourMs > fromMs) {
-    for (const bucket of Object.values(state.hourlyBuckets)) {
+    for (const [key, bucket] of Object.entries(state.hourlyBuckets)) {
+      if (canonicalUsageSource(bucket.provider) !== windowSrc) continue;
       const hourStart = parseUtcHourKey(bucket.key);
-      if (hourStart <= 0) continue;
-      const hourEnd = hourStart + HOUR_MS;
-      if (hourEnd <= fromMs || hourStart >= stitchHourMs) continue;
+      if (hourStart <= 0 || hourStart >= toMs || hourStart >= oldestProviderRecentTs) continue;
+      const end = Math.min(hourStart + HOUR_MS, oldestProviderRecentTs);
+      if (end <= fromMs) continue;
+      const known = retained[key];
+      if (known && known.events >= bucket.events) continue;
       if (!matchesWindowScope(window.sourceId, window.windowId, bucket.provider, bucket.model))
         continue;
-      const overlap = Math.min(hourEnd, stitchHourMs) - Math.max(hourStart, fromMs);
-      const frac = Math.min(1, Math.max(0, overlap / HOUR_MS));
-      if (frac <= 0) continue;
+      // Only the missing prefix has unknown timing. Never smear that spend
+      // into later intervals or count the event at toMs twice.
+      const overlap = Math.min(end, toMs) - Math.max(hourStart, fromMs);
+      const frac = overlap / (end - hourStart);
       usedHourlyBackfill = true;
-      const bTokens = tokenCount(bucket);
+      const tokens = Math.max(0, tokenCount(bucket) - (known ? tokenCount(known) : 0));
+      const costUsd = Math.max(0, bucket.costUsd - (known?.costUsd ?? 0));
+      const unpriced = Math.max(0, (bucket.unpricedTokens ?? 0) - (known?.unpricedTokens ?? 0));
       addModelUsage(
         bucket.provider,
         bucket.model,
-        Math.round(bTokens * frac),
-        bucket.costUsd * frac,
-        Math.round((bucket.unpricedTokens ?? 0) * frac),
+        Math.round(tokens * frac),
+        costUsd * frac,
+        Math.round(unpriced * frac),
         partialEstimate(bucket),
       );
     }
   }
 
-  const eventFloorMs = hasEvictedHourlyHistory ? stitchHourMs : fromMs;
-  // At a stitch boundary `stitchHourMs` (exact UTC hour start), events with `ts === stitchHourMs`
-  // belong to the new UTC hour (not the `< stitchHourMs` hourly buckets), so always include `>=`.
-  const floorInclusive = hasEvictedHourlyHistory ? true : inclusiveStart;
   for (const ev of state.recentEvents) {
     if (ignoreEventIds?.has(ev.id)) continue;
     const frac =
       ev.startedAt !== undefined && ev.startedAt < ev.ts
-        ? eventContributionInWindow(ev, eventFloorMs, toMs)
-        : (floorInclusive ? ev.ts >= eventFloorMs : ev.ts > eventFloorMs) && ev.ts <= toMs
+        ? eventContributionInWindow(ev, fromMs, toMs)
+        : (inclusiveStart ? ev.ts >= fromMs : ev.ts > fromMs) && ev.ts <= toMs
           ? 1
           : 0;
     if (frac <= 0) continue;
@@ -1820,7 +1797,14 @@ function extractCycleSnapshots(
     }
   }
   out.reverse();
-  return out;
+  // A temporary low at the lookback boundary would turn its recovery into
+  // a fictitious burst. Always keep the latest official reading for display.
+  const trend: QuotaSnapshotRecord[] = [];
+  for (const snap of out) {
+    const prev = trend.at(-1);
+    if (!prev || snap === latest || !transientDecrease(prev, snap)) trend.push(snap);
+  }
+  return trend;
 }
 
 function interpolateCyclePctAt(
