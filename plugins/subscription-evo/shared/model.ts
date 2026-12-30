@@ -48,6 +48,7 @@ export const Job = z.object({
   // An absent counter means reconcile the receipt without resubmitting.
   recoveryAttempts,
   quotaIds: z.array(z.string()),
+  quotaRetryAt: z.number().optional(),
   quotaWindowIds: z.array(z.string()).default([]),
   sawExhausted: z.boolean(),
   sampledDelayMs: z.number().nullable(),

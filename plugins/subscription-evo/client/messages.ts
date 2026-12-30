@@ -116,7 +116,16 @@ export const reasons: Record<string, [string, string]> = {
   'connection-retry': ['等待主机重连', 'Waiting to reconnect'],
   'quota-unknown': ['等待额度信息', 'Waiting for quota info'],
   'quota-auth': ['额度鉴权异常，等待恢复', 'Quota auth error; waiting'],
-  'quota-check-failed': ['额度查询重试中', 'Retrying quota check'],
+  'quota-check-failed': ['额度查询失败', 'Quota check failed'],
+  'quota-network': ['额度服务暂时不可用', 'Quota service temporarily unavailable'],
+  'quota-session-unloaded': [
+    '会话未加载，无法确认额度账户，请重新加载会话',
+    'Reload the conversation to identify its quota account',
+  ],
+  'quota-report-missing': [
+    '无法确认原账户的额度报告',
+    'Could not verify the original quota report',
+  ],
   'quota-windows-missing': ['等待完整额度信息', 'Waiting for quota windows'],
   'quota-exhausted': ['等待额度恢复', 'Waiting for quota recovery'],
   'quota-poll-wait': ['等待额度查询', 'Waiting for quota check'],

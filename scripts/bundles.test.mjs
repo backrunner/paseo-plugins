@@ -1445,6 +1445,18 @@ test('scheduled delivery shows quota waiting states without pause controls or re
       texts().includes('Quota auth error; waiting'),
       'A quota error shows its waiting status instead of paused',
     );
+    f.state.jobs[0].wait = 'quota-session-unloaded';
+    f.state.jobs[0].quotaRetryAt = Date.now() + 52_000;
+    await f.refresh();
+    assert.ok(
+      texts().some((text) =>
+        /Reload the conversation to identify its quota account · Next check in ~\d+s/.test(text),
+      ),
+    );
+    f.state.jobs[0].wait = 'quota-report-missing';
+    f.state.jobs[0].quotaRetryAt = Date.now() - 1000;
+    await f.refresh();
+    assert.ok(texts().includes('Could not verify the original quota report · Next check pending'));
   } finally {
     await f.dispose();
   }
@@ -1508,6 +1520,14 @@ test('After quota follows the conversation subscription without a subscription p
           kind: 'quota',
           delay: { min: 5, max: 10 },
         });
+        f.state.jobs[0].wait = 'quota-report-missing';
+        f.state.jobs[0].quotaRetryAt = Date.now() + 60_000;
+        await f.refresh();
+        const retry =
+          locale === 'zh-CN'
+            ? /无法确认原账户的额度报告 · 约 \d+ 秒后再查/
+            : /Could not verify the original quota report · Next check in ~\d+s/;
+        assert.ok(f.renderer.root.findAllByType('Text').some((n) => retry.test(n.props.children)));
       } finally {
         await f.dispose();
       }

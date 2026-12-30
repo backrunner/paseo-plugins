@@ -9,6 +9,7 @@ import { Engine } from './engine';
 import { Store } from './store';
 import {
   PreconditionChanged,
+  QuotaLookupError,
   SendNotStarted,
   SendRejected,
   canSend,
@@ -1393,11 +1394,83 @@ test('failed usage reads back off for TTL while preserving reason and recover au
   assert.equal(f.daemon.usageCalls, 1);
   assert.equal(f.daemon.sent.length, 0);
   assert.equal(f.store.state.jobs[0].wait, 'quota-check-failed');
+  assert.equal(f.engine.snapshot(f.id).jobs[0].quotaRetryAt, f.now() + 50_000);
+  assert.equal(f.store.state.jobs[0].quotaRetryAt, undefined);
   offline = false;
   f.advance(60_000);
   f.daemon.quota(80);
   await f.ready();
   assert.equal(f.daemon.sent.length, 1);
+  assert.equal(f.engine.snapshot(f.id).jobs[0].quotaRetryAt, undefined);
+});
+
+test('closed recovery after restart keeps the original account, delay and final quota guard', async (t) => {
+  const f = await fixture(t);
+  await f.add({ kind: 'quota', delay: { min: 1, max: 1 } });
+  f.daemon.quota(0);
+  await f.engine.tick();
+  const original = f.store.state.jobs[0];
+  const next = await f.restart(() => 0);
+  f.daemon.agent.status = 'closed';
+  const bridge: Bridge = f.daemon;
+  bridge.usage = async (id, reportId) => {
+    assert.equal(id, f.id);
+    assert.equal(reportId, 'account-1');
+    return structuredClone(f.daemon.reports);
+  };
+  f.daemon.quota(90);
+  await f.engine.tick();
+  assert.equal(next.state.jobs[0].dueAt, f.now() + 60_000);
+  f.advance(60_000);
+  f.daemon.quota(90);
+  await f.engine.tick();
+  f.advance(5000);
+  f.daemon.quota(0);
+  await f.engine.tick();
+  assert.equal(next.state.jobs[0].wait, 'quota-exhausted');
+  assert.equal(f.daemon.sent.length, 0);
+  f.advance(60_000);
+  f.daemon.quota(90);
+  await f.engine.tick();
+  f.advance(60_000);
+  f.daemon.quota(90);
+  await f.ready();
+  assert.deepEqual(f.daemon.sent, [{ id: original.messageId, text: original.text }]);
+});
+
+test('a live session cannot reuse a closed report after switching accounts', async (t) => {
+  const f = await fixture(t);
+  await f.add({ kind: 'quota', delay: { min: 2, max: 2 } });
+  f.daemon.quota(0);
+  await f.engine.tick();
+  f.advance(5000);
+  f.daemon.agent.status = 'closed';
+  f.daemon.quota(60);
+  await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].wait, 'time');
+  f.advance(5000);
+  f.daemon.agent.status = 'idle';
+  f.daemon.quota(60, 'other-account');
+  await f.engine.tick();
+  assert.equal(f.store.state.jobs[0].wait, 'quota-account-changed');
+  assert.equal(f.store.state.jobs[0].dueAt, null);
+});
+
+test('unbound closed sessions show the lookup problem and retry without guessing an account', async (t) => {
+  const f = await fixture(t);
+  f.daemon.agent.status = 'closed';
+  await f.add({ kind: 'quota', delay: { min: 0, max: 0 } });
+  const bridge: Bridge = f.daemon;
+  bridge.usage = async (_, reportId) => {
+    assert.equal(reportId, undefined);
+    throw new QuotaLookupError('quota-session-unloaded');
+  };
+  await f.ready();
+  const job = f.engine.snapshot(f.id).jobs[0];
+  assert.equal(job.wait, 'quota-session-unloaded');
+  assert.equal(job.quotaRetryAt, f.now() + 55_000);
+  assert.equal(job.dueAt, null);
+  assert.equal(f.daemon.sent.length, 0);
 });
 
 test('a quota failure holds existing user messages without changing their text or adding duplicate continue', async (t) => {

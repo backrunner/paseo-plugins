@@ -25,7 +25,7 @@ import {
 import { Store } from './store';
 import { SubmissionRejected } from './rejection';
 import { LaunchQueue, type LaunchBridge } from './launches';
-import { UsageMonitor, USAGE_INTERVAL, type Notifier } from './usage';
+import { UsageMonitor, USAGE_INTERVAL, USAGE_TTL, type Notifier } from './usage';
 
 type Add = z.output<typeof rpc.add.input>;
 type Edit = z.output<typeof rpc.edit.input>;
@@ -173,6 +173,22 @@ export class Engine {
   snapshot(agentId: string): State {
     const state = structuredClone(this.store.state);
     state.jobs = state.jobs.filter((j) => j.agentId === agentId);
+    // Cache deadlines are local to this process. Never persist them or bump
+    // the edit revision on every failed poll.
+    const last = this.usageMonitor.get(agentId);
+    if (last) {
+      const job = state.jobs.find((j) => j.id === last.jobId);
+      if (
+        job &&
+        queued(job) &&
+        !job.paused &&
+        job.wait.startsWith('quota-') &&
+        job.wait !== 'quota-poll-wait' &&
+        last.at + USAGE_TTL < job.expiresAt
+      ) {
+        job.quotaRetryAt = last.at + USAGE_TTL;
+      }
+    }
     state.launches = [];
     delete state.retiredLaunchRequests;
     state.policies = state.policies[agentId] ? { [agentId]: state.policies[agentId] } : {};
@@ -716,8 +732,11 @@ export class Engine {
   }
   private async quota(job: Job, agent: Agent, force = false) {
     const outcome = await this.usageMonitor.check({
+      jobId: job.id,
       agentId: job.agentId,
       providerKey: providerKey(agent),
+      closedReportId:
+        agent.status === 'closed' && job.quotaIds.length === 1 ? job.quotaIds[0] : undefined,
       minFetchedAt: Math.max(job.createdAt, job.quotaObservedAt ?? 0),
       requiredWindows: job.quotaWindowIds,
       force,

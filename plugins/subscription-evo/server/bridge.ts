@@ -27,7 +27,7 @@ export interface Bridge {
   readonly readerDisconnected?: boolean;
   probe?(): Promise<void>;
   snapshot(id: string): Promise<Agent>;
-  usage(id: string): Promise<QuotaReport[]>;
+  usage(id: string, closedReportId?: string): Promise<QuotaReport[]>;
   cachedUsageList?(agentId?: string): Promise<UsageReportEntry[]>;
   observeAgents?(handlers: AgentObservationHandlers): () => void;
   hasMessage(id: string, messageId: string): Promise<boolean>;
@@ -68,6 +68,11 @@ export const canSend = (expected: Agent, current: Agent, mode: DeliveryMode) =>
     ? providerKey(expected) === providerKey(current)
     : idle(current) && fingerprint(expected) === fingerprint(current));
 export class PreconditionChanged extends Error {}
+export class QuotaLookupError extends Error {
+  constructor(readonly reason: 'quota-session-unloaded' | 'quota-report-missing') {
+    super(reason);
+  }
+}
 /** Opening or checking the writer failed before the send RPC was called. */
 export class SendNotStarted extends Error {}
 /** The connected daemon explicitly rejected the send request (not a transport drop). */
@@ -285,6 +290,7 @@ export class LocalBridge implements Bridge, LaunchBridge {
     } catch (error) {
       if (
         !(error instanceof SubmissionRejected) &&
+        !(error instanceof QuotaLookupError) &&
         !(
           error instanceof Error &&
           ['Agent unavailable', 'History is incomplete'].includes(error.message)
@@ -553,10 +559,24 @@ export class LocalBridge implements Bridge, LaunchBridge {
     }
     return resolved;
   }
-  async usage(id: string): Promise<QuotaReport[]> {
-    const { reports } = await this.withReader((client) =>
-      client.listUsageReports({ agentId: id, forceRefresh: true }),
-    );
+  async usage(id: string, closedReportId?: string): Promise<QuotaReport[]> {
+    const { reports } = await this.withReader(async (client) => {
+      try {
+        return await client.listUsageReports({ agentId: id, forceRefresh: true });
+      } catch (error) {
+        // Paseo can read a stored conversation after unloading its usage session.
+        // Only the exact report previously bound to this job can stand in for it.
+        if (!(error instanceof Error) || error.message !== `Unknown agent: ${id}`) throw error;
+        if (!closedReportId?.trim()) throw new QuotaLookupError('quota-session-unloaded');
+        const result = await client.listUsageReports({
+          reportIds: [closedReportId],
+          forceRefresh: true,
+        });
+        if (result.reports.length !== 1 || result.reports[0].id !== closedReportId)
+          throw new QuotaLookupError('quota-report-missing');
+        return result;
+      }
+    });
     this.usageSink?.(reports, id);
     return reports.map((entry) => ({
       id: entry.id,

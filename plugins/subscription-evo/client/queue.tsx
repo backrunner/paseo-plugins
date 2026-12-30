@@ -205,6 +205,9 @@ function stateColor(theme: Theme, state: string) {
     state === 'receipt-found-review' ||
     state === 'quota-unknown' ||
     state === 'quota-check-failed' ||
+    state === 'quota-network' ||
+    state === 'quota-session-unloaded' ||
+    state === 'quota-report-missing' ||
     state === 'quota-windows-missing' ||
     state === 'quota-exhausted' ||
     state === 'quota-awaiting-exhaustion' ||
@@ -361,6 +364,10 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
   const status = !['time', 'queued'].includes(state)
     ? c(...(reasons[state] ?? [state, state]))
     : '';
+  const retrySeconds =
+    job.quotaRetryAt !== undefined && state.startsWith('quota-')
+      ? Math.ceil((job.quotaRetryAt - now) / 1000)
+      : null;
   const delay = job.trigger.kind === 'quota' ? job.trigger.delay : null;
   const minutes = delay
     ? delay.min === delay.max
@@ -427,7 +434,16 @@ function QueueItem({ job, index, ...props }: QueueProps & { job: Job; index: num
               backgroundColor: tone,
             }}
           />
-          <Text style={{ color: tone, fontSize: 12, lineHeight: 18, flex: 1 }}>{status}</Text>
+          <Text style={{ color: tone, fontSize: 12, lineHeight: 18, flex: 1 }}>
+            {retrySeconds === null
+              ? status
+              : retrySeconds > 0
+                ? c(
+                    `${status} · 约 ${retrySeconds} 秒后再查`,
+                    `${status} · Next check in ~${retrySeconds}s`,
+                  )
+                : c(`${status} · 等待下一次查询`, `${status} · Next check pending`)}
+          </Text>
         </View>
       ) : null}
       <View

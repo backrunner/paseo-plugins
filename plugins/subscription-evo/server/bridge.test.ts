@@ -16,6 +16,7 @@ import {
   inspectLocal,
   LocalBridge,
   PreconditionChanged,
+  QuotaLookupError,
   SendNotStarted,
   type Agent,
 } from './bridge';
@@ -637,6 +638,48 @@ test('quota requests select each target session rather than another session or a
     { agentId: 'codex-session', forceRefresh: true },
     { agentId: 'claude-session', forceRefresh: true },
   ]);
+  await bridge.close();
+});
+
+test('unloaded sessions can refresh only their single bound report without dropping the reader', async (t) => {
+  const home = await temporaryHome(t);
+  const mock = clientFactory();
+  const original = mock.usageReports.get('a')![0];
+  let reports = [original];
+  let failure = 'Unknown agent: a';
+  let refreshes = 0;
+  const bridge = new LocalBridge(home, 'simulation', (...args) => {
+    const client = mock.factory(...args);
+    client.listUsageReports = async (options) => {
+      if (options?.agentId) {
+        assert.deepEqual(options, { agentId: 'a', forceRefresh: true });
+        throw new Error(failure);
+      }
+      assert.deepEqual(options, { reportIds: [original.id], forceRefresh: true });
+      refreshes++;
+      return { requestId: 'r', reports };
+    };
+    return client;
+  });
+  const seen: string[] = [];
+  bridge.setUsageSink((entries) => seen.push(...entries.map((entry) => entry.id)));
+  await assert.rejects(bridge.usage('a'), { reason: 'quota-session-unloaded' });
+  assert.equal(refreshes, 0);
+  assert.equal((await bridge.usage('a', original.id))[0].windows[0].remaining, 25);
+  const other = { ...original, id: 'different-account' };
+  for (reports of [[], [other], [original, other]]) {
+    await assert.rejects(
+      bridge.usage('a', original.id),
+      (error) => error instanceof QuotaLookupError && error.reason === 'quota-report-missing',
+    );
+  }
+  assert.deepEqual(seen, [original.id]);
+  assert.equal(mock.clients.length, 1);
+  assert.equal(mock.closes(), 0);
+  for (failure of ['Unknown agent: another', '401 unauthorized', 'request timeout']) {
+    await assert.rejects(bridge.usage('a', original.id), { message: failure });
+  }
+  assert.equal(refreshes, 4);
   await bridge.close();
 });
 
