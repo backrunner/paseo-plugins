@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 const workspaceContext = z.object({
   workspaceId: z.string().max(200).optional(),
+  projectId: z.string().max(1000).optional(),
   cwd: z.string().max(1000).optional(),
   excludeAgentId: z.string().max(200).optional(),
 });
@@ -11,11 +12,38 @@ export type WorkspaceContext = z.infer<typeof workspaceContext>;
 const workspaceMatch = z.enum(['workspace', 'directory', 'other']);
 export type WorkspaceMatch = z.infer<typeof workspaceMatch>;
 
+const scope = z.enum(['all', 'project', 'workspace']);
+const projectKey = z.string().min(1).max(4096);
+const filters = workspaceContext.extend({
+  scope,
+  // Without a selection, "project" follows the composer (including worktrees).
+  selectedProject: projectKey.optional(),
+  includeArchived: z.boolean(),
+});
+
+const projectOption = z.object({
+  key: projectKey,
+  name: z.string(),
+  directory: z.string(),
+  count: z.number().int().positive(),
+});
+export type ProjectOption = z.infer<typeof projectOption>;
+
+export const listProjects = defineRpc({
+  name: 'sessions.projects',
+  input: z.object({
+    excludeAgentId: workspaceContext.shape.excludeAgentId,
+    includeArchived: z.boolean(),
+  }),
+  output: z.object({ projects: z.array(projectOption) }),
+});
+
 export const attachmentDetailsSchema = z.object({
   cwd: z.string(),
   timestamp: z.string(),
   archived: z.boolean(),
   workspaceName: z.string().nullable().optional(),
+  projectName: z.string().optional(),
   workspaceMatch: workspaceMatch.optional(),
   provider: z.string().optional(),
   model: z.string().nullable().optional(),
@@ -43,6 +71,9 @@ export const sessionSummarySchema = z.object({
   agentId: z.string(),
   identifier: z.string(),
   title: z.string(),
+  agentTitle: z.string().optional(),
+  projectName: z.string().optional(),
+  projectKey: projectKey.optional(),
   cwd: z.string(),
   workspaceId: z.string().nullable(),
   workspaceName: z.string().nullable(),
@@ -79,9 +110,10 @@ export const searchSessions = defineRpc({
 
 export const listSessions = defineRpc({
   name: 'sessions.list',
-  input: workspaceContext.extend({
+  input: filters.extend({
     query: z.string().max(300).default(''),
-    scope: z.enum(['all', 'workspace']).default('all'),
+    scope: scope.default('all'),
+    titlesOnly: z.boolean().optional(),
     includeArchived: z.boolean().default(true),
     limit: z.number().int().min(1).max(60).default(30),
     offset: z.number().int().min(0).max(1999).optional(),
@@ -98,10 +130,8 @@ export const messageSearch =
   typeof defineSubscription === 'function'
     ? defineSubscription({
         name: 'sessions.messages',
-        input: workspaceContext.extend({
+        input: filters.extend({
           query: z.string().trim().min(1).max(300),
-          scope: z.enum(['all', 'workspace']),
-          includeArchived: z.boolean(),
           deep: z.boolean(),
         }),
         event: z.object({

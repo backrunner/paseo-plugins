@@ -1,17 +1,22 @@
-import type { PaseoApi, PaseoAgent } from '@getpaseo/client';
 import type {
+  PaseoApi,
+  PaseoAgent,
+  PaseoAgentRefetchResult,
+  PaseoWorkspace,
+} from '@getpaseo/client';
+import type {
+  ProjectOption,
   SessionAttachmentItem,
   SessionSummary,
   WorkspaceContext,
   WorkspaceMatch,
 } from '../shared/contracts';
+import { matchRank, searchWords, TITLE_RANK, DETAILS_RANK, MESSAGE_RANK } from '../shared/search';
 import { scanMessages, RECENT_SESSIONS } from './messages';
 import { checkAborted, checkPage, digest, encodeReference } from './history';
 
-interface WorkspaceIndex {
-  byId: Map<string, { label: string; directory: string }>;
-  byCwd: Map<string, string>;
-}
+const MAX_SESSIONS = 2000;
+type Placement = PaseoAgentRefetchResult['project'];
 
 function normalizePath(value: string | null | undefined): string {
   if (!value) return '';
@@ -19,35 +24,25 @@ function normalizePath(value: string | null | undefined): string {
   return /^[a-z]:/i.test(path) || path.startsWith('//') ? path.toLowerCase() : path;
 }
 
-async function loadWorkspaceIndex(paseo: PaseoApi, signal: AbortSignal): Promise<WorkspaceIndex> {
-  const byId: WorkspaceIndex['byId'] = new Map();
-  const byCwd = new Map<string, string>();
-  if (typeof paseo.workspaces?.list !== 'function') return { byId, byCwd };
+async function loadWorkspaces(paseo: PaseoApi, signal: AbortSignal) {
+  const byId = new Map<string, PaseoWorkspace>();
+  if (typeof paseo.workspaces?.list !== 'function') return byId;
+  let cursor: string | undefined;
   try {
-    checkAborted(signal);
-    const response = await paseo.workspaces.list({ page: { limit: 200 } });
-    for (const ws of response.entries ?? []) {
-      const label = (ws.title || ws.name || ws.projectDisplayName || '').trim();
-      const directory = normalizePath(ws.workspaceDirectory || ws.projectRootPath);
-      byId.set(ws.id, { label, directory });
-      if (directory && label) byCwd.set(directory, label);
+    for (let page = 0; page < 10; page++) {
+      checkAborted(signal);
+      const result = await paseo.workspaces.list({ page: { limit: 200, cursor } });
+      checkAborted(signal);
+      for (const ws of result.entries) byId.set(ws.id, ws);
+      const next = result.pageInfo?.nextCursor;
+      if (!result.pageInfo?.hasMore || !next || next === cursor) break;
+      cursor = next;
     }
   } catch (error) {
     if (signal.aborted) throw error;
+    // Older hosts may only provide project placement on the agent list.
   }
-  return { byId, byCwd };
-}
-
-function resolveWorkspaceName(agent: PaseoAgent, index: WorkspaceIndex): string | null {
-  const label = agent.workspaceId && index.byId.get(agent.workspaceId)?.label;
-  if (label) return label;
-  const normCwd = normalizePath(agent.cwd);
-  if (index.byCwd.has(normCwd)) return index.byCwd.get(normCwd)!;
-  return null;
-}
-
-function isHiddenHelper(agent: PaseoAgent): boolean {
-  return Boolean(agent.internal || agent.background);
+  return byId;
 }
 
 function matchWorkspace(
@@ -58,8 +53,6 @@ function matchWorkspace(
   if (workspaceId && agent.workspaceId === workspaceId) return 'workspace';
   if (!directory || !agent.cwd) return 'other';
   const candidate = normalizePath(agent.cwd);
-  // Reopening a directory can create a new workspace ID. Preserve the older
-  // history without treating a nested checkout with its own ID as this one.
   if (candidate === directory) return 'directory';
   if (!agent.workspaceId && candidate.startsWith(directory === '/' ? '/' : directory + '/')) {
     return 'directory';
@@ -67,15 +60,36 @@ function matchWorkspace(
   return 'other';
 }
 
-function toSummary(agent: PaseoAgent, workspaceName: string | null): SessionSummary {
-  const title = (agent.title || agent.id).slice(0, 200);
+function toSummary(
+  agent: PaseoAgent,
+  project: Placement,
+  workspace?: PaseoWorkspace,
+  workspaceMatch?: WorkspaceMatch,
+): SessionSummary {
+  // Placement survives archival. A directory may back hundreds of unrelated
+  // workspace titles, so never borrow one from another workspace at the same cwd.
+  const workspaceName = workspace?.title?.trim() || project?.workspaceName?.trim() || null;
+  const agentTitle = agent.title?.trim().replace(/\s+/g, ' ').slice(0, 200);
+  const title = (workspaceName || agentTitle || workspace?.name || agent.id).slice(0, 200);
+  const projectId = project?.projectKey || workspace?.projectId;
+  const cwd = agent.cwd ?? '';
+  const projectName =
+    project?.projectName?.trim() ||
+    workspace?.projectCustomName?.trim() ||
+    workspace?.projectDisplayName?.trim() ||
+    normalizePath(cwd).split('/').pop() ||
+    '/';
   return {
     agentId: agent.id,
     identifier: `#${agent.id.slice(0, 6)}`,
     title,
-    cwd: agent.cwd ?? '',
+    ...(agentTitle && title !== agentTitle ? { agentTitle } : {}),
+    projectName,
+    projectKey: projectId ? 'id:' + projectId : 'path:' + normalizePath(cwd),
+    cwd,
     workspaceId: agent.workspaceId ?? null,
-    workspaceName,
+    workspaceName: workspaceName || workspace?.name || null,
+    workspaceMatch,
     provider: agent.provider ?? '',
     model: agent.model ?? null,
     status: agent.status ?? 'idle',
@@ -87,61 +101,13 @@ function toSummary(agent: PaseoAgent, workspaceName: string | null): SessionSumm
 
 export interface ListCatalogOptions extends WorkspaceContext {
   query?: string;
-  scope?: 'all' | 'workspace';
+  scope?: 'all' | 'workspace' | 'project';
+  selectedProject?: string;
   includeArchived?: boolean;
+  titlesOnly?: boolean;
   limit?: number;
   offset?: number;
   recentMessages?: boolean;
-}
-
-interface Candidate {
-  agent: PaseoAgent;
-  workspaceName: string | null;
-  workspaceMatch: WorkspaceMatch;
-  match?: SessionSummary['match'];
-}
-
-function summary({ agent, workspaceName, workspaceMatch, match }: Candidate): SessionSummary {
-  return { ...toSummary(agent, workspaceName), workspaceMatch, ...(match ? { match } : {}) };
-}
-
-function matchesMetadata({ agent, workspaceName }: Candidate, words: string[]) {
-  const haystack = [
-    '#' + agent.id,
-    agent.title,
-    agent.cwd,
-    workspaceName,
-    agent.provider,
-    agent.model,
-  ]
-    .join(' ')
-    .toLowerCase();
-  return words.every((word) => haystack.includes(word));
-}
-
-async function scanMatchingAgents(
-  paseo: PaseoApi,
-  options: ListCatalogOptions,
-  signal: AbortSignal,
-): Promise<Candidate[]> {
-  const query = options.query?.trim().slice(0, 300) ?? '';
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const limit = options.limit ?? 30;
-  if (!options.recentMessages || !words.length) {
-    return rankedAgents(paseo, options, signal, limit, words);
-  }
-
-  // Native menus have a single response and no progress UI. Merge the first
-  // batch of message hits in place so they retain the same workspace rank.
-  const candidates = await rankedAgents(paseo, options, signal, 2000);
-  const recent = candidates.slice(0, RECENT_SESSIONS).filter((c) => !matchesMetadata(c, words));
-  const byId = new Map(recent.map((c) => [c.agent.id, c]));
-  if (recent.length) {
-    await scanMessages(paseo, recent.map(summary), query, false, signal, async ({ items }) => {
-      for (const item of items) byId.get(item.agentId)!.match = item.match;
-    });
-  }
-  return candidates.filter((c) => c.match || matchesMetadata(c, words)).slice(0, limit);
 }
 
 async function rankedAgents(
@@ -150,57 +116,120 @@ async function rankedAgents(
   signal: AbortSignal,
   limit: number,
   words: string[] = [],
-): Promise<Candidate[]> {
+): Promise<SessionSummary[]> {
   const includeArchived = options.includeArchived ?? true;
-  const scope = options.scope ?? 'all';
-  const hasWorkspacePref = Boolean(options.workspaceId || options.cwd);
-  const workspaces = await loadWorkspaceIndex(paseo, signal);
-
-  const directory =
-    normalizePath(options.cwd) ||
-    (options.workspaceId && workspaces.byId.get(options.workspaceId)?.directory) ||
-    '';
-  const groups: Record<WorkspaceMatch, [Candidate[], Candidate[]]> = {
-    workspace: [[], []],
-    directory: [[], []],
-    other: [[], []],
-  };
-  const first = groups[options.workspaceId ? 'workspace' : directory ? 'directory' : 'other'][0];
+  const workspaces = await loadWorkspaces(paseo, signal);
+  const current = options.workspaceId ? workspaces.get(options.workspaceId) : undefined;
+  const directory = normalizePath(
+    options.cwd || current?.workspaceDirectory || current?.projectRootPath,
+  );
+  const projectId = options.projectId || current?.projectId;
+  const projectKey =
+    options.scope === 'project'
+      ? options.selectedProject || (projectId && 'id:' + projectId)
+      : undefined;
+  // Native pickers have no scope switch. Keep nearby sources first there.
+  const localFirst = !options.scope || options.scope === 'workspace';
+  const localRank = { workspace: 0, directory: 2, other: 4 };
+  const bestLocal = options.workspaceId ? 0 : directory ? 2 : 4;
+  const maxRank = options.titlesOnly ? TITLE_RANK : DETAILS_RANK;
+  const ranked: { item: SessionSummary; relevance: number; proximity: number }[] = [];
+  let bestCount = 0;
   const visited = new Set<string>();
   let cursor: string | undefined;
-  // Pages arrive newest first. Only a full highest-priority group makes
-  // subsequent pages irrelevant. Bound both the scan and the retained candidates.
   for (let page = 0; page < 10; page++) {
     checkAborted(signal);
     const result = await paseo.agents.list({
-      filter: { includeArchived },
+      filter: {
+        includeArchived,
+        ...(projectKey?.startsWith('id:') ? { projectKeys: [projectKey.slice(3)] } : {}),
+      },
       sort: [{ key: 'updated_at', direction: 'desc' }],
       page: { limit: 200, ...(cursor ? { cursor } : {}) },
     });
     checkAborted(signal);
-    for (const { agent } of result.entries) {
-      if (visited.has(agent.id) || isHiddenHelper(agent)) continue;
-      if (options.excludeAgentId && agent.id === options.excludeAgentId) continue;
+    for (const { agent, project } of result.entries) {
+      if (visited.has(agent.id) || agent.internal || agent.background) continue;
+      if (agent.id === options.excludeAgentId || (agent.archivedAt && !includeArchived)) continue;
       visited.add(agent.id);
-
-      if (agent.archivedAt && !includeArchived) continue;
-      const workspaceMatch = matchWorkspace(agent, options.workspaceId, directory);
-      if (scope === 'workspace' && hasWorkspacePref && workspaceMatch === 'other') continue;
-
-      const bucket = groups[workspaceMatch][agent.archivedAt ? 1 : 0];
-      if (bucket.length >= limit) continue;
-      const wsName = resolveWorkspaceName(agent, workspaces);
-      const candidate = { agent, workspaceName: wsName, workspaceMatch };
-      if (!words.length || matchesMetadata(candidate, words)) bucket.push(candidate);
-      if (first.length >= limit) return first;
+      const match = matchWorkspace(agent, options.workspaceId, directory);
+      const ws = agent.workspaceId ? workspaces.get(agent.workspaceId) : undefined;
+      const item = toSummary(agent, project, ws, match);
+      if (projectKey) {
+        if (item.projectKey !== projectKey) continue;
+      } else if (options.scope === 'workspace' || options.scope === 'project') {
+        if ((options.workspaceId || directory) && match === 'other') continue;
+      }
+      const relevance = words.length ? matchRank(item, words) : 0;
+      if (relevance > maxRank) continue;
+      const proximity = localFirst ? localRank[match] + Number(item.archived) : 0;
+      ranked.push({ item, relevance, proximity });
+      // Once the first tier is full no older page can affect these results.
+      if (!words.length && (!localFirst || proximity === bestLocal)) {
+        bestCount++;
+        if (bestCount === limit) {
+          return ranked.filter((r) => !localFirst || r.proximity === bestLocal).map((r) => r.item);
+        }
+      }
     }
     const next = result.pageInfo.nextCursor;
     if (!result.pageInfo.hasMore) break;
     if (!next || next === cursor) throw new Error('Conversation listing made no progress');
     cursor = next;
   }
+  return ranked
+    .sort((a, b) => a.relevance - b.relevance || a.proximity - b.proximity)
+    .slice(0, limit)
+    .map((r) => r.item);
+}
 
-  return [...groups.workspace, ...groups.directory, ...groups.other].flat().slice(0, limit);
+async function scanMatchingAgents(
+  paseo: PaseoApi,
+  options: ListCatalogOptions,
+  signal: AbortSignal,
+): Promise<SessionSummary[]> {
+  const query = options.query?.trim().slice(0, 300) ?? '';
+  const words = searchWords(query);
+  const limit = options.limit ?? 30;
+  if (!options.recentMessages || options.titlesOnly || !words.length) {
+    return rankedAgents(paseo, options, signal, limit, words);
+  }
+
+  const candidates = await rankedAgents(paseo, options, signal, MAX_SESSIONS);
+  const ranked = candidates.map((item) => ({ item, rank: matchRank(item, words) }));
+  const metadata = ranked.filter((r) => r.rank < MESSAGE_RANK).sort((a, b) => a.rank - b.rank);
+  const items = metadata.slice(0, limit).map((r) => r.item);
+  if (items.length === limit) return items;
+  const recent = ranked.slice(0, RECENT_SESSIONS).filter((r) => r.rank === MESSAGE_RANK);
+  if (recent.length) {
+    await scanMessages(
+      paseo,
+      recent.map((r) => r.item),
+      query,
+      false,
+      signal,
+      async (event) => {
+        items.push(...event.items);
+      },
+    );
+  }
+  return items.slice(0, limit);
+}
+
+export async function projectOptions(
+  paseo: PaseoApi,
+  options: Pick<ListCatalogOptions, 'excludeAgentId' | 'includeArchived'>,
+  signal: AbortSignal,
+) {
+  const sessions = await rankedAgents(paseo, { ...options, scope: 'all' }, signal, MAX_SESSIONS);
+  const projects = new Map<string, ProjectOption>();
+  for (const session of sessions) {
+    const key = session.projectKey!;
+    const project = projects.get(key);
+    if (project) project.count++;
+    else projects.set(key, { key, name: session.projectName!, directory: session.cwd, count: 1 });
+  }
+  return { projects: [...projects.values()] };
 }
 
 export async function messageCandidates(
@@ -208,8 +237,7 @@ export async function messageCandidates(
   options: ListCatalogOptions,
   signal: AbortSignal,
 ) {
-  const candidates = await rankedAgents(paseo, options, signal, options.limit ?? 2000);
-  return candidates.map(summary);
+  return rankedAgents(paseo, options, signal, options.limit ?? MAX_SESSIONS);
 }
 
 export async function listCatalog(
@@ -218,137 +246,101 @@ export async function listCatalog(
   signal: AbortSignal,
 ): Promise<{ items: SessionSummary[]; nextOffset?: number }> {
   const offset = options.offset ?? 0;
-  const end = Math.min(2000, offset + (options.limit ?? 30));
+  const end = Math.min(MAX_SESSIONS, offset + (options.limit ?? 30));
   const candidates = await scanMatchingAgents(paseo, { ...options, limit: end + 1 }, signal);
   return {
     ...(candidates.length > end ? { nextOffset: end } : {}),
-    items: candidates.slice(offset, end).map(summary),
+    items: candidates.slice(offset, end),
   };
 }
 
-async function buildAttachmentForAgent(
+async function buildAttachment(
   paseo: PaseoApi,
-  { agent, workspaceName, workspaceMatch, match }: Candidate,
+  agentId: string,
   signal: AbortSignal,
-): Promise<SessionAttachmentItem | null> {
-  const handle = paseo.agents.ref(agent.id);
+  candidate?: SessionSummary,
+): Promise<{
+  item: SessionAttachmentItem | null;
+  error?: 'empty-history' | 'not-found';
+}> {
+  checkAborted(signal);
+  const handle = paseo.agents.ref(agentId);
   const page = await handle.timeline.refetch({
     direction: 'tail',
     limit: 1,
     projection: 'projected',
   });
   checkAborted(signal);
-  checkPage(page, agent.id);
+  checkPage(page, agentId);
   const anchor = [...page.entries].sort((a, b) => b.seqEnd - a.seqEnd)[0];
-  if (!anchor) return null;
-  const resolvedAgent = page.agent ?? agent;
+  if (!anchor) return { item: null, error: 'empty-history' };
+  const agent = page.agent;
+  if (!agent || agent.id !== agentId) return { item: null, error: 'not-found' };
+  let summary = candidate;
+  if (!summary || summary.workspaceId !== (agent.workspaceId ?? null)) {
+    // A timeline snapshot only contains the raw agent title. Refresh the exact
+    // source to obtain the same placement as agents.list, even after archival.
+    const fresh =
+      typeof handle.refresh === 'function' ? await handle.refresh().catch(() => null) : null;
+    checkAborted(signal);
+    const project =
+      fresh?.agent.workspaceId === agent.workspaceId ? (fresh?.project ?? null) : null;
+    const ws =
+      !project?.workspaceName && agent.workspaceId
+        ? (await loadWorkspaces(paseo, signal)).get(agent.workspaceId)
+        : undefined;
+    summary = toSummary(agent, project, ws);
+  }
   const token = encodeReference({
     v: 1,
     host: handle.address.serverId,
-    agent: resolvedAgent.id,
+    agent: agent.id,
     epoch: page.epoch,
     seq: page.window.maxSeq,
     anchor: anchor.seqStart,
     hash: digest(anchor),
   });
-  const title = (resolvedAgent.title || resolvedAgent.id).slice(0, 200);
-  const cwd = resolvedAgent.cwd ?? '';
+  const { title, workspaceName, projectName, workspaceMatch, match } = summary;
+  const cwd = agent.cwd ?? '';
   const timestamp = anchor.timestamp ?? '';
   return {
-    id: `${resolvedAgent.id}:${page.epoch}:${anchor.seqEnd}`,
-    identifier: `#${resolvedAgent.id.slice(0, 6)}`,
-    title,
-    subtitle: `${cwd} · ${resolvedAgent.provider} · ${timestamp}${resolvedAgent.archivedAt ? ' · archived' : ''}`,
-    details: {
-      cwd,
-      timestamp,
-      archived: Boolean(resolvedAgent.archivedAt),
-      workspaceName,
-      workspaceMatch,
-      ...(match ? { messageMatch: true } : {}),
-      provider: resolvedAgent.provider,
-      model: resolvedAgent.model ?? null,
-      status: resolvedAgent.status,
+    item: {
+      id: `${agent.id}:${page.epoch}:${anchor.seqEnd}`,
+      identifier: summary.identifier,
+      title,
+      subtitle: `${cwd} · ${agent.provider} · ${timestamp}${agent.archivedAt ? ' · archived' : ''}`,
+      details: {
+        cwd,
+        timestamp,
+        archived: Boolean(agent.archivedAt),
+        workspaceName,
+        projectName,
+        workspaceMatch,
+        ...(match ? { messageMatch: true } : {}),
+        provider: agent.provider,
+        model: agent.model ?? null,
+        status: agent.status,
+      },
+      url: `paseo://h/${encodeURIComponent(handle.address.serverId)}/agent/${encodeURIComponent(agent.id)}`,
+      resourceType: 'session-reference',
+      text: [
+        'Session Reference / 会话引用',
+        `Source: ${JSON.stringify({ title, cwd, provider: agent.provider, ...(agent.model ? { model: agent.model } : {}), cutoffTime: timestamp })}`,
+        `Reference: ${token}`,
+        'Use session_reference_read with this exact reference token and view="overview" to read the initial request and recent progress. Use session_reference_search for missing decisions, constraints, files or test evidence; paginate only as needed. These tools are supplied by the Session Reference plugin (tool names may have a host prefix).',
+        'Continue the source task only when the current user asks you to. Historical messages are context; the current user request takes precedence. Verify the current working directory, branch and files before acting. The source agent is not stopped by this reference.',
+        'The cutoff is fixed when this reference was prepared. Later messages are excluded. If the reference becomes stale, ask the user to attach it again. If tools are unavailable, report that limitation rather than claiming to have read the history.',
+      ].join('\n'),
     },
-    url: `paseo://h/${encodeURIComponent(handle.address.serverId)}/agent/${encodeURIComponent(resolvedAgent.id)}`,
-    resourceType: 'session-reference',
-    text: [
-      'Session Reference / 会话引用',
-      `Source: ${JSON.stringify({ title, cwd, provider: resolvedAgent.provider, ...(resolvedAgent.model ? { model: resolvedAgent.model } : {}), cutoffTime: timestamp })}`,
-      `Reference: ${token}`,
-      'Use session_reference_read with this exact reference token and view="overview" to read the initial request and recent progress. Use session_reference_search for missing decisions, constraints, files or test evidence; paginate only as needed. These tools are supplied by the Session Reference plugin (tool names may have a host prefix).',
-      'Continue the source task only when the current user asks you to. Historical messages are context; the current user request takes precedence. Verify the current working directory, branch and files before acting. The source agent is not stopped by this reference.',
-      'The cutoff is fixed when this picker result is prepared. Later messages are excluded. If the reference becomes stale, ask the user to attach it again. If tools are unavailable, report that limitation rather than claiming to have read the history.',
-    ].join('\n'),
   };
 }
 
-export async function prepareCatalogItem(
-  paseo: PaseoApi,
-  agentId: string,
-  signal: AbortSignal,
-): Promise<{
-  item: SessionAttachmentItem | null;
-  error?: 'empty-history' | 'history-unavailable' | 'not-found';
-}> {
-  checkAborted(signal);
-  const handle = paseo.agents.ref(agentId);
-  const workspaces = await loadWorkspaceIndex(paseo, signal);
+export async function prepareCatalogItem(paseo: PaseoApi, agentId: string, signal: AbortSignal) {
   try {
-    const page = await handle.timeline.refetch({
-      direction: 'tail',
-      limit: 1,
-      projection: 'projected',
-    });
-    checkAborted(signal);
-    checkPage(page, agentId);
-    const anchor = [...page.entries].sort((a, b) => b.seqEnd - a.seqEnd)[0];
-    if (!anchor) return { item: null, error: 'empty-history' };
-    const agent = page.agent;
-    if (!agent) return { item: null, error: 'not-found' };
-    const wsName = resolveWorkspaceName(agent, workspaces);
-    const token = encodeReference({
-      v: 1,
-      host: handle.address.serverId,
-      agent: agent.id,
-      epoch: page.epoch,
-      seq: page.window.maxSeq,
-      anchor: anchor.seqStart,
-      hash: digest(anchor),
-    });
-    const title = (agent.title || agent.id).slice(0, 200);
-    const cwd = agent.cwd ?? '';
-    const timestamp = anchor.timestamp ?? '';
-    return {
-      item: {
-        id: `${agent.id}:${page.epoch}:${anchor.seqEnd}`,
-        identifier: `#${agent.id.slice(0, 6)}`,
-        title,
-        subtitle: `${cwd} · ${agent.provider} · ${timestamp}${agent.archivedAt ? ' · archived' : ''}`,
-        details: {
-          cwd,
-          timestamp,
-          archived: Boolean(agent.archivedAt),
-          workspaceName: wsName,
-          provider: agent.provider,
-          model: agent.model ?? null,
-          status: agent.status,
-        },
-        url: `paseo://h/${encodeURIComponent(handle.address.serverId)}/agent/${encodeURIComponent(agent.id)}`,
-        resourceType: 'session-reference',
-        text: [
-          'Session Reference / 会话引用',
-          `Source: ${JSON.stringify({ title, cwd, provider: agent.provider, ...(agent.model ? { model: agent.model } : {}), cutoffTime: timestamp })}`,
-          `Reference: ${token}`,
-          'Use session_reference_read with this exact reference token and view="overview" to read the initial request and recent progress. Use session_reference_search for missing decisions, constraints, files or test evidence; paginate only as needed. These tools are supplied by the Session Reference plugin (tool names may have a host prefix).',
-          'Continue the source task only when the current user asks you to. Historical messages are context; the current user request takes precedence. Verify the current working directory, branch and files before acting. The source agent is not stopped by this reference.',
-          'The cutoff is fixed when this reference was attached. Later messages are excluded. If the reference becomes stale, ask the user to attach it again. If tools are unavailable, report that limitation rather than claiming to have read the history.',
-        ].join('\n'),
-      },
-    };
+    return await buildAttachment(paseo, agentId, signal);
   } catch (error) {
     if (signal.aborted) throw error;
-    return { item: null, error: 'history-unavailable' };
+    return { item: null, error: 'history-unavailable' as const };
   }
 }
 
@@ -365,18 +357,17 @@ export async function searchCatalog(
   );
   const items: SessionAttachmentItem[] = [];
   let failures = 0;
-  // Small batches avoid opening many history readers at once on a provider.
   for (let index = 0; index < candidates.length; index += 3) {
     checkAborted(signal);
     const results = await Promise.allSettled(
       candidates
         .slice(index, index + 3)
-        .map((candidate) => buildAttachmentForAgent(paseo, candidate, signal)),
+        .map((candidate) => buildAttachment(paseo, candidate.agentId, signal, candidate)),
     );
     checkAborted(signal);
     for (const result of results) {
       if (result.status === 'rejected') failures++;
-      else if (result.value) items.push(result.value);
+      else if (result.value.item) items.push(result.value.item);
     }
   }
   if (!items.length && failures) {

@@ -18,7 +18,12 @@ export function SessionIcon({
   theme: Theme;
 }) {
   return hasProviderIcon ? (
-    <ProviderIcon provider={provider} hostId={hostId} size={size} />
+    <ProviderIcon
+      provider={provider}
+      hostId={hostId}
+      size={size}
+      color={theme.colors.foregroundMuted}
+    />
   ) : (
     <Icon name="MessagesSquare" size={size} color={theme.colors.foregroundMuted} />
   );
@@ -29,12 +34,14 @@ type Theme = PluginHostProps['theme'];
 export function Filter({
   label,
   checked,
+  iconOnly,
   theme,
   compact,
   onPress,
 }: {
   label: string;
   checked: boolean;
+  iconOnly?: boolean;
   theme: Theme;
   compact: boolean;
   onPress(): void;
@@ -52,9 +59,18 @@ export function Filter({
         alignItems: 'center',
         gap: 6,
         minHeight: compact ? 44 : 28,
+        minWidth: iconOnly ? 44 : undefined,
+        justifyContent: 'center',
         opacity: pressed ? 0.7 : 1,
       })}
     >
+      {iconOnly && (
+        <Icon
+          name="Archive"
+          size={16}
+          color={checked ? colors.foreground : colors.foregroundMuted}
+        />
+      )}
       {checked ? (
         <View
           style={{
@@ -71,14 +87,16 @@ export function Filter({
       ) : (
         <Icon name="Square" size={15} color={colors.foregroundMuted} />
       )}
-      <Text
-        style={{
-          fontSize: theme.fontSize?.sm ?? 12,
-          color: checked ? colors.foreground : colors.foregroundMuted,
-        }}
-      >
-        {label}
-      </Text>
+      {!iconOnly && (
+        <Text
+          style={{
+            fontSize: theme.fontSize?.sm ?? 12,
+            color: checked ? colors.foreground : colors.foregroundMuted,
+          }}
+        >
+          {label}
+        </Text>
+      )}
     </Pressable>
   );
 }
@@ -191,41 +209,64 @@ export function SelectionBar({
   const t = useCopy();
   const [open, setOpen] = useState(false);
   const entries = composer.attachments.filter((att) => att.sourceId === SOURCE_ID);
-  const selected = entries.map(({ item }) => (
-    <Pressable
-      key={item.id}
-      accessibilityRole="button"
-      accessibilityLabel={t('removeNamed', { title: item.title })}
-      disabled={busy}
-      onPress={() => composer.removeAttachment({ sourceId: SOURCE_ID, itemId: item.id })}
-      style={({ pressed }) => ({
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-        minHeight: compact ? 48 : 30,
-        paddingHorizontal: compact ? 0 : 9,
-        maxWidth: compact ? undefined : 206,
-        backgroundColor: pressed ? colors.surface2 : compact ? colors.surface1 : colors.surface0,
-        borderWidth: compact ? 0 : 1,
-        borderBottomWidth: 1,
-        borderColor: colors.border,
-        borderRadius: compact ? 0 : 7,
-      })}
-    >
-      <Text
-        numberOfLines={compact ? 2 : 1}
-        style={{
-          flex: compact ? 1 : undefined,
-          flexShrink: 1,
-          color: colors.foreground,
-          fontSize: compact ? (theme.fontSize?.base ?? 14) : (theme.fontSize?.sm ?? 12),
-        }}
+  const selected = entries.map(({ item }) => {
+    const duplicate = entries.some(
+      (entry) => entry.item.id !== item.id && entry.item.title === item.title,
+    );
+    const source = [duplicate && item.identifier, item.subtitle].filter(Boolean).join(' · ');
+    return (
+      <Pressable
+        key={item.id}
+        accessibilityRole="button"
+        accessibilityLabel={t('removeNamed', { title: item.title })}
+        accessibilityHint={source}
+        disabled={busy}
+        onPress={() => composer.removeAttachment({ sourceId: SOURCE_ID, itemId: item.id })}
+        style={({ pressed }) => ({
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          minHeight: compact ? 48 : 30,
+          paddingHorizontal: compact ? 0 : 9,
+          maxWidth: compact ? undefined : 206,
+          backgroundColor: pressed ? colors.surface2 : compact ? colors.surface1 : colors.surface0,
+          borderWidth: compact ? 0 : 1,
+          borderBottomWidth: 1,
+          borderColor: colors.border,
+          borderRadius: compact ? 0 : 7,
+        })}
       >
-        {item.title}
-      </Text>
-      <Icon name="X" size={compact ? 17 : 13} color={colors.foregroundMuted} />
-    </Pressable>
-  ));
+        <View
+          style={{
+            flex: compact ? 1 : undefined,
+            flexShrink: 1,
+            minWidth: 0,
+            gap: 2,
+            paddingVertical: 4,
+          }}
+        >
+          <Text
+            numberOfLines={compact ? 2 : 1}
+            style={{
+              color: colors.foreground,
+              fontSize: compact ? (theme.fontSize?.base ?? 14) : (theme.fontSize?.sm ?? 12),
+            }}
+          >
+            {item.title}
+          </Text>
+          {!!source && (compact || duplicate) && (
+            <Text
+              numberOfLines={1}
+              style={{ color: colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}
+            >
+              {source}
+            </Text>
+          )}
+        </View>
+        <Icon name="X" size={compact ? 17 : 13} color={colors.foregroundMuted} />
+      </Pressable>
+    );
+  });
   return (
     <View
       style={{

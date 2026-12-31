@@ -18,18 +18,18 @@ import { workspaceFromRoute } from './web';
 // gives the toolbar only a composer handle. Match handles at search time so
 // split panes never inherit the last tab that happened to render.
 export function createWorkspaceLookup(client: PluginClientContext) {
-  const visible = new Set<{ workspaceId: string; agentId: string; cwd?: string }>();
+  const visible = new Set<WorkspaceContext & { agentId: string }>();
   let hostId = '';
-  let projectDirectory: string | undefined;
+  let newProject: WorkspaceContext | undefined;
 
   function SelectedProject({ project }: { project: ProjectRef }) {
     const root = useProject(project, (value) => value.rootPath);
     useEffect(() => {
-      projectDirectory = root ?? undefined;
+      newProject = { projectId: project.id, cwd: root ?? undefined };
       return () => {
-        projectDirectory = undefined;
+        newProject = undefined;
       };
-    }, [root]);
+    }, [project.id, root]);
     return null;
   }
 
@@ -52,14 +52,20 @@ export function createWorkspaceLookup(client: PluginClientContext) {
 
   function VisibleAgent({ workspaceId, agentId, host }: PluginComposerPillItemProps) {
     const cwd = useWorkspace(workspaceId, (workspace) => workspace.directory);
+    const projectId = useWorkspace(workspaceId, (workspace) => workspace.projectId);
     useEffect(() => {
       hostId = host.id;
-      const tab = { workspaceId, agentId, cwd: cwd || undefined };
+      const tab = {
+        workspaceId,
+        agentId,
+        cwd: cwd || undefined,
+        projectId: projectId || undefined,
+      };
       visible.add(tab);
       return () => {
         visible.delete(tab);
       };
-    }, [workspaceId, agentId, cwd, host.id]);
+    }, [workspaceId, agentId, cwd, projectId, host.id]);
     return null;
   }
 
@@ -90,13 +96,13 @@ export function createWorkspaceLookup(client: PluginClientContext) {
   }
 
   function lookup(composer?: PluginComposer, drafts?: readonly WorkspaceRef[]): WorkspaceContext {
-    if (composer?.context === 'new-workspace')
-      return projectDirectory ? { cwd: projectDirectory } : {};
     const target = composer ?? client.composers?.({ focused: true })[0];
+    if (target?.context === 'new-workspace') return newProject ?? {};
     if (target?.context === 'agent' && client.composers) {
       for (const tab of visible) {
         if (client.composers({ agentId: tab.agentId })[0] === target) {
-          return { workspaceId: tab.workspaceId, cwd: tab.cwd, excludeAgentId: tab.agentId };
+          const { agentId, ...context } = tab;
+          return { ...context, excludeAgentId: agentId };
         }
       }
     }
@@ -104,12 +110,26 @@ export function createWorkspaceLookup(client: PluginClientContext) {
     const workspaceId =
       workspaceFromRoute(hostId) ??
       (target?.context === 'draft' && drafts ? draftWorkspace(drafts) : undefined);
-    if (!workspaceId) return !target && projectDirectory ? { cwd: projectDirectory } : {};
+    // The composer is a snapshot. The toolbar may still hold the previous
+    // snapshot after focus changes, even though the same tab is on screen.
+    // Never guess between multiple panes.
+    if (target?.context === 'agent') {
+      const tabs = [...visible].filter((tab) => !workspaceId || tab.workspaceId === workspaceId);
+      if (tabs.length === 1) {
+        const { agentId, ...context } = tabs[0]!;
+        return { ...context, excludeAgentId: agentId };
+      }
+    }
+    if (!workspaceId) return !target && newProject ? newProject : {};
     if (target?.context === 'agent' && typeof client.workspaceLayout === 'function') {
       const layout = client.workspaceLayout(workspaceId).get();
       const tab = layout.tabs.find((tab) => tab.id === layout.focusedTabId);
       const id = tab?.params.agentId;
-      if (typeof id === 'string' && client.composers?.({ agentId: id })[0] === target) {
+      const singlePane = layout.panes?.length === 1 && tab?.panelId === 'paseo/agent';
+      if (
+        typeof id === 'string' &&
+        (singlePane || client.composers?.({ agentId: id })[0] === target)
+      ) {
         return { workspaceId, excludeAgentId: id };
       }
     }

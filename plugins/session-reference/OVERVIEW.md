@@ -2,7 +2,9 @@
 
 Attach a previous conversation to a new prompt and let the agent retrieve the parts it needs to continue. Choose a conversation from the composer toolbar picker, from the native attachment menu, or through the full browser via Command Center or `/ref`, then write what you want the agent to do and send normally.
 
-On supported clients, the toolbar and `/ref` share a list. Conversations in the current workspace come first, followed by earlier work in the same directory, then other workspaces. Each group lists unarchived conversations first, with the most recently updated first in each section. Use **This directory only** to narrow the list or turn off **Include archived**. In New workspace, the selected project's directory takes priority. When the workspace is unknown, the list searches the whole host.
+On supported clients, the toolbar and `/ref` show the current project's most recently updated conversations, including archived ones. Titles follow the Paseo sidebar when available. Switch to **All projects** or **Choose project** to find another project by name or path. The project picker also offers **This directory only**. In New workspace, the list follows the selected project. Without project or workspace context it opens across the host.
+
+Use `/ref keywords` to search all projects directly. Title matches come first, followed by conversation details and messages. Select **Titles only** to skip message search. Changing projects keeps your search and selected references.
 
 Select a title to preview up to three recent user prompts, the initial request and recent updates. On phones, go back to return to the same list position. Tap the reference count to review or remove selections. Wide screens show the preview beside the list. **Attach** or **+** captures the history cutoff. Choose **Done** to return to the composer.
 
@@ -10,7 +12,7 @@ Search covers conversation details, user prompts and assistant replies. The list
 
 The attachment contains a short reference instead of the full transcript. The agent can read an overview, page through older messages, search for text, and read long entries in chunks. The overview contains verbatim excerpts, including Paseo 0.19 provider-switch markers and attached-image notes; it is not an AI-generated handoff summary. This plugin does not call a model to generate summaries.
 
-The daemon and client require Paseo 0.16.x from 0.16.2, or Paseo 0.17.4 and later; composer controls, provider icons, and the browser screen activate automatically on hosts and apps that support them (Paseo 0.18/0.19+). The source must be on the composer's host and have readable history. Search covers titles, workspace names, directories, providers, models, and IDs across the 2,000 most recently updated visible conversations, excluding internal and background helper agents. Conversations without history are omitted or reported when selected.
+The daemon and client require Paseo 0.16.x from 0.16.2, or Paseo 0.17.4 and later. Composer controls, provider icons, and the browser screen activate automatically on hosts and apps that support them (Paseo 0.18/0.19+). The source must be on the composer's host and have readable history. Search covers sidebar and original titles, project names, directories, providers, models, and IDs. Each query considers up to 2,000 recent conversations. The project picker counts eligible conversations in that host-wide sample. Internal and background helper agents are excluded. Conversations without history are omitted or reported when selected.
 
 The reference records the source host, conversation, history epoch, and cutoff when attached or when the attachment-menu result is prepared. Later messages are excluded. A history reset, removed source, or changed cutoff entry requires attaching the source again. References survive plugin reloads as long as the underlying history remains valid; they are not independent transcript backups.
 

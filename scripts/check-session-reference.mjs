@@ -78,17 +78,28 @@ try {
     const token = item.text.match(/Reference: (\S+)/)?.[1];
     assert.ok(token);
     const ref = JSON.parse(Buffer.from(token, 'base64url').toString());
+    // Native quick search can also return message-only hits outside the metadata page.
+    if (!listed.items.some((summary) => summary.agentId === ref.agent)) continue;
     const handle = api.agents.ref(ref.agent);
-    await handle.refresh();
+    const snapshot = await handle.refresh();
     if (handle.status !== 'running' && handle.status !== 'initializing') {
-      selected = { token, ref, item };
+      selected = { token, ref, item, snapshot };
       break;
     }
   }
   assert.ok(selected, 'Use a query matching an idle source for repeatable checks');
   const sourceSummary = listed.items.find((item) => item.agentId === selected.ref.agent);
   assert.ok(sourceSummary);
+  const placement = selected.snapshot?.project;
+  if (placement?.workspaceName?.trim()) {
+    assert.ok(
+      sourceSummary.title === placement.workspaceName.trim().slice(0, 200),
+      'Expected the Paseo workspace title',
+    );
+  }
+  assert.ok(sourceSummary.title === selected.item.title, 'Picker title differs from the browser');
   const workspaceContext = {
+    projectId: placement?.projectKey,
     workspaceId: sourceSummary.workspaceId ?? undefined,
     cwd: sourceSummary.cwd,
   };
@@ -99,16 +110,42 @@ try {
   const ranked = await client.invokePluginRpc('session-reference', 'sessions.list', {
     ...workspaceContext,
     query: picker.query,
-    scope: 'all',
+    scope: 'project',
     includeArchived: true,
     limit: 40,
   });
-  const ranks = { workspace: 0, directory: 2, other: 4 };
-  assert.ok(ranks[ranked.items[0]?.workspaceMatch] < 4, 'Expected the source workspace first');
-  const tiers = ranked.items.map((item) => ranks[item.workspaceMatch] + Number(item.archived));
-  assert.deepEqual(
-    tiers,
-    [...tiers].sort((a, b) => a - b),
+  const projects = await client.invokePluginRpc('session-reference', 'sessions.projects', {
+    includeArchived: true,
+  });
+  assert.ok(projects.projects.some((p) => p.key === sourceSummary.projectKey));
+  assert.ok(
+    ranked.items.length &&
+      ranked.items.every((item) => item.projectKey === sourceSummary.projectKey),
+  );
+  const other = projects.projects.find((p) => p.key !== sourceSummary.projectKey);
+  if (other) {
+    const filtered = await client.invokePluginRpc('session-reference', 'sessions.list', {
+      ...workspaceContext,
+      scope: 'project',
+      selectedProject: other.key,
+      includeArchived: true,
+      limit: 10,
+    });
+    assert.ok(
+      filtered.items.length && filtered.items.every((item) => item.projectKey === other.key),
+    );
+  }
+  const byTitle = await client.invokePluginRpc('session-reference', 'sessions.list', {
+    ...workspaceContext,
+    query: sourceSummary.title,
+    scope: 'all',
+    titlesOnly: true,
+    includeArchived: true,
+    limit: 20,
+  });
+  assert.ok(
+    byTitle.items[0]?.title.toLowerCase() === sourceSummary.title.toLowerCase(),
+    'Expected an exact title first',
   );
   const contextual = await client.invokePluginRpc('session-reference', 'sessions.search', {
     ...workspaceContext,
@@ -116,15 +153,11 @@ try {
     excludeAgentId: selected.ref.agent,
   });
   assert.ok(contextual.items.every((item) => !item.id.startsWith(selected.ref.agent + ':')));
-  const attachmentRanks = contextual.items.map((item) => ranks[item.details.workspaceMatch]);
-  assert.deepEqual(
-    attachmentRanks,
-    [...attachmentRanks].sort((a, b) => a - b),
-  );
   const prepared = await client.invokePluginRpc('session-reference', 'sessions.prepare', {
     agentId: selected.ref.agent,
   });
   assert.equal(prepared.error, undefined);
+  assert.ok(prepared.item?.title === sourceSummary.title, 'Prepared attachment lost the title');
   assert.ok(prepared.item && prepared.item.text.includes('Reference: '));
   const preview = await client.invokePluginRpc('session-reference', 'sessions.preview', {
     agentId: selected.ref.agent,
@@ -149,7 +182,8 @@ try {
     {
       ...workspaceContext,
       query: needle,
-      scope: 'workspace',
+      scope: 'project',
+      selectedProject: sourceSummary.projectKey,
       includeArchived: true,
       deep: true,
     },
@@ -259,6 +293,10 @@ try {
         serverId: info.serverId,
         daemonVersion: info.version,
         candidates: catalog.items.length,
+        projects: projects.projects.length,
+        checkedOtherProject: Boolean(other),
+        checkedWorkspaceTitle: Boolean(placement?.workspaceName),
+        checkedArchived: sourceSummary.archived,
         currentWorkspaceResults: ranked.items.filter((item) => item.workspaceMatch === 'workspace')
           .length,
         directoryResults: ranked.items.filter((item) => item.workspaceMatch === 'directory').length,

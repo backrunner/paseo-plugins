@@ -224,6 +224,12 @@ export function toAttachmentItem(item: Item): PluginAttachmentItem {
   };
 }
 
+// Only the native menu needs a shortened title. The composer clips its own label.
+export function composerAttachment(item: Item, language: string): PluginAttachmentItem {
+  const presented = presentSession(item, language);
+  return toAttachmentItem({ ...presented, title: item.title || presented.title });
+}
+
 function pickerPlace(
   match: WorkspaceMatch | undefined,
   name: string,
@@ -242,7 +248,8 @@ export function presentSession(item: Item, language: string, now = Date.now(), q
   const title = compactTitle(rawTitle, 26, query);
   if (!item.details) return { ...item, title };
   const cwd = typeof item.details.cwd === 'string' ? item.details.cwd : '';
-  const project = item.details.workspaceName?.trim() || directoryName(cwd);
+  const project =
+    item.details.projectName?.trim() || item.details.workspaceName?.trim() || directoryName(cwd);
   const parts = [pickerPlace(item.details.workspaceMatch, project, chinese, query)];
   // Native menus may persist the subtitle with the attachment. Echo just the
   // search terms for their local filter, never a verbatim history excerpt.
@@ -272,6 +279,11 @@ export function presentSession(item: Item, language: string, now = Date.now(), q
         break;
       }
     }
+    // Keep terms from the original agent title or a hidden part of the
+    // summary visible to the host's local filter.
+    const visible = [item.identifier, title, ...parts].join(' ').toLowerCase();
+    const missing = qWords.filter((word) => !visible.includes(word));
+    if (missing.length) parts.push(missing.join(' '));
   }
 
   parts.push(timeLabel(item.details.timestamp, locale, now));
@@ -290,9 +302,10 @@ export function presentSummaryDescription(
 ): string {
   const locale = resolveLocale(language);
   const chinese = locale.toLowerCase().startsWith('zh');
-  const place = summary.workspaceName?.trim() || directoryName(summary.cwd);
+  const place =
+    summary.projectName?.trim() || summary.workspaceName?.trim() || directoryName(summary.cwd);
   const timestamp = summary.updatedAt || summary.lastUserMessageAt || '';
-  return [
+  const description = [
     summary.match ? compactTitle(summary.match.text, 48, query) : '',
     pickerPlace(summary.workspaceMatch, place, chinese, query),
     timeLabel(timestamp, locale, now),
@@ -303,4 +316,10 @@ export function presentSummaryDescription(
   ]
     .filter(Boolean)
     .join(' · ');
+  const visible = (compactTitle(summary.title, 32, query) + ' ' + description).toLowerCase();
+  const missing = query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((word) => !visible.includes(word));
+  return missing.length ? description + ' · ' + missing.join(' ') : description;
 }

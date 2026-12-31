@@ -227,7 +227,7 @@ test('older hosts without 0.18/0.19 composer or screen APIs still register attac
   i18n.dispose();
 });
 
-test('compact browser groups rows, filters by directory, previews on demand and handles errors', async () => {
+test('compact browser scopes projects and searches, previews on demand and handles errors', async () => {
   const source = fileURLToPath(new URL('../plugins/session-reference', import.meta.url));
   const require = createRequire(resolve(source, 'package.json'));
   const React = createRequire(import.meta.url)('react');
@@ -280,13 +280,16 @@ test('compact browser groups rows, filters by directory, previews on demand and 
     title: '移动端布局检查会话',
     provider: 'codex',
     model: 'gpt-5.4-codex',
-    workspaceName: 'paseo-plugins',
+    workspaceName: '移动端布局检查会话',
+    projectName: 'paseo-plugins',
     workspaceMatch: 'workspace',
     cwd: '/repo/paseo-plugins',
     status: 'idle',
     archived: false,
     updatedAt: new Date().toISOString(),
   };
+  const titleHit = { ...sample, agentId: 'title', title: '关键词', updatedAt: '2025-01-01' };
+  const detailHit = { ...sample, agentId: 'details', title: '更多记录', projectName: '关键词项目' };
   const mockClient = {
     defineTranslations: require('@getpaseo/plugin/client').defineTranslations,
     useTranslation: (defs) => ({
@@ -320,15 +323,34 @@ test('compact browser groups rows, filters by directory, previews on demand and 
           initial: { seq: 1, text: '首条消息', type: 'user_message', timestamp: sample.updatedAt },
         };
       }
+      if (contract.name === 'sessions.projects') {
+        return {
+          projects: [
+            { key: 'id:app', name: 'paseo-plugins', directory: '/repo/app', count: 2 },
+            { key: 'id:other', name: 'other-work', directory: '/repo/other', count: 1 },
+          ],
+        };
+      }
       assert.equal(contract.name, 'sessions.list');
       listCalls.push(input);
+      if (input.query && input.scope === 'all' && !input.titlesOnly)
+        return { items: [titleHit, detailHit] };
       if (input.query) return { items: [] };
+      const away = {
+        ...sample,
+        agentId: 's-3',
+        title: '跨项目记录',
+        projectName: 'other-work',
+        workspaceMatch: 'other',
+      };
+      if (input.scope === 'workspace') return { items: [] };
+      if (input.selectedProject === 'id:other') return { items: [away] };
       return {
-        items:
-          input.scope === 'workspace'
-            ? []
-            : [
-                sample,
+        items: [
+          ...(input.scope === 'all' ? [away] : []),
+          sample,
+          ...(input.includeArchived
+            ? [
                 {
                   ...sample,
                   agentId: 's-2',
@@ -336,8 +358,9 @@ test('compact browser groups rows, filters by directory, previews on demand and 
                   workspaceMatch: 'directory',
                   archived: true,
                 },
-                { ...sample, agentId: 's-3', title: '跨项目记录', workspaceMatch: 'other' },
-              ],
+              ]
+            : []),
+        ],
       };
     },
   };
@@ -422,7 +445,7 @@ test('compact browser groups rows, filters by directory, previews on demand and 
       });
       await flush();
     };
-    assert.equal(listCalls[0].scope, 'all');
+    assert.equal(listCalls[0].scope, 'project');
     assert.equal(listCalls[0].includeArchived, true);
     assert.equal(listCalls[0].workspaceId, 'ws-1');
     assert.deepEqual(
@@ -430,8 +453,11 @@ test('compact browser groups rows, filters by directory, previews on demand and 
         .findAllByType('Text')
         .filter((n) => n.props.accessibilityRole === 'header')
         .map((n) => n.children.join('')),
-      ['当前工作区 · paseo-plugins', '同目录历史 · paseo-plugins', '其他工作区'],
+      ['最近会话'],
     );
+    assert.ok(!button('预览 跨项目记录'));
+    assert.ok(button('预览 先前记录'));
+    assert.ok(button('当前项目').props.accessibilityState.selected);
     const row = button('预览 移动端布局检查会话');
     assert.equal(row.props.style({ pressed: false }).flexDirection, 'row');
     assert.equal(row.findAllByType('Text')[0].props.numberOfLines, 2);
@@ -448,10 +474,28 @@ test('compact browser groups rows, filters by directory, previews on demand and 
     assert.ok(strings().includes('最近提问'));
     await press('返回会话列表');
     assert.equal(streams.length, 0);
+    await press('全部项目');
+    assert.equal(listCalls.at(-1).scope, 'all');
+    assert.ok(button('预览 跨项目记录'));
+    await press('选择项目');
+    const projectSearch = () =>
+      renderer.root
+        .findAllByType('TextInput')
+        .find((n) => n.props.accessibilityLabel === '搜索项目名或目录').props;
+    await act(async () => projectSearch().onChangeText('/repo/other'));
+    assert.ok(!button('paseo-plugins'));
+    assert.ok(button('other-work'));
+    await act(async () => projectSearch().onSubmitEditing());
+    await flush();
+    assert.equal(listCalls.at(-1).selectedProject, 'id:other');
+    assert.equal(listCalls.at(-1).scope, 'project');
+    assert.ok(!button('预览 移动端布局检查会话'));
+    assert.ok(button('预览 跨项目记录'));
+    await press('other-work');
     await press('仅当前目录');
     assert.equal(listCalls.at(-1).scope, 'workspace');
-    assert.ok(strings().includes('没有找到匹配的会话'));
-    await press('查看全部工作区');
+    assert.ok(strings().includes('当前目录暂无其他会话'));
+    await press('查看全部项目');
     assert.ok(!strings().includes('首条消息'));
     await press('含已归档');
     assert.equal(listCalls.at(-1).includeArchived, false);
@@ -461,7 +505,21 @@ test('compact browser groups rows, filters by directory, previews on demand and 
     await act(async () => new Promise((r) => setTimeout(r, 240)));
     await flush();
     assert.equal(streams.length, 1);
-    const search = streams[0];
+    await press('仅标题');
+    assert.equal(listCalls.at(-1).titlesOnly, true);
+    assert.ok(streams[0].released);
+    await press('选择项目');
+    await press('other-work');
+    assert.equal(streams.length, 1);
+    assert.equal(listCalls.at(-1).query, '关键词');
+    await press('同时搜索消息和会话信息');
+    assert.equal(streams.at(-1).input.selectedProject, 'id:other');
+    const scoped = streams.at(-1);
+    await press('全部项目');
+    assert.ok(scoped.released);
+    const search = streams.at(-1);
+    assert.equal(search.input.scope, 'all');
+    assert.equal(search.input.selectedProject, undefined);
     assert.equal(search.input.deep, false);
     assert.equal(search.input.query, '关键词');
     assert.equal(search.input.includeArchived, false);
@@ -476,11 +534,28 @@ test('compact browser groups rows, filters by directory, previews on demand and 
       },
     };
     await act(async () =>
-      search.onEvent({ items: [hit], scanned: 12, total: 24, failed: 0, more: true, done: true }),
+      search.onEvent({
+        items: [hit, { ...titleHit, match: hit.match }],
+        scanned: 12,
+        total: 24,
+        failed: 0,
+        more: true,
+        done: true,
+      }),
     );
     assert.ok(search.released);
+    await act(async () =>
+      scoped.onEvent({ items: [], scanned: 1, total: 1, failed: 0, more: false, done: true }),
+    );
     assert.ok(button('预览 移动端布局检查会话'));
     assert.ok(strings().includes('关键词'));
+    assert.deepEqual(
+      renderer.root
+        .findAllByType('Text')
+        .filter((n) => n.props.accessibilityRole === 'header')
+        .map((n) => n.children.join('')),
+      ['标题匹配', '会话信息匹配', '消息匹配'],
+    );
     await press('搜索全部消息');
     const deep = streams.at(-1);
     assert.equal(deep.input.deep, true);
@@ -488,11 +563,12 @@ test('compact browser groups rows, filters by directory, previews on demand and 
       deep.onEvent({ items: [hit], scanned: 3, total: 24, failed: 0, more: false, done: false }),
     );
     assert.ok(strings().includes('已搜索 3 / 24 个会话'));
-    assert.equal(
+    assert.deepEqual(
       renderer.root
         .findAllByType('Pressable')
-        .filter((n) => n.props.accessibilityLabel.startsWith('预览 ')).length,
-      1,
+        .map((n) => n.props.accessibilityLabel)
+        .filter((label) => label.startsWith('预览 ')),
+      ['预览 关键词', '预览 更多记录', '预览 移动端布局检查会话'],
     );
     await press('停止');
     assert.ok(deep.released);
@@ -758,7 +834,8 @@ test('toolbar and native picker bind the right pane, refresh drafts, and attach 
       defineTranslations: require('@getpaseo/plugin/client').defineTranslations,
       useTranslation: (defs) => ({ locale: 'en', t: (key, vars) => i18n.t(defs, key, vars) }),
       useComposer: () => active,
-      useWorkspace: (id, selector) => selector({ directory: '/repo/' + id }),
+      useWorkspace: (id, selector) =>
+        selector({ directory: '/repo/' + id, projectId: 'project-' + id }),
       useWorkspaces: () => ['draft-a', 'draft-b', 'active'].map((id) => ({ id, hostId: 'h1' })),
       useNewWorkspace: () => ({ host: { id: 'h1' }, project: { id: project } }),
       useProjects: ({ where }) =>
@@ -886,11 +963,12 @@ test('toolbar and native picker bind the right pane, refresh drafts, and attach 
     await open();
     assert.deepEqual(list[0], {
       workspaceId: 'app',
+      projectId: 'project-app',
       cwd: '/repo/app',
       excludeAgentId: 'left',
       query: '',
       includeArchived: true,
-      scope: 'all',
+      scope: 'project',
       limit: 40,
     });
     assert.equal(prepared.length, 0);
@@ -912,6 +990,7 @@ test('toolbar and native picker bind the right pane, refresh drafts, and attach 
     assert.deepEqual(searches[0], {
       query: 'previous',
       workspaceId: 'other',
+      projectId: 'project-other',
       cwd: '/repo/other',
       excludeAgentId: 'right',
     });
@@ -925,6 +1004,9 @@ test('toolbar and native picker bind the right pane, refresh drafts, and attach 
     );
     await update(() => field().onSubmitEditing());
     await update(() => renderer.update(ui()));
+    assert.equal(left.attachments.length, 1);
+    await press('All projects');
+    assert.equal(list.at(-1).scope, 'all');
     assert.equal(left.attachments.length, 1);
     assert.equal('details' in left.attachments[0].item, false);
     await press('Remove');
@@ -958,7 +1040,13 @@ test('toolbar and native picker bind the right pane, refresh drafts, and attach 
       return list.at(-1);
     };
     assert.equal((await switchTo('draft')).workspaceId, 'draft-ws');
+    // The toolbar may hold a different composer snapshot than client.composers().
+    globalThis.location.pathname = '/h/h1/workspace/other';
+    const bound = await switchTo('agent');
+    assert.equal(bound.excludeAgentId, 'right');
+    assert.equal(bound.projectId, 'project-other');
     globalThis.location.pathname = '/h/different/workspace/foreign';
+    assert.equal((await switchTo('agent')).excludeAgentId, undefined);
     assert.equal((await switchTo('draft')).workspaceId, undefined);
     assert.equal((await switchTo('new-workspace')).cwd, '/checkout/project-a');
     project = 'project-b';

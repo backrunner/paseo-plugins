@@ -5,6 +5,7 @@ import type { PreviewExcerpt, previewSession } from '../shared/contracts';
 import type { useCopy } from './messages';
 import { timeLabel } from './presentation';
 import { SmallButton } from './controls';
+import { searchWords } from '../shared/search';
 
 type Theme = PluginHostProps['theme'];
 type CopyFn = ReturnType<typeof useCopy>;
@@ -27,24 +28,29 @@ export function roleLabel(type: string, t: CopyFn): string {
 }
 
 export function Highlight({ value, query, theme }: { value: string; query: string; theme: Theme }) {
-  const word = query
-    .split(/\s+/)
-    .find((term) => term && value.toLowerCase().includes(term.toLowerCase()));
-  if (!word) return <>{value}</>;
-  const index = value.toLowerCase().indexOf(word.toLowerCase());
+  const terms = [...new Set(searchWords(query))].sort((a, b) => b.length - a.length);
+  if (!terms.length) return <>{value}</>;
+  const escaped = terms.map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const parts = value.split(new RegExp('(' + escaped.join('|') + ')', 'gi'));
   return (
     <>
-      {value.slice(0, index)}
-      <Text
-        style={{
-          color: theme.colors.foreground,
-          fontWeight: '700',
-          backgroundColor: theme.colors.surface2,
-        }}
-      >
-        {value.slice(index, index + word.length)}
-      </Text>
-      {value.slice(index + word.length)}
+      {parts.map((part, index) =>
+        index % 2 === 0 ? (
+          part
+        ) : (
+          <Text
+            key={index}
+            style={{
+              color: theme.colors.foreground,
+              fontWeight: '700',
+              backgroundColor: theme.colors.surface2,
+              textDecorationLine: 'underline',
+            }}
+          >
+            {part}
+          </Text>
+        ),
+      )}
     </>
   );
 }
@@ -99,6 +105,7 @@ export function PreviewBox({
   theme,
   isRunning,
   details,
+  originalTitle,
   retry,
   loading,
   error,
@@ -112,6 +119,7 @@ export function PreviewBox({
   match?: PreviewExcerpt;
   isRunning: boolean;
   details: string;
+  originalTitle?: string;
   retry(): void;
   loading: boolean;
   error: boolean;
@@ -172,6 +180,15 @@ export function PreviewBox({
       >
         {details}
       </Text>
+      {originalTitle &&
+        ![initial, ...prompts].some((entry) => entry?.text.startsWith(originalTitle)) && (
+          <Text
+            numberOfLines={3}
+            style={{ color: colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}
+          >
+            {t('originalTitle')} · <Highlight value={originalTitle} query={query} theme={theme} />
+          </Text>
+        )}
       {isRunning && (
         <Text style={{ color: colors.statusWarning, fontSize: theme.fontSize?.sm ?? 12 }}>
           {t('runningCutoffHint')}

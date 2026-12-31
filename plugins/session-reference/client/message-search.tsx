@@ -1,6 +1,6 @@
 import type { SubscriptionEvent, SubscriptionInput } from '@getpaseo/plugin';
 import { useSubscription } from '@getpaseo/plugin/client';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { messageSearch } from '../shared/contracts';
 
 type Contract = NonNullable<typeof messageSearch>;
@@ -21,7 +21,17 @@ function MessageStream({
   onEvent(event: Progress): void;
   onError(): void;
 }) {
-  const subscription = useSubscription(messageSearch!, input, onEvent);
+  // Late batches from a released project or query must never replace the new results.
+  const active = useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
+  const subscription = useSubscription(messageSearch!, input, (event) => {
+    if (active.current) onEvent(event);
+  });
   useEffect(() => {
     if (subscription.status === 'error') onError();
   }, [subscription.status, onError]);
@@ -69,7 +79,7 @@ export function useMessageSearch(hostId: string, input: Omit<Input, 'deep'>, upd
         setProgress((previous) => ({
           key,
           deep,
-          items: previous?.items ?? [],
+          items: previous?.key === key ? previous.items : [],
           failed: 0,
           scanned: 0,
           total: 0,
@@ -88,16 +98,16 @@ export function useMessageSearch(hostId: string, input: Omit<Input, 'deep'>, upd
     searchAll: () => start(true),
     retry: () => start(deep),
     stop: () =>
-      setProgress((previous) => ({
+      setProgress({
         key,
         deep,
-        items: previous?.items ?? [],
+        items: current?.items ?? [],
         failed: 0,
-        scanned: previous?.scanned ?? 0,
-        total: previous?.total ?? 0,
+        scanned: current?.scanned ?? 0,
+        total: current?.total ?? 0,
         more: true,
         done: true,
         stopped: true,
-      })),
+      }),
   };
 }

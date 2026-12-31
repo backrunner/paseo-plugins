@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   compactTitle,
+  composerAttachment,
   extractAttachedAgentId,
   presentSession,
   presentSummaryDescription,
@@ -64,6 +65,22 @@ test('query-aware compactTitle and presentSession keep matched terms visible for
   );
   assert.ok(withProvider.subtitle!.includes('codex'));
   assert.ok(withProvider.subtitle!.includes('BRData'));
+});
+test('Paseo summary and project remain distinct when the native picker matches the original title', () => {
+  const title = '改进引用会话的搜索与跨项目选择体验';
+  const source = {
+    ...item,
+    title,
+    details: { ...item.details, projectName: 'Studio', workspaceName: title },
+  };
+  const native = presentSession(source, 'zh-CN', now, 'studio 旧需求');
+  assert.equal(native.title, compactTitle(title));
+  assert.equal(native.subtitle, 'Studio · 旧需求 · 12分钟前');
+  const attached = composerAttachment(source, 'zh-CN');
+  assert.equal(attached.title, title);
+  assert.equal(attached.text, item.text);
+  assert.ok(attached.subtitle?.startsWith('Studio · '));
+  assert.equal('details' in attached, false);
 });
 test('archive and untitled labels follow the client language', () => {
   const archived = { ...item, title: '', details: { ...item.details, archived: true } };

@@ -13,12 +13,14 @@ const BROWSER_SCREEN_ID = 'browser';
 function buildBrowserParams(input: {
   targetAgentId?: string;
   workspaceId?: string;
+  projectId?: string;
   cwd?: string;
   query?: string;
 }): Record<string, string> {
   const params: Record<string, string> = {};
   if (input.targetAgentId) params.targetAgentId = input.targetAgentId;
   if (input.workspaceId) params.workspaceId = input.workspaceId;
+  if (input.projectId) params.projectId = input.projectId;
   if (input.cwd) params.cwd = input.cwd;
   if (input.query) params.query = input.query;
   return params;
@@ -98,6 +100,7 @@ export default function contribute(client: PluginClientContext) {
             params: buildBrowserParams({
               targetAgentId: agent?.id,
               workspaceId: workspace?.id,
+              projectId: workspace?.projectId,
               cwd: workspace?.directory,
             }),
           });
@@ -116,6 +119,7 @@ export default function contribute(client: PluginClientContext) {
             screenId: BROWSER_SCREEN_ID,
             params: buildBrowserParams({
               workspaceId: workspace?.id,
+              projectId: workspace?.projectId,
               cwd: workspace?.directory,
             }),
           });
@@ -137,6 +141,7 @@ export default function contribute(client: PluginClientContext) {
             params: buildBrowserParams({
               targetAgentId: agent?.id,
               workspaceId: workspace?.id,
+              projectId: workspace?.projectId,
               cwd: workspace?.directory,
               query: args,
             }),

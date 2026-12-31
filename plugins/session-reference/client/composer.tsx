@@ -22,9 +22,8 @@ import {
   compactTitle,
   attachedReferences,
   SOURCE_ID,
-  presentSession,
+  composerAttachment,
   presentSummaryDescription,
-  toAttachmentItem,
 } from './presentation';
 
 export const supportsBrowserModal = Boolean(Action && Modal?.Content);
@@ -170,7 +169,7 @@ function QuickPicker({ layout, workspace, composer }: PickerProps) {
       if (prepared.error || !prepared.item) {
         throw new Error(t('historyUnavailable'));
       }
-      const presented = toAttachmentItem(presentSession(prepared.item, locale));
+      const presented = composerAttachment(prepared.item, locale);
       composer.addAttachment({ sourceId: SOURCE_ID, item: presented });
       toast.show(t('attachedToast'), { variant: 'success' });
       if (typeof composer.focus === 'function') {

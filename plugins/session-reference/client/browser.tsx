@@ -24,18 +24,12 @@ import {
   type WorkspaceContext,
 } from '../shared/contracts';
 import { canStreamMessages, useMessageSearch } from './message-search';
-import { Badge, Filter, SelectionBar, SessionIcon, SmallButton } from './controls';
-import { PreviewBox, Highlight, roleLabel } from './preview';
+import { Filter, SelectionBar, SmallButton } from './controls';
+import { PreviewBox } from './preview';
+import { ScopeBar, ProjectPicker, type Scope } from './projects';
+import { ResultRow, resultsFor } from './results';
 import { messages } from './messages';
-import {
-  compactTitle,
-  directoryName,
-  attachedReferences,
-  SOURCE_ID,
-  presentSession,
-  timeLabel,
-  toAttachmentItem,
-} from './presentation';
+import { attachedReferences, SOURCE_ID, composerAttachment } from './presentation';
 
 const NOOP_TOAST = { show() {}, error() {} };
 const useSafeToast = typeof useToast === 'function' ? useToast : () => NOOP_TOAST;
@@ -76,6 +70,7 @@ export function SessionReferenceBrowser({
   );
   return (
     <SessionList
+      key={JSON.stringify([host.id, params])}
       theme={theme}
       layout={layout}
       host={host}
@@ -84,6 +79,7 @@ export function SessionReferenceBrowser({
       targetComposer={composers[0] ?? null}
       context={{
         workspaceId: paramString(params, 'workspaceId'),
+        projectId: paramString(params, 'projectId'),
         cwd: paramString(params, 'cwd'),
         excludeAgentId: targetAgentId,
       }}
@@ -118,12 +114,15 @@ export function SessionList({
   const split = !compact && width >= 820;
   const { t, locale } = useTranslation(messages);
   const toast = useSafeToast();
-  const { workspaceId, cwd: workspaceCwd, excludeAgentId: targetAgentId } = context;
+  const { workspaceId, projectId, cwd: workspaceCwd, excludeAgentId: targetAgentId } = context;
   const hasWorkspaceScope = Boolean(workspaceId || workspaceCwd);
+  const hasContext = hasWorkspaceScope || !!projectId;
 
   const [query, setQuery] = useState(initialQuery);
   const settledQuery = useDebounced(query.trim().slice(0, 300));
-  const [scope, setScope] = useState<'workspace' | 'all'>('all');
+  const [scope, setScope] = useState<Scope>(hasContext && !initialQuery ? 'project' : 'all');
+  const [choosing, setChoosing] = useState(false);
+  const [titlesOnly, setTitlesOnly] = useState(false);
   const [includeArchived, setIncludeArchived] = useState(true);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
@@ -133,13 +132,23 @@ export function SessionList({
   const listRef = useRef<NativeList<SessionSummary>>(null);
 
   useEffect(() => {
-    setQuery(initialQuery);
-  }, [initialQuery]);
+    if (!choosing && !compact) searchRef.current?.focus();
+  }, [choosing, compact]);
   useEffect(() => {
     setExpandedId(null);
     setHighlightId(null);
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
-  }, [host.id, settledQuery, workspaceId, workspaceCwd, scope, includeArchived, targetAgentId]);
+  }, [
+    host.id,
+    settledQuery,
+    workspaceId,
+    projectId,
+    workspaceCwd,
+    scope,
+    includeArchived,
+    targetAgentId,
+    titlesOnly,
+  ]);
 
   const attachedByAgentId = useMemo(
     () => attachedReferences(targetComposer?.attachments),
@@ -150,43 +159,35 @@ export function SessionList({
   const prepareRpc = useRpc(prepareSession);
   const previewRpc = useRpc(previewSession);
 
-  const effectiveScope = hasWorkspaceScope ? scope : 'all';
+  const filters = {
+    ...context,
+    scope: typeof scope === 'object' ? ('project' as const) : scope,
+    ...(typeof scope === 'object' ? { selectedProject: scope.key } : {}),
+    includeArchived,
+  };
   const updating = query.trim().slice(0, 300) !== settledQuery;
   const search = useMessageSearch(
     host.id,
     {
-      query: settledQuery,
-      scope: effectiveScope,
-      workspaceId,
-      cwd: workspaceCwd,
-      includeArchived,
-      excludeAgentId: targetAgentId,
+      ...filters,
+      query: titlesOnly ? '' : settledQuery,
     },
     updating,
   );
   const sessionsQuery = useInfiniteQuery({
-    queryKey: [
-      'session-reference-browser',
-      host.id,
-      settledQuery,
-      effectiveScope,
-      workspaceId ?? '',
-      workspaceCwd ?? '',
-      includeArchived,
-      targetAgentId ?? '',
-    ],
+    queryKey: ['session-reference-browser', host.id, settledQuery, filters, titlesOnly],
     initialPageParam: 0,
     queryFn: ({ pageParam }) =>
       listRpc({
+        ...filters,
         ...(pageParam ? { offset: pageParam } : {}),
         query: settledQuery,
-        workspaceId,
-        cwd: workspaceCwd,
-        scope: effectiveScope,
-        includeArchived,
-        excludeAgentId: targetAgentId,
         limit: 40,
-        ...(!canStreamMessages && settledQuery ? { recentMessages: true } : {}),
+        ...(titlesOnly
+          ? { titlesOnly: true }
+          : !canStreamMessages && settledQuery
+            ? { recentMessages: true }
+            : {}),
       }),
     getNextPageParam: (page) => page.nextOffset,
     retry: false,
@@ -232,7 +233,7 @@ export function SessionList({
           toast.error(t('historyUnavailable'));
           return;
         }
-        const presented = toAttachmentItem(presentSession(prepared.item, locale));
+        const presented = composerAttachment(prepared.item, locale);
         targetComposer.addAttachment({ sourceId: SOURCE_ID, item: presented });
         if (compact) setExpandedId((id) => (id === summary.agentId ? null : id));
       } catch (error) {
@@ -254,21 +255,11 @@ export function SessionList({
     });
   }, [close, targetComposer, t, toast]);
 
-  const items = useMemo(() => {
-    // A conversation may move to another page between requests.
-    const unique = new Map<string, SessionSummary>();
-    for (const page of sessionsQuery.data?.pages ?? []) {
-      for (const item of page.items) if (!unique.has(item.agentId)) unique.set(item.agentId, item);
-    }
-    const hits = search.current?.items;
-    if (!hits?.length) return [...unique.values()];
-    for (const item of hits) unique.set(item.agentId, item);
-    const rank = (s: SessionSummary) =>
-      ({ workspace: 0, directory: 2, other: 4 })[s.workspaceMatch ?? 'other'] + Number(s.archived);
-    return [...unique.values()].sort(
-      (a, b) => rank(a) - rank(b) || b.updatedAt.localeCompare(a.updatedAt),
-    );
-  }, [sessionsQuery.data, search.current?.items]);
+  const { ranked, counts } = useMemo(
+    () => resultsFor(sessionsQuery.data?.pages, search.current?.items, settledQuery),
+    [sessionsQuery.data, search.current?.items, settledQuery],
+  );
+  const items = ranked.map((row) => row.item);
   const highlight = items.findIndex((item) => item.agentId === highlightId);
   const expanded = items.find((item) => item.agentId === expandedId);
   const preview = expanded && (
@@ -281,9 +272,11 @@ export function SessionList({
       split={split || compact}
       match={expanded.match}
       query={settledQuery}
+      originalTitle={expanded.agentTitle}
       details={[
-        (split || compact) && (expanded.model || expanded.provider),
-        (compact || split) && expanded.identifier,
+        expanded.projectName,
+        expanded.model || expanded.provider,
+        expanded.identifier,
         expanded.cwd,
       ]
         .filter(Boolean)
@@ -294,13 +287,16 @@ export function SessionList({
     />
   );
   const attachedCount = attachedByAgentId.size;
-  const pad = compact ? 16 : 18;
-  const counts = { workspace: 0, directory: 0, other: 0 };
-  for (const item of items) counts[item.workspaceMatch ?? 'other']++;
+  const pad = compact ? 12 : 16;
   const progress = search.current;
   const showStatus = search.enabled && (search.running || progress?.more || progress?.failed);
   const detail = compact && expanded;
-  const pendingList = !items.length && (sessionsQuery.isPending || search.running);
+  const pendingList = !items.length && (updating || sessionsQuery.isPending || search.running);
+  function choose(next: Scope) {
+    setScope(next);
+    setChoosing(false);
+    if (!choosing && !compact) searchRef.current?.focus();
+  }
   const rowAction = (item: SessionSummary, inPreview = false) => {
     const isAttached = attachedByAgentId.has(item.agentId);
     const isPending = pendingId === item.agentId;
@@ -383,17 +379,30 @@ export function SessionList({
       style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}
     >
       {search.stream}
+      {choosing && (
+        <ProjectPicker
+          theme={theme}
+          hostId={host.id}
+          compact={compact}
+          scope={scope}
+          includeArchived={includeArchived}
+          excludeAgentId={targetAgentId}
+          allowDirectory={hasWorkspaceScope}
+          onBack={() => choose(scope)}
+          onSelect={choose}
+        />
+      )}
       <View
-        style={{ flex: 1, minHeight: 0, display: detail ? 'none' : 'flex' }}
-        accessibilityElementsHidden={!!detail}
-        importantForAccessibility={detail ? 'no-hide-descendants' : 'auto'}
+        style={{ flex: 1, minHeight: 0, display: detail || choosing ? 'none' : 'flex' }}
+        accessibilityElementsHidden={!!detail || choosing}
+        importantForAccessibility={detail || choosing ? 'no-hide-descendants' : 'auto'}
       >
         <View
           style={{
             paddingHorizontal: pad,
             paddingTop: compact ? 8 : 12,
             paddingBottom: compact ? 4 : 8,
-            gap: compact ? 2 : 8,
+            gap: 8,
             borderBottomWidth: 1,
             borderBottomColor: colors.border,
           }}
@@ -455,7 +464,13 @@ export function SessionList({
               autoCorrect={false}
               maxLength={300}
               returnKeyType="search"
-              placeholder={compact ? t('compactSearch') : t('searchPlaceholder')}
+              placeholder={
+                titlesOnly
+                  ? t('searchTitles')
+                  : compact
+                    ? t('compactSearch')
+                    : t('searchPlaceholder')
+              }
               placeholderTextColor={colors.foregroundMuted}
               accessibilityLabel={t('search')}
               style={{
@@ -482,102 +497,39 @@ export function SessionList({
                 <Icon name="X" size={15} color={colors.foregroundMuted} />
               </Pressable>
             )}
-          </View>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              display: short && compact && searchFocused ? 'none' : 'flex',
-              flexWrap: 'wrap',
-              columnGap: compact ? 16 : 10,
-              rowGap: 4,
-            }}
-          >
-            {hasWorkspaceScope && (
-              <Filter
-                label={t('scopeOnly')}
-                checked={scope === 'workspace'}
-                theme={theme}
-                compact={compact}
-                onPress={() => setScope(scope === 'workspace' ? 'all' : 'workspace')}
-              />
-            )}
             <Filter
-              label={t('includeArchived')}
-              checked={includeArchived}
+              label={t('titlesOnly')}
+              checked={titlesOnly}
               theme={theme}
               compact={compact}
-              onPress={() => setIncludeArchived((value) => !value)}
+              onPress={() => setTitlesOnly(!titlesOnly)}
             />
-            {layout.platform === 'web' && width >= 640 && targetComposer && (
-              <Text style={{ marginLeft: 'auto', color: colors.foregroundMuted, fontSize: sm }}>
-                {t('keys')}
-              </Text>
-            )}
           </View>
-          {!!showStatus && (
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-                minHeight: compact ? 40 : 32,
-                paddingBottom: 4,
-              }}
-            >
-              <Text
-                numberOfLines={2}
-                style={{
-                  flex: 1,
-                  fontSize: sm,
-                  color:
-                    progress?.error || progress?.failed
-                      ? colors.statusWarning
-                      : colors.foregroundMuted,
-                }}
-              >
-                {search.running
-                  ? progress?.deep && progress.total
-                    ? t('searchingAll', { scanned: progress.scanned, total: progress.total })
-                    : t('searching')
-                  : progress?.error
-                    ? t('searchFailed')
-                    : progress?.stopped
-                      ? t('stopped')
-                      : progress?.failed
-                        ? t('incomplete', { count: progress.failed })
-                        : t('searchedRecent')}
-              </Text>
-              <SmallButton
-                label={
-                  search.running
-                    ? t('stop')
-                    : progress?.error || !progress?.more
-                      ? t('retry')
-                      : t('searchAll')
-                }
-                onPress={
-                  search.running
-                    ? search.stop
-                    : progress?.error || !progress?.more
-                      ? search.retry
-                      : search.searchAll
-                }
-                compact={compact}
-                theme={theme}
-                disabled={updating}
-              />
-            </View>
-          )}
+          <ScopeBar
+            theme={theme}
+            compact={compact}
+            narrow={width > 0 && width < 410}
+            hasContext={hasContext}
+            scope={scope}
+            onChange={choose}
+            onChoose={() => {
+              searchRef.current?.blur();
+              setChoosing(true);
+            }}
+            includeArchived={includeArchived}
+            onArchive={() => setIncludeArchived((value) => !value)}
+          />
           {!targetComposer && !compact && (
             <Text style={{ color: colors.foregroundMuted, fontSize: sm }}>{t('noTargetHint')}</Text>
           )}
         </View>
 
         {items.length === 0 ? (
-          <View
-            style={{
-              flex: 1,
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            style={{ flex: 1, minHeight: 0 }}
+            contentContainerStyle={{
+              flexGrow: 1,
               alignItems: 'center',
               justifyContent: 'center',
               gap: 12,
@@ -605,7 +557,9 @@ export function SessionList({
                     ? t('partialEmpty')
                     : progress?.more
                       ? t('noRecent')
-                      : t('noConversations')}
+                      : !settledQuery && scope !== 'all' && includeArchived
+                        ? t(scope === 'workspace' ? 'emptyDirectory' : 'emptyProject')
+                        : t('noConversations')}
             </Text>
             {sessionsQuery.isError ? (
               <SmallButton
@@ -614,21 +568,36 @@ export function SessionList({
                 theme={theme}
                 onPress={() => void sessionsQuery.refetch()}
               />
-            ) : !pendingList && (scope === 'workspace' || !includeArchived || query) ? (
-              <SmallButton
-                label={scope === 'workspace' ? t('showAllWorkspaces') : t('resetFilters')}
-                compact={compact}
-                theme={theme}
-                onPress={() => {
-                  if (scope === 'workspace') setScope('all');
-                  else {
-                    setQuery('');
-                    setIncludeArchived(true);
-                  }
-                }}
-              />
+            ) : !pendingList ? (
+              <View style={{ alignItems: 'center', gap: 8 }}>
+                {scope !== 'all' && (
+                  <SmallButton
+                    label={settledQuery ? t('showAllProjects') : t('viewAllProjects')}
+                    icon="Folders"
+                    compact={compact}
+                    theme={theme}
+                    onPress={() => choose('all')}
+                  />
+                )}
+                {titlesOnly && !!settledQuery && (
+                  <SmallButton
+                    label={t('searchMore')}
+                    compact={compact}
+                    theme={theme}
+                    onPress={() => setTitlesOnly(false)}
+                  />
+                )}
+                {(!includeArchived || (scope === 'all' && !!query && !titlesOnly)) && (
+                  <SmallButton
+                    label={!includeArchived ? t('includeArchived') : t('clearSearch')}
+                    compact={compact}
+                    theme={theme}
+                    onPress={() => (!includeArchived ? setIncludeArchived(true) : setQuery(''))}
+                  />
+                )}
+              </View>
             ) : null}
-          </View>
+          </ScrollView>
         ) : (
           <View style={{ flexDirection: 'row', flex: 1, minHeight: 0 }}>
             <FlatList
@@ -656,238 +625,64 @@ export function SessionList({
                 listRef.current?.scrollToOffset({ offset: averageItemLength * index })
               }
               style={{ flex: 1, minWidth: 0, minHeight: 0, opacity: updating ? 0.65 : 1 }}
-              contentContainerStyle={{ paddingHorizontal: pad, paddingBottom: 20 }}
+              contentContainerStyle={{ paddingHorizontal: pad - 6, paddingBottom: 16 }}
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode="on-drag"
               data={items}
               keyExtractor={(item) => item.agentId}
               renderItem={({ item, index }) => {
-                const isAttached = attachedByAgentId.has(item.agentId);
-                const isExpanded = expandedId === item.agentId;
-                const place = item.workspaceName?.trim() || directoryName(item.cwd);
-                const relTime = timeLabel(item.updatedAt || item.lastUserMessageAt || '', locale);
-                const group = item.workspaceMatch ?? 'other';
-                const local = group !== 'other';
-                const heading =
-                  group === 'workspace'
-                    ? t('scopeWorkspace')
-                    : group === 'directory'
-                      ? t('sameDirectory')
-                      : hasWorkspaceScope
-                        ? t('otherWorkspaces')
-                        : t('scopeAll');
-                const startGroup =
-                  index === 0 || group !== (items[index - 1]?.workspaceMatch ?? 'other');
-                const title = item.title || t('untitled');
-                const metadata = [
-                  !local && place,
-                  !compact && (item.model || item.provider),
-                  !compact && (!split || !expanded) && item.identifier,
-                ]
-                  .filter(Boolean)
-                  .join(' · ');
+                const active = expandedId === item.agentId;
+                const { group, rank } = ranked[index]!;
+                const start = index === 0 || group !== ranked[index - 1]?.group;
                 return (
                   <View>
-                    {startGroup && (
+                    {start && (
                       <View
                         style={{
                           flexDirection: 'row',
                           alignItems: 'center',
-                          gap: 7,
-                          paddingTop: index === 0 ? 14 : 18,
-                          paddingBottom: 5,
+                          gap: 8,
+                          paddingHorizontal: 7,
+                          paddingTop: index ? 16 : 12,
+                          paddingBottom: 4,
                         }}
                       >
-                        <Icon
-                          name={local ? 'FolderOpen' : 'Folders'}
-                          size={14}
-                          color={colors.foregroundMuted}
-                        />
                         <Text
                           accessibilityRole="header"
                           numberOfLines={1}
                           style={{
-                            fontSize: sm,
+                            color: colors.foregroundMuted,
                             fontWeight: '600',
-                            color: colors.foreground,
-                            flexShrink: 1,
+                            fontSize: sm,
                           }}
                         >
-                          {heading}
-                          {local
-                            ? ' · ' +
-                              (group === 'directory'
-                                ? directoryName(workspaceCwd || item.cwd)
-                                : place)
-                            : ''}
+                          {t(group)}
                         </Text>
-                        <Text style={{ fontSize: sm, color: colors.foregroundMuted }}>
-                          ({counts[group]})
-                        </Text>
+                        <View style={{ height: 1, flex: 1, backgroundColor: colors.border }} />
                       </View>
                     )}
-                    <View
-                      style={{
-                        borderRadius: compact ? 0 : 9,
-                        borderBottomWidth:
-                          compact && items[index + 1]?.workspaceMatch === item.workspaceMatch
-                            ? 1
-                            : 0,
-                        borderBottomColor: colors.border,
-                        marginVertical: compact ? 0 : 1,
-                        overflow: 'hidden',
-                        backgroundColor:
-                          highlight === index
-                            ? colors.surface2
-                            : !compact && (isExpanded || isAttached)
-                              ? colors.surface1
-                              : colors.surface0,
+                    <ResultRow
+                      theme={theme}
+                      compact={compact}
+                      item={item}
+                      hostId={host.id}
+                      locale={locale}
+                      query={settledQuery}
+                      rank={rank}
+                      duplicate={(counts.get(item.title) ?? 0) > 1}
+                      active={active}
+                      highlighted={highlight === index}
+                      selected={attachedByAgentId.has(item.agentId)}
+                      disabled={updating}
+                      onPreview={() => {
+                        setExpandedId(active ? null : item.agentId);
+                        if (compact) searchRef.current?.blur();
+                        if (!compact && !split && !active)
+                          listRef.current?.scrollToIndex({ index, viewPosition: 0.12 });
                       }}
-                    >
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: compact ? 6 : 12,
-                          paddingRight: compact ? 0 : 6,
-                        }}
-                      >
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={
-                            (isExpanded ? t('hidePreview') : t('preview')) + ' ' + title
-                          }
-                          accessibilityState={{ expanded: isExpanded }}
-                          disabled={updating}
-                          onPress={() => {
-                            setExpandedId(isExpanded ? null : item.agentId);
-                            if (compact) searchRef.current?.blur();
-                            if (!compact && !split && !isExpanded)
-                              listRef.current?.scrollToIndex({ index, viewPosition: 0.12 });
-                          }}
-                          style={(state) => ({
-                            flex: 1,
-                            minWidth: 0,
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: compact ? 7 : 10,
-                            paddingVertical: compact ? 12 : 9,
-                            paddingHorizontal: compact ? 0 : 6,
-                            borderRadius: 8,
-                            backgroundColor:
-                              state.pressed || ('hovered' in state && state.hovered)
-                                ? colors.surface2
-                                : 'transparent',
-                          })}
-                        >
-                          {!compact && (
-                            <SessionIcon
-                              hostId={host.id}
-                              provider={item.provider}
-                              theme={theme}
-                              size={17}
-                            />
-                          )}
-                          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                            <Text
-                              numberOfLines={compact ? 2 : isExpanded && !split ? undefined : 1}
-                              style={{
-                                color: colors.foreground,
-                                fontSize: compact ? base + 1 : base,
-                                lineHeight: base + 6,
-                                fontWeight: compact ? '600' : '500',
-                              }}
-                            >
-                              {(isExpanded && !compact) || !settledQuery
-                                ? title
-                                : compactTitle(title, compact ? 44 : 54, settledQuery)}
-                            </Text>
-                            {item.match && (
-                              <Text
-                                numberOfLines={2}
-                                style={{
-                                  fontSize: base,
-                                  lineHeight: base + 6,
-                                  color: colors.foregroundMuted,
-                                }}
-                              >
-                                {roleLabel(item.match.type, t)} ·{' '}
-                                <Highlight
-                                  value={compactTitle(
-                                    item.match.text + (item.match.truncated ? '…' : ''),
-                                    compact ? (width < 350 ? 43 : 53) : width < 600 ? 55 : 100,
-                                    settledQuery,
-                                  )}
-                                  query={settledQuery}
-                                  theme={theme}
-                                />
-                              </Text>
-                            )}
-                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                              {compact && (
-                                <SessionIcon
-                                  hostId={host.id}
-                                  provider={item.provider}
-                                  theme={theme}
-                                  size={14}
-                                />
-                              )}
-                              {compact && !!relTime && (
-                                <Text
-                                  numberOfLines={1}
-                                  style={{
-                                    flexShrink: 0,
-                                    color: colors.foregroundMuted,
-                                    fontSize: sm,
-                                  }}
-                                >
-                                  {relTime}
-                                </Text>
-                              )}
-                              {!!metadata && (
-                                <Text
-                                  numberOfLines={1}
-                                  style={{
-                                    flexShrink: 1,
-                                    minWidth: 0,
-                                    color: colors.foregroundMuted,
-                                    fontSize: sm,
-                                  }}
-                                >
-                                  {metadata}
-                                </Text>
-                              )}
-                              {item.status === 'running' && (
-                                <Badge
-                                  label={t('runningBadge')}
-                                  tone={colors.statusWarning}
-                                  theme={theme}
-                                />
-                              )}
-                              {item.archived && (
-                                <Badge
-                                  label={t('archivedBadge')}
-                                  tone={colors.foregroundMuted}
-                                  theme={theme}
-                                />
-                              )}
-                            </View>
-                          </View>
-                          {!compact && !!relTime && (
-                            <Text style={{ color: colors.foregroundMuted, fontSize: sm }}>
-                              {relTime}
-                            </Text>
-                          )}
-                          <Icon
-                            name={isExpanded && !compact && !split ? 'ChevronDown' : 'ChevronRight'}
-                            size={14}
-                            color={colors.foregroundMuted}
-                          />
-                        </Pressable>
-                        {rowAction(item)}
-                      </View>
-                      {isExpanded && !compact && !split ? preview : null}
-                    </View>
+                      action={rowAction(item)}
+                      inline={active && !compact && !split ? preview : null}
+                    />
                   </View>
                 );
               }}
@@ -925,6 +720,81 @@ export function SessionList({
             )}
           </View>
         )}
+        {!!showStatus && (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              minHeight: compact ? 40 : 32,
+              paddingVertical: short ? 2 : 6,
+              paddingHorizontal: pad,
+              borderTopWidth: 1,
+              borderTopColor: colors.border,
+            }}
+          >
+            <Text
+              numberOfLines={2}
+              style={{
+                flex: 1,
+                fontSize: sm,
+                color:
+                  progress?.error || progress?.failed
+                    ? colors.statusWarning
+                    : colors.foregroundMuted,
+              }}
+            >
+              {search.running
+                ? progress?.deep && progress.total
+                  ? t('searchingAll', { scanned: progress.scanned, total: progress.total })
+                  : t('searching')
+                : progress?.error
+                  ? t('searchFailed')
+                  : progress?.stopped
+                    ? t('stopped')
+                    : progress?.failed
+                      ? t('incomplete', { count: progress.failed })
+                      : t('searchedRecent')}
+            </Text>
+            <SmallButton
+              label={
+                search.running
+                  ? t('stop')
+                  : progress?.error || !progress?.more
+                    ? t('retry')
+                    : t('searchAll')
+              }
+              onPress={
+                search.running
+                  ? search.stop
+                  : progress?.error || !progress?.more
+                    ? search.retry
+                    : search.searchAll
+              }
+              compact={compact}
+              theme={theme}
+              disabled={updating}
+            />
+          </View>
+        )}
+        {layout.platform === 'web' &&
+          !compact &&
+          !short &&
+          targetComposer &&
+          !attachedCount &&
+          !showStatus &&
+          !!items.length && (
+            <View
+              style={{
+                paddingHorizontal: pad,
+                paddingVertical: 8,
+                borderTopWidth: 1,
+                borderTopColor: colors.border,
+              }}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: sm }}>{t('keys')}</Text>
+            </View>
+          )}
         {targetComposer && attachedCount > 0 && (
           <SelectionBar
             composer={targetComposer}
@@ -938,7 +808,7 @@ export function SessionList({
           />
         )}
       </View>
-      {detail && (
+      {detail && !choosing && (
         <View
           style={{
             flex: 1,
